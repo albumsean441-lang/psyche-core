@@ -1,0 +1,105 @@
+"""Unit tests for Algorithm 1: SCP 4D Coupling & Non-Ergodic Field Engine."""
+
+from pathlib import Path
+import sys
+import unittest
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from companion_lab.engines.scp_field import (
+    MIN_EFFECTIVE_N_FOR_D_ERG,
+    PluralEffectiveness,
+    RidgeRLSVAR1,
+    compute_ergodicity_divergence,
+    detect_public_attack_tier,
+    evaluate_scp_field,
+)
+from companion_lab.engines.sna import Interaction, compute_symbolic_capital
+
+
+class TestScpFieldEngine(unittest.TestCase):
+    def test_plural_effectiveness_non_aggregable_and_ridge_var_small_sample_guard(self) -> None:
+        # Refinement #1: N_eff < 25 MUST return INSUFFICIENT_N and d_erg = None
+        var = RidgeRLSVAR1(forgetting_factor=0.98, ridge_lambda=2.0, diag_prior=0.25)
+        between_cov = np.eye(4, dtype=np.float64) * 0.5
+        for step in range(12):
+            e = PluralEffectiveness(
+                maintenance=0.7,
+                engagement_depth=0.9,
+                criterion_alignment=0.2,
+                adverse_hostility=0.85,
+            )
+            var.update(e, np.array([0.8, 0.0, -0.5]))
+        self.assertLess(var.n_eff, MIN_EFFECTIVE_N_FOR_D_ERG)
+        status, d_erg = compute_ergodicity_divergence(var.phi_matrix(), between_cov, var.n_eff)
+        self.assertEqual(status, "INSUFFICIENT_N")
+        self.assertIsNone(d_erg)
+
+        # Ridge prior keeps diagonal close to diag_prior under small sample without blowing up
+        phi = var.phi_matrix()
+        self.assertTrue(np.all(np.isfinite(phi)))
+        self.assertGreater(phi[0, 0], 0.0)
+
+        # Push N_eff >= 25 (with lambda_f = 0.98, ceiling = 50, ~45 updates easily exceeds 25)
+        for _ in range(45):
+            e = PluralEffectiveness(0.85, 0.80, 0.75, 0.05)
+            var.update(e, np.array([0.0, 0.0, 0.2]))
+        self.assertGreaterEqual(var.n_eff, MIN_EFFECTIVE_N_FOR_D_ERG)
+        status2, d_erg2 = compute_ergodicity_divergence(var.phi_matrix(), between_cov, var.n_eff)
+        self.assertEqual(status2, "COMPUTED")
+        self.assertIsNotNone(d_erg2)
+        self.assertGreater(d_erg2, 0.0)
+
+    def test_non_ergodic_two_individuals_never_pooled(self) -> None:
+        state_a = evaluate_scp_field({
+            "fieldType": "private_dm",
+            "currentEffectiveness": {"maintenance": 0.9, "engagementDepth": 0.9, "criterionAlignment": 0.9, "adverseHostility": 0.0},
+            "exogenousInputs": {"audienceGaze": 0.0, "ruleSwitch": 0.0, "narrativePolarity": 0.4},
+            "messageText": "今天好开心",
+        })
+        state_b = evaluate_scp_field({
+            "fieldType": "public_group",
+            "activeAudienceCount": 30,
+            "thirdPartyMentions": 3,
+            "symbolicDisplacement": 0.8,
+            "currentEffectiveness": {"maintenance": 0.1, "engagementDepth": 0.95, "criterionAlignment": 0.1, "adverseHostility": 0.95},
+            "exogenousInputs": {"audienceGaze": 0.9, "ruleSwitch": 0.0, "narrativePolarity": -0.8},
+            "messageText": "你只是个机器人，都是写好的程序",
+        })
+        self.assertEqual(state_a["audienceGaze"], 0.0)
+        self.assertGreater(state_b["audienceGaze"], 0.5)
+        self.assertGreater(state_b["symbolicCompetitionIndex"], 0.3)
+        # High engagement can coexist with collapsing maintenance and high hostility
+        self.assertGreater(state_b["pluralEffectiveness"]["engagement_depth"], 0.9)
+        self.assertLess(state_b["pluralEffectiveness"]["maintenance"], 0.2)
+
+    def test_public_attack_tiers_vs_p014_playful_task_banter(self) -> None:
+        tier5 = detect_public_attack_tier("What's the point of your existing?")
+        self.assertEqual(tier5["effective_tier"], 5)
+        self.assertFalse(tier5["is_playful_task_banter"])
+
+        p014 = detect_public_attack_tier("我讨厌你玩潜艇，Cerberus 反潜机怎么防空？", has_task_anchor=True)
+        self.assertEqual(p014["raw_tier"], 2)
+        self.assertTrue(p014["is_playful_task_banter"])
+        self.assertEqual(p014["effective_tier"], 0)
+
+    def test_symbolic_capital_displacement(self) -> None:
+        interactions = [
+            Interaction("u1", "ai", weight=5.0, sentiment=0.9),
+            Interaction("u2", "ai", weight=4.0, sentiment=0.8),
+            Interaction("u3", "ai", weight=3.0, sentiment=0.7),
+            Interaction("u_a", "u1", weight=1.0, sentiment=0.1),
+        ]
+        res = compute_symbolic_capital(
+            interactions,
+            ai_node_id="ai",
+            target_person_id="u_a",
+            baseline_scores={"u_a": 0.85},
+        )
+        self.assertGreater(res["ai_capital"], res["person_capital"])
+        self.assertGreater(res["displacement_pressure"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

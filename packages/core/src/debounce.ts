@@ -1,0 +1,216 @@
+/**
+ * Adaptive Input Debouncer: merges rapid burst messages before opening one LLM turn.
+ * Supports injectable clock/scheduler so unit tests and virtual sandboxes run at 0ms wall time.
+ */
+
+export interface DebouncePolicy {
+  readonly enabled: boolean;
+  readonly minMs: number;
+  readonly maxMs: number;
+  readonly totalCeilingMs: number;
+  readonly maxMergedChars: number;
+}
+
+export const DEFAULT_DEBOUNCE_POLICY: DebouncePolicy = {
+  enabled: true,
+  minMs: 1500,
+  maxMs: 4000,
+  totalCeilingMs: 8000,
+  maxMergedChars: 8000,
+};
+
+export interface DebouncePushInput {
+  readonly key: string;
+  readonly speakerId: string;
+  readonly text: string;
+  readonly urgent?: boolean;
+  readonly bypass?: boolean;
+}
+
+export interface DebouncedBatch {
+  readonly key: string;
+  readonly speakerId: string;
+  readonly mergedText: string;
+  readonly parts: readonly string[];
+  readonly firstAtMs: number;
+  readonly sealedAtMs: number;
+  readonly waitMs: number;
+  readonly reason: 'quiet_window' | 'total_ceiling' | 'char_cap' | 'bypass_urgent' | 'disabled' | 'manual_flush';
+}
+
+export interface TimerScheduler {
+  setTimer(cb: () => void, delayMs: number): unknown;
+  clearTimer(handle: unknown): void;
+}
+
+const DEFAULT_SCHEDULER: TimerScheduler = {
+  setTimer(cb, delayMs) {
+    return setTimeout(cb, delayMs);
+  },
+  clearTimer(handle) {
+    clearTimeout(handle as ReturnType<typeof setTimeout>);
+  },
+};
+
+function visibleChars(text: string): number {
+  return Math.max(1, text.replace(/\s+/g, '').length);
+}
+
+export function computeQuietWindowMs(text: string, policy: DebouncePolicy): number {
+  if (!policy.enabled) return 0;
+  const minMs = Math.max(10, policy.minMs);
+  const maxMs = Math.max(minMs, policy.maxMs);
+  const span = maxMs - minMs;
+  const ratio = Math.min(1.0, visibleChars(text) / 60.0);
+  let quiet = maxMs - span * ratio;
+
+  const trimmed = text.trimEnd();
+  if (/[。！？!?]$/.test(trimmed)) {
+    quiet -= 200;
+  } else if (/[，,、；;：:…]$/.test(trimmed) || trimmed.endsWith('...')) {
+    quiet += 300;
+  } else {
+    quiet += 200;
+  }
+  return Math.round(Math.min(maxMs, Math.max(minMs, quiet)));
+}
+
+interface PendingBucket {
+  readonly key: string;
+  speakerId: string;
+  parts: string[];
+  firstAtMs: number;
+  lastWaitMs: number;
+  timer: unknown | null;
+  waiters: Array<(batch: DebouncedBatch | null) => void>;
+}
+
+export class InputDebouncer {
+  private readonly policy: DebouncePolicy;
+  private readonly nowMs: () => number;
+  private readonly scheduler: TimerScheduler;
+  private readonly buckets = new Map<string, PendingBucket>();
+
+  constructor(
+    policy: Partial<DebouncePolicy> = {},
+    opts: { readonly nowMs?: () => number; readonly scheduler?: TimerScheduler } = {},
+  ) {
+    this.policy = { ...DEFAULT_DEBOUNCE_POLICY, ...policy };
+    this.nowMs = opts.nowMs ?? (() => Date.now());
+    this.scheduler = opts.scheduler ?? DEFAULT_SCHEDULER;
+  }
+
+  push(input: DebouncePushInput): Promise<DebouncedBatch | null> {
+    const now = this.nowMs();
+    if (!this.policy.enabled || input.bypass || input.urgent) {
+      const existing = this.buckets.get(input.key);
+      if (existing && existing.speakerId === input.speakerId) {
+        existing.parts.push(input.text);
+        return Promise.resolve(
+          this.sealBucket(
+            input.key,
+            input.urgent || input.bypass ? 'bypass_urgent' : 'disabled',
+          ),
+        );
+      }
+      if (existing) {
+        this.sealBucket(input.key, 'manual_flush');
+      }
+      return Promise.resolve({
+        key: input.key,
+        speakerId: input.speakerId,
+        mergedText: input.text,
+        parts: [input.text],
+        firstAtMs: now,
+        sealedAtMs: now,
+        waitMs: 0,
+        reason: !this.policy.enabled ? 'disabled' : 'bypass_urgent',
+      });
+    }
+
+    let bucket = this.buckets.get(input.key);
+    if (bucket && bucket.speakerId !== input.speakerId) {
+      // Different speaker closes previous burst immediately
+      this.sealBucket(input.key, 'manual_flush');
+      bucket = undefined;
+    }
+
+    if (!bucket) {
+      bucket = {
+        key: input.key,
+        speakerId: input.speakerId,
+        parts: [],
+        firstAtMs: now,
+        lastWaitMs: 0,
+        timer: null,
+        waiters: [],
+      };
+      this.buckets.set(input.key, bucket);
+    } else if (bucket.timer !== null) {
+      this.scheduler.clearTimer(bucket.timer);
+      bucket.timer = null;
+    }
+
+    bucket.parts.push(input.text);
+    const mergedLen = bucket.parts.join('\n').length;
+    if (mergedLen >= this.policy.maxMergedChars) {
+      return Promise.resolve(this.sealBucket(input.key, 'char_cap'));
+    }
+
+    const elapsed = Math.max(0, now - bucket.firstAtMs);
+    const remainingCeiling = Math.max(0, this.policy.totalCeilingMs - elapsed);
+    if (remainingCeiling === 0) {
+      return Promise.resolve(this.sealBucket(input.key, 'total_ceiling'));
+    }
+
+    const quiet = computeQuietWindowMs(input.text, this.policy);
+    const delayMs = Math.min(quiet, remainingCeiling);
+    const sealReason: DebouncedBatch['reason'] =
+      delayMs === remainingCeiling && quiet > remainingCeiling ? 'total_ceiling' : 'quiet_window';
+    bucket.lastWaitMs = delayMs;
+
+    return new Promise<DebouncedBatch | null>((resolve) => {
+      bucket!.waiters.push(resolve);
+      bucket!.timer = this.scheduler.setTimer(() => {
+        this.sealBucket(input.key, sealReason);
+      }, delayMs);
+    });
+  }
+
+  flush(key: string): DebouncedBatch | null {
+    return this.sealBucket(key, 'manual_flush');
+  }
+
+  hasPending(key: string): boolean {
+    return this.buckets.has(key);
+  }
+
+  private sealBucket(key: string, reason: DebouncedBatch['reason']): DebouncedBatch | null {
+    const bucket = this.buckets.get(key);
+    if (!bucket) return null;
+    if (bucket.timer !== null) {
+      this.scheduler.clearTimer(bucket.timer);
+    }
+    this.buckets.delete(key);
+
+    const batch: DebouncedBatch = {
+      key: bucket.key,
+      speakerId: bucket.speakerId,
+      mergedText: bucket.parts.join('\n'),
+      parts: [...bucket.parts],
+      firstAtMs: bucket.firstAtMs,
+      sealedAtMs: this.nowMs(),
+      waitMs: bucket.lastWaitMs,
+      reason,
+    };
+
+    const waiters = bucket.waiters;
+    if (waiters.length > 0) {
+      for (let i = 0; i < waiters.length - 1; i += 1) {
+        waiters[i](null);
+      }
+      waiters[waiters.length - 1](batch);
+    }
+    return batch;
+  }
+}

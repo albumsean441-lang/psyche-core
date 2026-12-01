@@ -1,0 +1,76 @@
+# DSH Companion Lab Bundle Patch
+# Mounts channel-agnostic host services and two isolated presets:
+#   - companion-persona: foreground anthropomorphic companion (zero ACP / compaction-basic disabled)
+#   - companion-worker: background long-horizon research worker (compatible with billion-context)
+
+- insert:
+    - id: companion-lab-core
+      name: '@dsh-companion-lab/core'
+      config:
+        dbPath: !!js dshHomePath('companion-lab/companion.sqlite3')
+        sidecar:
+          enabled: true
+          host: '127.0.0.1'
+          port: 0
+          budgetMs: 250
+        scp:
+          mode: 'scp_idiographic'
+          forgettingFactor: 0.98
+          ridgeLambda: 2.0
+          diagPrior: 0.25
+          minEffectiveN: 25
+        temporal:
+          mode: 'chronos_aion_gated'
+          idleFoldMinutes: 15
+          thetaR: 0.15
+          thetaPi: 0.20
+          minChronosGapSec: 120
+        recursiveObs:
+          transparencyLevel: 'reactive_honest'
+          kThreshold: 0.55
+        prompt:
+          l1Transport: 'user-state-shift'
+          cueCleanupMode: 'cold-boundary'
+          maxCueChars: 400
+        evolution:
+          mode: 'observe'
+        debounce:
+          enabled: true
+          minMs: 1500
+          maxMs: 4000
+          totalCeilingMs: 8000
+        fastGate:
+          groupHighIntensityWindowSec: 120
+          groupHighIntensityThreshold: 4
+          groupHighIntensityCooldownSec: 180
+
+    - id: preset-companion-persona
+      name: '@deepseek-ai/dsh-agent-preset'
+      order: 92
+      config:
+        id: companion-persona
+        label: Companion Persona (Zero ACP)
+        plugins:
+          - id: companion-persona-compaction-disabled
+            name: '@deepseek-ai/dsh-compaction-basic'
+            disabled: true
+          - id: companion-persona-tool-pruner
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+            config:
+              thresholdChars: 8192
+              headChars: 4096
+              tailChars: 1024
+
+    - id: preset-companion-worker
+      name: '@deepseek-ai/dsh-agent-preset'
+      order: 93
+      config:
+        id: companion-worker
+        label: Companion Research Worker (ACP Compatible)
+        plugins:
+          - id: companion-worker-compaction
+            name: '@deepseek-ai/dsh-compaction-basic'
+            config:
+              auto: true
+              thresholdRatio: 0.8
+              retainRatio: 0.16

@@ -1,0 +1,19 @@
+{
+  "name": "@dsh-companion-lab/core",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0-rc.12",
+    "@deepseek-ai/schemastery": "^3.18.0",
+    "@dsh-companion-lab/protocol": "workspace:*",
+    "@dsh-companion-lab/storage": "workspace:*",
+    "@dsh-companion-lab/governance": "workspace:*",
+    "@dsh-companion-lab/prompt": "workspace:*",
+    "@dsh-companion-lab/memory": "workspace:*",
+    "@dsh-companion-lab/sidecar-client": "workspace:*"
+  }
+}

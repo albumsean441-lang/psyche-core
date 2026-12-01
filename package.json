@@ -1,0 +1,27 @@
+{
+  "name": "dsh-companion-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Channel-agnostic DeepSeek Harness anthropomorphic cognitive runtime and empirical research platform",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "manifestVersion": 1
+  },
+  "scripts": {
+    "test:ts": "node --test \"packages/*/test/*.test.ts\" \"tests/*.test.ts\"",
+    "test:py": "python -m unittest discover -s python/companion_lab/tests -v",
+    "sandbox:replay": "node packages/sandbox/src/cli-replay.ts",
+    "sandbox:sim": "node packages/sandbox/src/cli-sim.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

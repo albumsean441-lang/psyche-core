@@ -1,0 +1,9 @@
+{
+  "name": "@dsh-companion-lab/protocol",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

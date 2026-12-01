@@ -1,0 +1,8 @@
+{
+  "name": "@dsh-companion-lab/webui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Standalone management and research telemetry WebUI skeleton consuming packages/protocol/src/api.ts"
+}

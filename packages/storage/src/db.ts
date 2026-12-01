@@ -1,0 +1,823 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type {
+  AudienceRecord,
+  ChannelObservation,
+  EpistemicKind,
+  EvolvedConstraintRecord,
+  EvolvedConstraintStatus,
+  EvolutionMode,
+  GovernanceSnapshotTheta,
+  MemoryKind,
+  MemoryStatus,
+  PersonRecord,
+  RecallObject,
+  RoleSpec,
+  SessionBinding,
+  VisibilityPolicy,
+} from '../../protocol/src/index.ts';
+import { SCHEMA_DDL, SCHEMA_VERSION } from './schema.ts';
+import { TOKENIZER_VERSION, tokenize, tokensToFtsDoc } from './tokenizer.ts';
+
+export interface InsertMemoryInput {
+  readonly memId: string;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly visibility: VisibilityPolicy;
+  readonly ownerPersonId?: string | null;
+  readonly kind: MemoryKind;
+  readonly epistemicKind: EpistemicKind;
+  readonly title: string;
+  readonly content: string;
+  readonly firstPersonCue: string;
+  readonly spokenPrefix?: string;
+  readonly checksum: string;
+  readonly eventAt?: string | null;
+  readonly ingestedAt: string;
+  readonly validTo?: string | null;
+  readonly status?: MemoryStatus;
+  readonly valence?: number;
+  readonly arousal?: number;
+  readonly importance?: number;
+  readonly confidence?: number;
+  readonly halfLifeDays?: number;
+  readonly essential?: boolean;
+  readonly sourceSessionId?: string | null;
+  readonly sourceKind: string;
+  readonly anchor?: {
+    readonly anchorId: string;
+    readonly sessionId: string;
+    readonly startSeq: number;
+    readonly endSeq: number;
+    readonly speakerPersonId: string | null;
+    readonly excerptSha256: string;
+    readonly occurredAt: string;
+  };
+}
+
+export interface ForkOverrides {
+  readonly experimentRunId?: string | null;
+  readonly experimentArm?: string | null;
+  readonly nowIso: string;
+}
+
+export interface RoleL0RevisionRow {
+  readonly roleId: string;
+  readonly rev: number;
+  readonly l0Hash: string;
+  readonly specJson: string;
+  readonly renderedL0Text: string;
+  readonly fingerprintJson: string;
+  readonly sourceSeedJson: string;
+  readonly compilerModel: string;
+  readonly locked: boolean;
+  readonly createdAt: string;
+}
+
+export interface EvolutionCycleRow {
+  readonly cycleId: string;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly mode: EvolutionMode;
+  readonly inputSummaryJson: string;
+  readonly proposedCount: number;
+  readonly promotedIdsJson: string;
+  readonly prunedIdsJson: string;
+  readonly rejectedL0IdsJson: string;
+  readonly activeConstraintsHash: string;
+  readonly thetaHash: string | null;
+  readonly createdAt: string;
+}
+
+export interface GroupInterjectionLedgerRow {
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly dayKey: string;
+  readonly usedToday: number;
+  readonly weight: number;
+  readonly acknowledgedCount: number;
+  readonly ignoredCount: number;
+  readonly refusalCount: number;
+  readonly floodTriggerCount: number;
+  readonly lastActAt: string | null;
+  readonly recentReplyTimestampsJson: string;
+  readonly awaitingJson: string | null;
+  readonly updatedAt: string;
+}
+
+export class CompanionStorage {
+  private readonly dbPath: string;
+  private db: DatabaseSync | null = null;
+
+  constructor(dbPath: string) {
+    this.dbPath = dbPath;
+  }
+
+  open(): DatabaseSync {
+    if (this.db !== null) return this.db;
+    if (this.dbPath !== ':memory:') {
+      mkdirSync(dirname(this.dbPath), { recursive: true });
+    }
+    const db = new DatabaseSync(this.dbPath);
+    db.exec(SCHEMA_DDL);
+    db.prepare(
+      `INSERT INTO schema_meta(key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run('schema_version', String(SCHEMA_VERSION));
+    db.prepare(
+      `INSERT INTO schema_meta(key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run('tokenizer_version', TOKENIZER_VERSION);
+    this.db = db;
+    return db;
+  }
+
+  close(): void {
+    if (this.db !== null) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  get connection(): DatabaseSync {
+    if (this.db === null) return this.open();
+    return this.db;
+  }
+
+  transaction<T>(fn: (db: DatabaseSync) => T): T {
+    const db = this.connection;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn(db);
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback failure if already rolled back
+      }
+      throw error;
+    }
+  }
+
+  upsertRole(role: RoleSpec): void {
+    this.connection.prepare(
+      `INSERT INTO roles(role_id, display_name, active_l0_rev, config_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(role_id) DO UPDATE SET
+         display_name = excluded.display_name,
+         active_l0_rev = excluded.active_l0_rev,
+         config_json = excluded.config_json,
+         updated_at = excluded.updated_at`,
+    ).run(role.roleId, role.displayName, role.activeL0Rev, role.configJson, role.createdAt, role.updatedAt);
+  }
+
+  upsertPerson(person: PersonRecord): void {
+    this.connection.prepare(
+      `INSERT INTO persons(person_id, privacy_hash, canonical_name, profile_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(person_id) DO UPDATE SET
+         canonical_name = excluded.canonical_name,
+         profile_json = excluded.profile_json,
+         updated_at = excluded.updated_at`,
+    ).run(person.personId, person.privacyHash, person.canonicalName, person.profileJson, person.createdAt, person.updatedAt);
+  }
+
+  upsertAudience(audience: AudienceRecord): void {
+    this.connection.prepare(
+      `INSERT INTO audiences(audience_id, role_id, kind, visibility_policy, default_person_id, external_scope, address_rules_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(audience_id) DO UPDATE SET
+         kind = excluded.kind,
+         visibility_policy = excluded.visibility_policy,
+         default_person_id = excluded.default_person_id,
+         external_scope = excluded.external_scope,
+         address_rules_json = excluded.address_rules_json`,
+    ).run(
+      audience.audienceId,
+      audience.roleId,
+      audience.kind,
+      audience.visibilityPolicy,
+      audience.defaultPersonId,
+      audience.externalScope,
+      audience.addressRulesJson,
+      audience.createdAt,
+    );
+  }
+
+  bindSession(binding: SessionBinding): void {
+    this.connection.prepare(
+      `INSERT INTO session_bindings(
+        session_id, role_id, audience_id, lane, locked_l0_rev, l0_hash, tools_hash,
+        l1_epoch, sticky_provider, sticky_model, experiment_run_id, experiment_arm,
+        last_compacted_seq, parent_session_id, fork_from_seq, controller_state_json,
+        fork_inherited_at, last_active_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        role_id = excluded.role_id,
+        audience_id = excluded.audience_id,
+        lane = excluded.lane,
+        locked_l0_rev = excluded.locked_l0_rev,
+        l0_hash = excluded.l0_hash,
+        tools_hash = excluded.tools_hash,
+        l1_epoch = excluded.l1_epoch,
+        sticky_provider = excluded.sticky_provider,
+        sticky_model = excluded.sticky_model,
+        experiment_run_id = excluded.experiment_run_id,
+        experiment_arm = excluded.experiment_arm,
+        last_compacted_seq = excluded.last_compacted_seq,
+        parent_session_id = excluded.parent_session_id,
+        fork_from_seq = excluded.fork_from_seq,
+        controller_state_json = excluded.controller_state_json,
+        fork_inherited_at = excluded.fork_inherited_at,
+        last_active_at = excluded.last_active_at`,
+    ).run(
+      binding.sessionId,
+      binding.roleId,
+      binding.audienceId,
+      binding.lane,
+      binding.lockedL0Rev,
+      binding.l0Hash,
+      binding.toolsHash,
+      binding.l1Epoch,
+      binding.stickyProvider,
+      binding.stickyModel,
+      binding.experimentRunId,
+      binding.experimentArm,
+      binding.lastCompactedSeq,
+      binding.parentSessionId,
+      binding.forkFromSeq,
+      binding.controllerStateJson,
+      binding.forkInheritedAt,
+      binding.lastActiveAt,
+    );
+  }
+
+  getSessionBinding(sessionId: string): SessionBinding | null {
+    const row = this.connection.prepare(
+      'SELECT * FROM session_bindings WHERE session_id = ?',
+    ).get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      sessionId: String(row.session_id),
+      roleId: String(row.role_id),
+      audienceId: String(row.audience_id),
+      lane: row.lane as SessionBinding['lane'],
+      lockedL0Rev: Number(row.locked_l0_rev),
+      l0Hash: String(row.l0_hash),
+      toolsHash: String(row.tools_hash),
+      l1Epoch: Number(row.l1_epoch),
+      stickyProvider: row.sticky_provider === null ? null : String(row.sticky_provider),
+      stickyModel: row.sticky_model === null ? null : String(row.sticky_model),
+      experimentRunId: row.experiment_run_id === null ? null : String(row.experiment_run_id),
+      experimentArm: row.experiment_arm === null ? null : String(row.experiment_arm),
+      lastCompactedSeq: Number(row.last_compacted_seq),
+      parentSessionId: row.parent_session_id === null ? null : String(row.parent_session_id),
+      forkFromSeq: row.fork_from_seq === null ? null : Number(row.fork_from_seq),
+      controllerStateJson: String(row.controller_state_json),
+      forkInheritedAt: row.fork_inherited_at === null ? null : String(row.fork_inherited_at),
+      lastActiveAt: String(row.last_active_at),
+    };
+  }
+
+  /**
+   * Atomically inherit parent L0/L1/sticky model/controller state for a DSH Fork session
+   * so counterfactual ablation experiments share identical pre-fork prefixes.
+   */
+  forkSessionBinding(
+    parentSessionId: string,
+    childSessionId: string,
+    forkFromSeq: number,
+    overrides: ForkOverrides,
+  ): SessionBinding {
+    return this.transaction(() => {
+      const parent = this.getSessionBinding(parentSessionId);
+      if (parent === null) {
+        throw new Error(`Parent session binding not found: ${parentSessionId}`);
+      }
+      const child: SessionBinding = {
+        ...parent,
+        sessionId: childSessionId,
+        experimentRunId: overrides.experimentRunId ?? parent.experimentRunId,
+        experimentArm: overrides.experimentArm ?? parent.experimentArm,
+        parentSessionId,
+        forkFromSeq,
+        forkInheritedAt: overrides.nowIso,
+        lastActiveAt: overrides.nowIso,
+      };
+      this.bindSession(child);
+      return child;
+    });
+  }
+
+  insertMemory(input: InsertMemoryInput): string {
+    const handle = `mem/${input.memId}`;
+    this.transaction((db) => {
+      db.prepare(
+        `INSERT INTO memories(
+          mem_id, role_id, audience_id, visibility, owner_person_id, kind, epistemic_kind,
+          title, content, first_person_cue, spoken_prefix, checksum, event_at, ingested_at,
+          valid_to, status, valence, arousal, importance, confidence, half_life_days,
+          essential, source_session_id, source_kind
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        input.memId,
+        input.roleId,
+        input.audienceId,
+        input.visibility,
+        input.ownerPersonId ?? null,
+        input.kind,
+        input.epistemicKind,
+        input.title,
+        input.content,
+        input.firstPersonCue,
+        input.spokenPrefix ?? '',
+        input.checksum,
+        input.eventAt ?? null,
+        input.ingestedAt,
+        input.validTo ?? null,
+        input.status ?? 'active',
+        input.valence ?? 0.0,
+        input.arousal ?? 0.2,
+        input.importance ?? 0.5,
+        input.confidence ?? 1.0,
+        input.halfLifeDays ?? 28.0,
+        input.essential ? 1 : 0,
+        input.sourceSessionId ?? null,
+        input.sourceKind,
+      );
+
+      const ftsDoc = tokensToFtsDoc(
+        tokenize(`${input.title} ${input.content} ${input.spokenPrefix ?? ''}`),
+      );
+      db.prepare('INSERT INTO memories_fts(mem_id, tokens) VALUES (?, ?)').run(
+        input.memId,
+        ftsDoc,
+      );
+
+      const preview = input.firstPersonCue.slice(0, 160);
+      db.prepare(
+        `INSERT INTO recall_objects(
+          handle, object_type, role_id, audience_id, visibility, preview_text,
+          target_table, target_pk, created_at
+        ) VALUES (?, 'memory', ?, ?, ?, ?, 'memories', ?, ?)`,
+      ).run(
+        handle,
+        input.roleId,
+        input.audienceId,
+        input.visibility,
+        preview,
+        input.memId,
+        input.ingestedAt,
+      );
+
+      if (input.anchor) {
+        db.prepare(
+          `INSERT INTO episodic_anchors(
+            anchor_id, mem_id, session_id, start_seq, end_seq, speaker_person_id, excerpt_sha256, occurred_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          input.anchor.anchorId,
+          input.memId,
+          input.anchor.sessionId,
+          input.anchor.startSeq,
+          input.anchor.endSeq,
+          input.anchor.speakerPersonId,
+          input.anchor.excerptSha256,
+          input.anchor.occurredAt,
+        );
+      }
+    });
+    return handle;
+  }
+
+  registerRecallObject(obj: RecallObject): void {
+    this.connection.prepare(
+      `INSERT INTO recall_objects(
+        handle, object_type, role_id, audience_id, visibility, preview_text, target_table, target_pk, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(handle) DO UPDATE SET
+        preview_text = excluded.preview_text`,
+    ).run(
+      obj.handle,
+      obj.objectType,
+      obj.roleId,
+      obj.audienceId,
+      obj.visibility,
+      obj.previewText.slice(0, 160),
+      obj.targetTable,
+      obj.targetPk,
+      obj.createdAt,
+    );
+  }
+
+  linkRecallEdge(params: {
+    readonly srcHandle: string;
+    readonly dstHandle: string;
+    readonly edgeType: string;
+    readonly weight?: number;
+    readonly validAt: string;
+    readonly instructionHint?: string | null;
+  }): void {
+    this.connection.prepare(
+      `INSERT INTO recall_edges(src_handle, dst_handle, edge_type, weight, valid_at, instruction_hint)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(src_handle, dst_handle, edge_type) DO UPDATE SET
+         weight = excluded.weight,
+         invalid_at = NULL,
+         instruction_hint = COALESCE(excluded.instruction_hint, recall_edges.instruction_hint)`,
+    ).run(
+      params.srcHandle,
+      params.dstHandle,
+      params.edgeType,
+      params.weight ?? 1.0,
+      params.validAt,
+      params.instructionHint ?? null,
+    );
+  }
+
+  getRecallObjectWithAcl(
+    handle: string,
+    scope: { readonly roleId: string; readonly audienceId: string; readonly allowedVisibilities: readonly VisibilityPolicy[] },
+  ): { readonly object: RecallObject; readonly detail: Record<string, unknown> | null; readonly outgoingEdges: readonly Record<string, unknown>[] } | null {
+    if (scope.allowedVisibilities.length === 0) return null;
+    const placeholders = scope.allowedVisibilities.map(() => '?').join(',');
+    const row = this.connection.prepare(
+      `SELECT * FROM recall_objects
+       WHERE handle = ? AND role_id = ? AND audience_id = ? AND visibility IN (${placeholders})`,
+    ).get(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    const object: RecallObject = {
+      handle: String(row.handle),
+      objectType: row.object_type as RecallObject['objectType'],
+      roleId: String(row.role_id),
+      audienceId: String(row.audience_id),
+      visibility: row.visibility as VisibilityPolicy,
+      previewText: String(row.preview_text),
+      targetTable: String(row.target_table),
+      targetPk: String(row.target_pk),
+      createdAt: String(row.created_at),
+    };
+
+    let detail: Record<string, unknown> | null = null;
+    if (object.targetTable === 'memories') {
+      const mem = this.connection.prepare(
+        `SELECT mem_id, kind, epistemic_kind, title, content, first_person_cue, event_at, ingested_at, status, valence, arousal
+         FROM memories WHERE mem_id = ?`,
+      ).get(object.targetPk) as Record<string, unknown> | undefined;
+      detail = mem ? { ...mem } : null;
+    }
+
+    const outgoingEdges = this.connection.prepare(
+      `SELECT e.dst_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text
+       FROM recall_edges e
+       JOIN recall_objects o ON o.handle = e.dst_handle
+       WHERE e.src_handle = ? AND e.invalid_at IS NULL
+         AND o.role_id = ? AND o.audience_id = ? AND o.visibility IN (${placeholders})
+       ORDER BY e.weight DESC LIMIT 10`,
+    ).all(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities) as Record<string, unknown>[];
+
+    return { object, detail, outgoingEdges };
+  }
+
+  saveGovernanceSnapshot(theta: GovernanceSnapshotTheta): void {
+    this.connection.prepare(
+      `INSERT INTO governance_snapshots(
+        theta_hash, role_id, audience_kind, port_isolation, tools_hash, entry_tier,
+        quota_pool_mode, quota_ceiling_tokens, quota_reset_cron, rate_limit_rpm, rate_limit_tpm,
+        retention_mode, model_lineage_json, governance_lineage_json,
+        author_effective_at, user_disclosed_at, disclosure_channel, is_silent_undated_shift
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(theta_hash) DO UPDATE SET
+        user_disclosed_at = COALESCE(excluded.user_disclosed_at, governance_snapshots.user_disclosed_at),
+        disclosure_channel = COALESCE(excluded.disclosure_channel, governance_snapshots.disclosure_channel),
+        is_silent_undated_shift = excluded.is_silent_undated_shift`,
+    ).run(
+      theta.thetaHash,
+      theta.roleId,
+      theta.audienceKind,
+      theta.portIsolation,
+      theta.toolsHash,
+      theta.entryTier,
+      theta.quotaPoolMode,
+      theta.quotaCeilingTokens,
+      theta.quotaResetCron,
+      theta.rateLimitRpm,
+      theta.rateLimitTpm,
+      theta.retentionMode,
+      JSON.stringify(theta.modelLineage),
+      JSON.stringify(theta.governanceLineage),
+      theta.authorEffectiveAt,
+      theta.userDisclosedAt,
+      theta.disclosureChannel,
+      theta.isSilentUndatedShift ? 1 : 0,
+    );
+  }
+
+  recordChannelObservation(obs: ChannelObservation): void {
+    this.connection.prepare(
+      `INSERT INTO channel_observations(
+        obs_id, session_id, role_id, audience_id, person_id, theta_hash,
+        missingness_class, outcome_code, veto_layer, attack_onset_to_cutoff_sec,
+        occurred_at, notes_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      obs.obsId,
+      obs.sessionId,
+      obs.roleId,
+      obs.audienceId,
+      obs.personId,
+      obs.thetaHash,
+      obs.missingnessClass,
+      obs.outcomeCode,
+      obs.vetoLayer,
+      obs.attackOnsetToCutoffSec,
+      obs.occurredAt,
+      obs.notesJson,
+    );
+  }
+
+  saveLockedL0Revision(rev: RoleL0RevisionRow): void {
+    this.transaction((db) => {
+      const existing = db.prepare(
+        'SELECT locked FROM role_l0_revisions WHERE role_id = ? AND rev = ?',
+      ).get(rev.roleId, rev.rev) as { locked?: number } | undefined;
+      if (existing && Number(existing.locked) === 1) {
+        throw new Error(`L0 revision ${rev.roleId}@v${rev.rev} is locked and immutable`);
+      }
+
+      db.prepare(
+        `INSERT INTO role_l0_revisions(
+          role_id, rev, l0_hash, spec_json, rendered_l0_text, fingerprint_json,
+          source_seed_json, compiler_model, locked, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(role_id, rev) DO UPDATE SET
+          l0_hash = excluded.l0_hash,
+          spec_json = excluded.spec_json,
+          rendered_l0_text = excluded.rendered_l0_text,
+          fingerprint_json = excluded.fingerprint_json,
+          source_seed_json = excluded.source_seed_json,
+          compiler_model = excluded.compiler_model,
+          locked = excluded.locked`,
+      ).run(
+        rev.roleId,
+        rev.rev,
+        rev.l0Hash,
+        rev.specJson,
+        rev.renderedL0Text,
+        rev.fingerprintJson,
+        rev.sourceSeedJson,
+        rev.compilerModel,
+        rev.locked ? 1 : 0,
+        rev.createdAt,
+      );
+
+      db.prepare(
+        'UPDATE roles SET active_l0_rev = ?, updated_at = ? WHERE role_id = ?',
+      ).run(rev.rev, rev.createdAt, rev.roleId);
+    });
+  }
+
+  getL0Revision(roleId: string, rev: number): RoleL0RevisionRow | null {
+    const row = this.connection.prepare(
+      'SELECT * FROM role_l0_revisions WHERE role_id = ? AND rev = ?',
+    ).get(roleId, rev) as Record<string, unknown> | undefined;
+    return row ? this.mapL0Row(row) : null;
+  }
+
+  getActiveL0Revision(roleId: string): RoleL0RevisionRow | null {
+    const row = this.connection.prepare(
+      `SELECT l.* FROM role_l0_revisions l
+       JOIN roles r ON r.role_id = l.role_id AND r.active_l0_rev = l.rev
+       WHERE l.role_id = ?`,
+    ).get(roleId) as Record<string, unknown> | undefined;
+    if (row) return this.mapL0Row(row);
+
+    const latest = this.connection.prepare(
+      'SELECT * FROM role_l0_revisions WHERE role_id = ? ORDER BY rev DESC LIMIT 1',
+    ).get(roleId) as Record<string, unknown> | undefined;
+    return latest ? this.mapL0Row(latest) : null;
+  }
+
+  private mapL0Row(row: Record<string, unknown>): RoleL0RevisionRow {
+    return {
+      roleId: String(row.role_id),
+      rev: Number(row.rev),
+      l0Hash: String(row.l0_hash),
+      specJson: String(row.spec_json),
+      renderedL0Text: String(row.rendered_l0_text),
+      fingerprintJson: String(row.fingerprint_json),
+      sourceSeedJson: String(row.source_seed_json),
+      compilerModel: String(row.compiler_model),
+      locked: Number(row.locked) === 1,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  upsertEvolvedConstraint(rec: EvolvedConstraintRecord): void {
+    this.connection.prepare(
+      `INSERT INTO evolved_constraints(
+        constraint_id, role_id, audience_id, person_id, field_type, target_layer,
+        status, generation, parent_constraint_id, constraint_text, origin_deficit,
+        l0_consistency_score, pareto_vector_json, baseline_vector_json, stale_cycles,
+        theta_hash, created_at, activated_at, pruned_at, prune_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(constraint_id) DO UPDATE SET
+        status = excluded.status,
+        generation = excluded.generation,
+        parent_constraint_id = excluded.parent_constraint_id,
+        constraint_text = excluded.constraint_text,
+        l0_consistency_score = excluded.l0_consistency_score,
+        pareto_vector_json = excluded.pareto_vector_json,
+        baseline_vector_json = excluded.baseline_vector_json,
+        stale_cycles = excluded.stale_cycles,
+        theta_hash = excluded.theta_hash,
+        activated_at = COALESCE(excluded.activated_at, evolved_constraints.activated_at),
+        pruned_at = COALESCE(excluded.pruned_at, evolved_constraints.pruned_at),
+        prune_reason = COALESCE(excluded.prune_reason, evolved_constraints.prune_reason)`,
+    ).run(
+      rec.constraintId,
+      rec.roleId,
+      rec.audienceId,
+      rec.personId,
+      rec.fieldType,
+      rec.targetLayer,
+      rec.status,
+      rec.generation,
+      rec.parentConstraintId,
+      rec.constraintText,
+      rec.originDeficit,
+      rec.l0ConsistencyScore,
+      rec.paretoVectorJson,
+      rec.baselineVectorJson,
+      rec.staleCycles,
+      rec.thetaHash,
+      rec.createdAt,
+      rec.activatedAt,
+      rec.prunedAt,
+      rec.pruneReason,
+    );
+  }
+
+  listEvolvedConstraints(
+    roleId: string,
+    audienceId: string,
+    statuses?: readonly EvolvedConstraintStatus[],
+  ): EvolvedConstraintRecord[] {
+    let sql = 'SELECT * FROM evolved_constraints WHERE role_id = ? AND audience_id = ?';
+    const args: unknown[] = [roleId, audienceId];
+    if (statuses && statuses.length > 0) {
+      const ph = statuses.map(() => '?').join(',');
+      sql += ` AND status IN (${ph})`;
+      args.push(...statuses);
+    }
+    sql += ' ORDER BY created_at ASC, constraint_id ASC';
+    const rows = this.connection.prepare(sql).all(...(args as any[])) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      constraintId: String(r.constraint_id),
+      roleId: String(r.role_id),
+      audienceId: String(r.audience_id),
+      personId: r.person_id === null ? null : String(r.person_id),
+      fieldType: r.field_type as EvolvedConstraintRecord['fieldType'],
+      targetLayer: r.target_layer as EvolvedConstraintRecord['targetLayer'],
+      status: r.status as EvolvedConstraintStatus,
+      generation: Number(r.generation),
+      parentConstraintId: r.parent_constraint_id === null ? null : String(r.parent_constraint_id),
+      constraintText: String(r.constraint_text),
+      originDeficit: String(r.origin_deficit),
+      l0ConsistencyScore: Number(r.l0_consistency_score),
+      paretoVectorJson: String(r.pareto_vector_json),
+      baselineVectorJson: String(r.baseline_vector_json),
+      staleCycles: Number(r.stale_cycles),
+      thetaHash: r.theta_hash === null ? null : String(r.theta_hash),
+      createdAt: String(r.created_at),
+      activatedAt: r.activated_at === null ? null : String(r.activated_at),
+      prunedAt: r.pruned_at === null ? null : String(r.pruned_at),
+      pruneReason: r.prune_reason === null ? null : String(r.prune_reason),
+    }));
+  }
+
+  recordEvolutionCycle(cycle: EvolutionCycleRow): void {
+    this.connection.prepare(
+      `INSERT INTO evolution_cycles(
+        cycle_id, role_id, audience_id, mode, input_summary_json,
+        proposed_count, promoted_ids_json, pruned_ids_json, rejected_l0_ids_json,
+        active_constraints_hash, theta_hash, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      cycle.cycleId,
+      cycle.roleId,
+      cycle.audienceId,
+      cycle.mode,
+      cycle.inputSummaryJson,
+      cycle.proposedCount,
+      cycle.promotedIdsJson,
+      cycle.prunedIdsJson,
+      cycle.rejectedL0IdsJson,
+      cycle.activeConstraintsHash,
+      cycle.thetaHash,
+      cycle.createdAt,
+    );
+  }
+
+  listRecentEvolutionCycles(roleId: string, audienceId: string, limit = 6): EvolutionCycleRow[] {
+    const rows = this.connection.prepare(
+      `SELECT * FROM evolution_cycles
+       WHERE role_id = ? AND audience_id = ?
+       ORDER BY created_at DESC, cycle_id DESC LIMIT ?`,
+    ).all(roleId, audienceId, Math.max(1, limit)) as Record<string, unknown>[];
+    return rows.reverse().map((r) => ({
+      cycleId: String(r.cycle_id),
+      roleId: String(r.role_id),
+      audienceId: String(r.audience_id),
+      mode: r.mode as EvolutionMode,
+      inputSummaryJson: String(r.input_summary_json),
+      proposedCount: Number(r.proposed_count),
+      promotedIdsJson: String(r.promoted_ids_json),
+      prunedIdsJson: String(r.pruned_ids_json),
+      rejectedL0IdsJson: String(r.rejected_l0_ids_json),
+      activeConstraintsHash: String(r.active_constraints_hash),
+      thetaHash: r.theta_hash === null ? null : String(r.theta_hash),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  getGroupInterjectionLedger(roleId: string, audienceId: string): GroupInterjectionLedgerRow | null {
+    const row = this.connection.prepare(
+      'SELECT * FROM group_interjection_ledger WHERE role_id = ? AND audience_id = ?',
+    ).get(roleId, audienceId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      roleId: String(row.role_id),
+      audienceId: String(row.audience_id),
+      dayKey: String(row.day_key),
+      usedToday: Number(row.used_today),
+      weight: Number(row.weight),
+      acknowledgedCount: Number(row.acknowledged_count),
+      ignoredCount: Number(row.ignored_count),
+      refusalCount: Number(row.refusal_count),
+      floodTriggerCount: Number(row.flood_trigger_count),
+      lastActAt: row.last_act_at === null ? null : String(row.last_act_at),
+      recentReplyTimestampsJson: String(row.recent_reply_timestamps_json),
+      awaitingJson: row.awaiting_json === null ? null : String(row.awaiting_json),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  saveGroupInterjectionLedger(row: GroupInterjectionLedgerRow): void {
+    this.connection.prepare(
+      `INSERT INTO group_interjection_ledger(
+        role_id, audience_id, day_key, used_today, weight,
+        acknowledged_count, ignored_count, refusal_count, flood_trigger_count,
+        last_act_at, recent_reply_timestamps_json, awaiting_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(role_id, audience_id) DO UPDATE SET
+        day_key = excluded.day_key,
+        used_today = excluded.used_today,
+        weight = excluded.weight,
+        acknowledged_count = excluded.acknowledged_count,
+        ignored_count = excluded.ignored_count,
+        refusal_count = excluded.refusal_count,
+        flood_trigger_count = excluded.flood_trigger_count,
+        last_act_at = excluded.last_act_at,
+        recent_reply_timestamps_json = excluded.recent_reply_timestamps_json,
+        awaiting_json = excluded.awaiting_json,
+        updated_at = excluded.updated_at`,
+    ).run(
+      row.roleId,
+      row.audienceId,
+      row.dayKey,
+      row.usedToday,
+      row.weight,
+      row.acknowledgedCount,
+      row.ignoredCount,
+      row.refusalCount,
+      row.floodTriggerCount,
+      row.lastActAt,
+      row.recentReplyTimestampsJson,
+      row.awaitingJson,
+      row.updatedAt,
+    );
+  }
+
+  findActiveMemoryByChecksum(roleId: string, audienceId: string, checksum: string): string | null {
+    const row = this.connection.prepare(
+      `SELECT mem_id FROM memories
+       WHERE role_id = ? AND audience_id = ? AND checksum = ? AND status IN ('active', 'adopted')
+       LIMIT 1`,
+    ).get(roleId, audienceId, checksum) as { mem_id?: string } | undefined;
+    return row?.mem_id ? String(row.mem_id) : null;
+  }
+
+  bumpMemoryValidation(memId: string, nowIso: string): void {
+    this.connection.prepare(
+      `UPDATE memories
+       SET validated_count = validated_count + 1,
+           last_hit_at = ?
+       WHERE mem_id = ?`,
+    ).run(nowIso, memId);
+  }
+}

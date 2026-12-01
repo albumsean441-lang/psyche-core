@@ -1,0 +1,13 @@
+{
+  "name": "@dsh-companion-lab/governance",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "peerDependencies": {
+    "@dsh-companion-lab/protocol": "workspace:*",
+    "@dsh-companion-lab/storage": "workspace:*"
+  }
+}

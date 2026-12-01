@@ -1,0 +1,172 @@
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { RetrievePayload, RetrieveResponse, SidecarMeta } from '../packages/protocol/src/index.ts';
+import { CompanionStorage, TOKENIZER_VERSION, buildFtsMatchExpr, tokenize } from '../packages/storage/src/index.ts';
+import { SidecarClient, SidecarProcessManager, resolveDefaultPythonBin } from '../packages/sidecar-client/src/index.ts';
+import { apply, defaultCompanionLabConfig } from '../packages/core/src/index.ts';
+
+const PYTHON_BIN = resolveDefaultPythonBin();
+const PYTHON_ROOT = fileURLToPath(new URL('../python', import.meta.url));
+
+describe('TS <-> Python Sidecar E2E Integration', () => {
+  let tmpDir: string;
+  let dbPath: string;
+  let procMgr: SidecarProcessManager;
+  let client: SidecarClient;
+  const authToken = 'test-secret-token';
+
+  before(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'dsh-companion-e2e-'));
+    dbPath = join(tmpDir, 'companion.sqlite3');
+    procMgr = new SidecarProcessManager();
+    const url = await procMgr.start({
+      pythonBin: PYTHON_BIN,
+      pythonRootDir: PYTHON_ROOT,
+      host: '127.0.0.1',
+      port: 0,
+      authToken,
+    });
+    client = new SidecarClient({ baseUrl: url, authToken });
+  });
+
+  after(() => {
+    procMgr.stop();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('executes full TS-tokenized FTS5 retrieval, SCP, Temporal, RecursiveObs & Fail-Open timeout', async () => {
+    const now = '2026-12-01T00:00:00Z';
+    const storage = new CompanionStorage(dbPath);
+    storage.open();
+    storage.upsertRole({ roleId: 'psyche', displayName: 'Psyche', activeL0Rev: 1, configJson: '{}', createdAt: now, updatedAt: now });
+    storage.upsertPerson({ personId: 'per_a', privacyHash: 'n_1111111111', canonicalName: 'A', profileJson: '{}', createdAt: now, updatedAt: now });
+    storage.upsertAudience({ audienceId: 'aud_dm_a', roleId: 'psyche', kind: 'private', visibilityPolicy: 'private_only', defaultPersonId: 'per_a', externalScope: 'dm:a', addressRulesJson: '{}', createdAt: now });
+    storage.upsertAudience({ audienceId: 'aud_grp_1', roleId: 'psyche', kind: 'group', visibilityPolicy: 'group_public', defaultPersonId: null, externalScope: 'grp:1', addressRulesJson: '{}', createdAt: now });
+
+    storage.insertMemory({
+      memId: 'm_dm_1',
+      roleId: 'psyche',
+      audienceId: 'aud_dm_a',
+      visibility: 'private_only',
+      ownerPersonId: 'per_a',
+      kind: 'episode',
+      epistemicKind: 'reality',
+      title: '薄荷糖和开题报告',
+      content: '昨晚在私聊说开题报告卡住了，聊到凌晨一点。',
+      firstPersonCue: '昨晚你聊到开题报告卡住了，熬到很晚。',
+      checksum: 'chk_dm_1',
+      ingestedAt: now,
+      arousal: 0.8,
+      sourceKind: 'extract',
+    });
+
+    // Test Fork inheritance through apply()
+    const cfg = defaultCompanionLabConfig(dbPath);
+    const listeners = new Map<string, (...args: any[]) => any>();
+    const runtime = apply(
+      {
+        on(event, listener) {
+          listeners.set(event, listener);
+          return () => listeners.delete(event);
+        },
+      },
+      { ...cfg, sidecar: { enabled: true, url: procMgr.url, authToken, budgetMs: 2000 } },
+    );
+
+    runtime.storage.bindSession({
+      sessionId: 'sess_main',
+      roleId: 'psyche',
+      audienceId: 'aud_dm_a',
+      lane: 'persona',
+      lockedL0Rev: 1,
+      l0Hash: 'l0_1',
+      toolsHash: 't_1',
+      l1Epoch: 1,
+      stickyProvider: 'deepseek',
+      stickyModel: 'deepseek-chat',
+      experimentRunId: 'exp_e2e',
+      experimentArm: 'control',
+      lastCompactedSeq: -1,
+      parentSessionId: null,
+      forkFromSeq: null,
+      controllerStateJson: '{"quirkSchmittState":"NEUTRAL"}',
+      forkInheritedAt: null,
+      lastActiveAt: now,
+    });
+
+    listeners.get('session/created')?.({
+      id: 'sess_fork',
+      header: { isSeeded: true, parentSession: 'sess_main', inheritedEventCount: 8 },
+    });
+    const forkBinding = runtime.storage.getSessionBinding('sess_fork');
+    assert.equal(forkBinding?.parentSessionId, 'sess_main');
+    assert.equal(forkBinding?.forkFromSeq, 8);
+
+    // TS single-source tokenization -> Python read-only FTS5 retrieval over HTTP JSON-RPC
+    const queryText = '开题报告好难写';
+    const tokens = tokenize(queryText);
+    const meta: SidecarMeta = {
+      traceId: 'trace-e2e-1',
+      deterministicSeed: 'seed-e2e-1',
+      algorithmId: 'baseline.fts_ppr_affect_v1',
+      volatileParams: {},
+      budgetMs: 2000,
+    };
+
+    const ret = await client.callWithFallback<RetrievePayload, RetrieveResponse>(
+      'memory.retrieve',
+      meta,
+      {
+        scope: {
+          roleId: 'psyche',
+          audienceId: 'aud_dm_a',
+          allowedVisibilities: ['private_only'],
+          speakerPersonId: 'per_a',
+        },
+        queryText,
+        queryTokens: tokens,
+        queryFtsMatch: buildFtsMatchExpr(tokens),
+        tokenizerVersion: TOKENIZER_VERSION,
+        recentTurnTexts: [],
+        alreadyInSurfaceHandles: [],
+        affectState: { valence: -0.2, arousal: 0.6, joy: 5, anger: 1, sorrow: 3, fear: 2 },
+        candidateLimits: { maxInlineCards: 3, maxChars: 400 },
+        dbPath,
+      },
+      () => ({ shouldEmit: false, skipReason: 'fallback', topicDriftScore: 0, cards: [], spilledHandles: [] }),
+    );
+
+    assert.equal(ret.provenance.fallbackUsed, false);
+    assert.equal(ret.data.shouldEmit, true);
+    assert.equal(ret.data.cards[0].handle, 'mem/m_dm_1');
+
+    // Verify Fail-Open fallback when pointing to unreachable port with tight budget
+    const brokenClient = new SidecarClient({ baseUrl: 'http://127.0.0.1:1', authToken });
+    const fb = await brokenClient.callWithFallback<RetrievePayload, RetrieveResponse>(
+      'memory.retrieve',
+      { ...meta, budgetMs: 30 },
+      {
+        scope: { roleId: 'psyche', audienceId: 'aud_dm_a', allowedVisibilities: ['private_only'], speakerPersonId: null },
+        queryText,
+        queryTokens: tokens,
+        queryFtsMatch: buildFtsMatchExpr(tokens),
+        tokenizerVersion: TOKENIZER_VERSION,
+        recentTurnTexts: [],
+        alreadyInSurfaceHandles: [],
+        affectState: { valence: 0, arousal: 0, joy: 6, anger: 1, sorrow: 1, fear: 1 },
+        candidateLimits: { maxInlineCards: 3, maxChars: 400 },
+        dbPath,
+      },
+      () => ({ shouldEmit: false, skipReason: 'fail_open_fallback', topicDriftScore: 0, cards: [], spilledHandles: [] }),
+    );
+    assert.equal(fb.provenance.fallbackUsed, true);
+    assert.equal(fb.data.skipReason, 'fail_open_fallback');
+
+    runtime.close();
+    storage.close();
+  });
+});

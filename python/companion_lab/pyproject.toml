@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsh-companion-lab"
+version = "0.1.0"
+description = "Python research sidecar for DSH Companion Lab (SCP, Chronos/Aion, Recursive Observation, Datable Governance)"
+license = { text = "AGPL-3.0-only" }
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+fastapi = ["fastapi>=0.115", "uvicorn>=0.32", "pydantic>=2.9"]
+test = ["pytest>=8.0"]

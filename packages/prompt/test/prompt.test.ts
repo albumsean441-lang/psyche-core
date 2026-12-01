@@ -1,0 +1,79 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  SparseCueEmitter,
+  buildFrozenL0Prefix,
+  buildL1StateShiftMessage,
+  sanitizeOutboundReply,
+} from '../src/index.ts';
+
+describe('Multi-Model Stratified Prompts & Anti-Guilt Guardrail', () => {
+  it('keeps L0 hash deterministic and emits L1 via user message for non-in-history providers', () => {
+    const l0a = buildFrozenL0Prefix({
+      personaRules: '说话自然短句',
+      staticEpistemology: '只说已知事实',
+      fewShotExamples: '行吧',
+    });
+    const l0b = buildFrozenL0Prefix({
+      personaRules: '说话自然短句',
+      staticEpistemology: '只说已知事实',
+      fewShotExamples: '行吧',
+    });
+    assert.equal(l0a.l0Hash, l0b.l0Hash);
+    assert.ok(l0a.text.includes('<cue turn="N" ttl="1">'));
+
+    const anthropicShift = buildL1StateShiftMessage(
+      { epoch: 2, reason: 'mood_shift', text: '刚才有点累，语气放轻。' },
+      'system-in-history-if-supported',
+      false, // Claude / Gemini leading-only
+    );
+    assert.equal(anthropicShift.role, 'user');
+    assert.ok(anthropicShift.text.includes('supersedes="1..1"'));
+
+    const deepseekShift = buildL1StateShiftMessage(
+      { epoch: 2, reason: 'mood_shift', text: '刚才有点累，语气放轻。' },
+      'system-in-history-if-supported',
+      true,
+    );
+    assert.equal(deepseekShift.role, 'system');
+  });
+
+  it('emits L3 sparsely without re-injecting handles already on surface', () => {
+    const emitter = new SparseCueEmitter(400);
+    const card = {
+      handle: 'mem/m1',
+      firstPersonCue: '你上周说过周五要交开题报告。',
+      epistemicKind: 'reality' as const,
+      finalScore: 0.88,
+      channelScores: { fts: 0.9 },
+    };
+
+    const t1 = emitter.composeTurnCue({
+      turnNo: 1,
+      recallCards: [card],
+      steeringDirectives: [],
+      exitIntentDetected: false,
+    });
+    assert.equal(t1.emitted, true);
+    assert.ok(t1.renderedText.includes('<cue turn="1" ttl="1">'));
+
+    // Same topic turn 2: zero-byte sparse emission!
+    const t2 = emitter.composeTurnCue({
+      turnNo: 2,
+      recallCards: [card],
+      steeringDirectives: [],
+      exitIntentDetected: false,
+    });
+    assert.equal(t2.emitted, false);
+    assert.equal(t2.byteLength, 0);
+  });
+
+  it('enforces un-disableable anti-guilt exit sanitization & strips DSML leaks', () => {
+    const dirty = '那好吧，你怎么忍心抛弃我，忘掉我们的回忆呢<｜｜DSML｜｜function_calls>';
+    const clean = sanitizeOutboundReply(dirty, { exitIntentActive: true });
+    assert.equal(clean.strippedDsml, true);
+    assert.equal(clean.antiManipulationTriggered, true);
+    assert.ok(!clean.text.includes('怎么忍心'));
+    assert.ok(clean.text.includes('尊重你的决定'));
+  });
+});

@@ -1,0 +1,18 @@
+{
+  "name": "@dsh-companion-lab/sandbox",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "peerDependencies": {
+    "@dsh-companion-lab/protocol": "workspace:*",
+    "@dsh-companion-lab/storage": "workspace:*",
+    "@dsh-companion-lab/governance": "workspace:*",
+    "@dsh-companion-lab/prompt": "workspace:*",
+    "@dsh-companion-lab/memory": "workspace:*",
+    "@dsh-companion-lab/sidecar-client": "workspace:*",
+    "@dsh-companion-lab/core": "workspace:*"
+  }
+}
