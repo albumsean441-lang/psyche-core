@@ -1,18 +1,28 @@
 /**
- * Cold-Cache Extract-Before-Fold & Native DSH `surfaceOp: { op: 'replace' }` Compactor.
+ * Cold-Cache Extract-Before-Fold & Native DSH `surfaceOp: { op: 'replace', start, end }` Compactor.
  *
  * Engineering invariant:
  *   NEVER writes plugin-specific persistent @messageProjection event types into DSH logs.
  *   All cold-boundary folding and expired <cue> cleanup uses strictly standard DSH
- *   `user/message` replacement events (`surfaceOp: { op: 'replace', startSeq, endSeq }`),
- *   so unloading this plugin never bricks DSH replay or session reads.
+ *   `user/message` replacement events (`surfaceOp: { op: 'replace', start, end }` with
+ *   complete `sourceEventSeqs`), so unloading this plugin never bricks DSH replay or session reads.
  */
+
+import { randomUUID } from 'node:crypto';
+import type { VisibilityPolicy } from '../../protocol/src/index.ts';
+import type { CompanionStorage } from '../../storage/src/index.ts';
+import {
+  createDefaultEmbeddingProvider,
+  embeddingContentHash,
+  type EmbeddingProvider,
+} from './embeddings.ts';
 
 export interface DshSurfaceNodeView {
   readonly seq: number;
   readonly type: 'system/message' | 'developer/message' | 'user/message' | 'assistant/message' | 'tool/result';
   readonly sourceKind?: string;
   readonly text: string;
+  readonly hasToolCalls?: boolean;
 }
 
 export interface DshSurfaceSessionLike {
@@ -30,10 +40,169 @@ export interface DshSurfaceSessionLike {
   ): number;
 }
 
+export interface RealDshSessionLike {
+  readonly id: string;
+  readonly events: readonly {
+    readonly seq: number;
+    readonly type: string;
+    readonly data?: unknown;
+    readonly surfaceOp?: 'append' | { readonly op: 'replace'; readonly start: number; readonly end: number };
+  }[];
+  readonly surface: {
+    readonly nodes: readonly number[];
+    readonly replaceGeneration?: number;
+  };
+  append(
+    type: 'user/message',
+    data: {
+      readonly id: string;
+      readonly role: 'user';
+      readonly content: readonly { readonly type: 'text'; readonly text: string }[];
+      readonly source: {
+        readonly kind: 'plugin';
+        readonly plugin: string;
+        readonly form: 'notice';
+        readonly summary: string;
+      };
+    },
+    intent: {
+      readonly surfaceOp: { readonly op: 'replace'; readonly start: number; readonly end: number };
+      readonly sourceEventSeqs: number[];
+    },
+  ): { readonly seq: number } | number;
+}
+
 export interface FoldPlan {
   readonly extractSlice: readonly DshSurfaceNodeView[];
   readonly foldRange: { readonly startSeq: number; readonly endSeq: number; readonly sourceSeqs: readonly number[] } | null;
   readonly isolatedCueSeqsToNeutralize: readonly number[];
+}
+
+function extractTextFromBlocks(blocks: unknown): { readonly text: string; readonly hasToolCalls: boolean } {
+  if (!Array.isArray(blocks)) return { text: '', hasToolCalls: false };
+  const parts: string[] = [];
+  let hasToolCalls = false;
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+    const b = block as Record<string, unknown>;
+    if (b.type === 'text' && typeof b.text === 'string') {
+      parts.push(b.text);
+    } else if (b.type === 'tool-call') {
+      hasToolCalls = true;
+    } else if (b.type === 'tool-result' && Array.isArray(b.content)) {
+      const inner = extractTextFromBlocks(b.content);
+      if (inner.text) parts.push(inner.text);
+    }
+  }
+  return { text: parts.join('\n').trim(), hasToolCalls };
+}
+
+function classifyDshEventSource(
+  type: string,
+  data: Record<string, unknown> | undefined,
+  text: string,
+): string | undefined {
+  if (type !== 'user/message' || !data) return undefined;
+  const source = data.source as Record<string, unknown> | undefined;
+  if (!source) return 'user';
+  if (source.kind === 'compact-checkpoint') return 'compact-checkpoint';
+  if (source.kind === 'plugin') {
+    if (source.plugin === 'dsh-companion-lab') {
+      if (text.startsWith('<cue')) return 'companion-cue';
+      if (text.startsWith('<state-shift')) return 'companion-state-shift';
+      if (text.startsWith('[Episode digest') || text === '[expired turn cue]') {
+        return 'compact-checkpoint';
+      }
+      return 'companion-plugin';
+    }
+    return 'runtime-context';
+  }
+  return typeof source.kind === 'string' ? source.kind : 'user';
+}
+
+export function projectDshSessionSurface(session: RealDshSessionLike): DshSurfaceNodeView[] {
+  const views: DshSurfaceNodeView[] = [];
+  for (const seq of session.surface.nodes) {
+    const ev = session.events[seq];
+    if (!ev) continue;
+    const data = ev.data && typeof ev.data === 'object' ? (ev.data as Record<string, unknown>) : undefined;
+    if (ev.type === 'user/message') {
+      const { text } = extractTextFromBlocks(data?.content);
+      views.push({
+        seq: ev.seq,
+        type: 'user/message',
+        sourceKind: classifyDshEventSource(ev.type, data, text),
+        text,
+      });
+    } else if (ev.type === 'assistant/message') {
+      const msg = data?.message && typeof data.message === 'object' ? (data.message as Record<string, unknown>) : data;
+      const { text, hasToolCalls } = extractTextFromBlocks(msg?.content);
+      views.push({
+        seq: ev.seq,
+        type: 'assistant/message',
+        text,
+        hasToolCalls,
+      });
+    } else if (ev.type === 'tool/result') {
+      const msg = data?.message && typeof data.message === 'object' ? (data.message as Record<string, unknown>) : data;
+      const { text } = extractTextFromBlocks(msg?.content);
+      views.push({
+        seq: ev.seq,
+        type: 'tool/result',
+        text,
+      });
+    }
+  }
+  return views;
+}
+
+export function isRealDshSession(
+  session: DshSurfaceSessionLike | RealDshSessionLike,
+): session is RealDshSessionLike {
+  return (
+    typeof session === 'object' &&
+    session !== null &&
+    'surface' in session &&
+    typeof (session as RealDshSessionLike).surface === 'object' &&
+    Array.isArray((session as RealDshSessionLike).surface?.nodes) &&
+    Array.isArray((session as RealDshSessionLike).events)
+  );
+}
+
+export function adaptDshSessionForCompactor(dshSession: RealDshSessionLike): DshSurfaceSessionLike {
+  return {
+    get id(): string {
+      return dshSession.id;
+    },
+    get surfaceNodes(): readonly DshSurfaceNodeView[] {
+      return projectDshSessionSurface(dshSession);
+    },
+    append(_type, data): number {
+      const text = data.content.map((c) => c.text).join('\n');
+      const firstLine = text.split('\n')[0]?.trim() || 'Companion surface fold';
+      const summary = firstLine.length > 118 ? `${firstLine.slice(0, 117)}…` : firstLine;
+      const msg = Object.freeze({
+        id: randomUUID(),
+        role: 'user' as const,
+        content: Object.freeze(data.content.map((c) => Object.freeze({ type: 'text' as const, text: c.text }))),
+        source: Object.freeze({
+          kind: 'plugin' as const,
+          plugin: 'dsh-companion-lab',
+          form: 'notice' as const,
+          summary,
+        }),
+      });
+      const res = dshSession.append('user/message', msg, {
+        surfaceOp: {
+          op: 'replace',
+          start: data.surfaceOp.startSeq,
+          end: data.surfaceOp.endSeq,
+        },
+        sourceEventSeqs: [...data.sourceEventSeqs],
+      });
+      return typeof res === 'number' ? res : res.seq;
+    },
+  };
 }
 
 export function planColdCacheFold(
@@ -43,8 +212,8 @@ export function planColdCacheFold(
   const retainCount = Math.max(2, opts.retainRecentTurns ?? 6);
   const minFoldNodes = Math.max(2, opts.minFoldNodes ?? 4);
 
-  // Never touch surface node 0 (L0 frozen system/message)
-  const nonHead = nodes.filter((n) => n.seq > 0);
+  // Never touch frozen head system/developer messages
+  const nonHead = nodes.filter((n) => n.type !== 'system/message' && n.type !== 'developer/message');
   if (nonHead.length <= retainCount) {
     // Only neutralize isolated expired companion-cue nodes inside retained window (excluding very latest turn)
     const latestSeq = nonHead.at(-1)?.seq ?? -1;
@@ -58,7 +227,16 @@ export function planColdCacheFold(
     };
   }
 
-  const cutIdx = nonHead.length - retainCount;
+  let cutIdx = nonHead.length - retainCount;
+
+  // Tool-call boundary safety: never split an assistant tool-call from its following tool/result(s)
+  while (cutIdx > 0 && nonHead[cutIdx]?.type === 'tool/result') {
+    cutIdx -= 1;
+  }
+  while (cutIdx > 0 && nonHead[cutIdx - 1]?.type === 'assistant/message' && nonHead[cutIdx - 1]?.hasToolCalls) {
+    cutIdx -= 1;
+  }
+
   const foldCandidates = nonHead.slice(0, cutIdx);
   const retainedTail = nonHead.slice(cutIdx);
   const latestTailSeq = retainedTail.at(-1)?.seq ?? -1;
@@ -79,7 +257,11 @@ export function planColdCacheFold(
   const endSeq = foldCandidates[foldCandidates.length - 1].seq;
   const sourceSeqs = foldCandidates.map((n) => n.seq);
   const extractSlice = foldCandidates.filter(
-    (n) => n.sourceKind !== 'companion-cue' && n.sourceKind !== 'runtime-context',
+    (n) =>
+      n.sourceKind !== 'companion-cue' &&
+      n.sourceKind !== 'companion-state-shift' &&
+      n.sourceKind !== 'runtime-context' &&
+      n.sourceKind !== 'compact-checkpoint',
   );
 
   return {
@@ -91,29 +273,96 @@ export function planColdCacheFold(
 
 export class CompanionColdCompactor {
   async runColdMaintenance(params: {
-    readonly session: DshSurfaceSessionLike;
-    readonly extractBeforeFold: (nodes: readonly DshSurfaceNodeView[]) => Promise<void>;
+    readonly session: DshSurfaceSessionLike | RealDshSessionLike;
+    readonly extractBeforeFold: (nodes: readonly DshSurfaceNodeView[]) => Promise<readonly string[] | void>;
     readonly summarizeEpisode: (nodes: readonly DshSurfaceNodeView[]) => Promise<{ readonly handle: string; readonly summary: string }>;
     readonly retainRecentTurns?: number;
-  }): Promise<{ readonly folded: boolean; readonly cuesCleaned: number; readonly newWatermarkSeq: number | null }> {
-    const plan = planColdCacheFold(params.session.surfaceNodes, {
+    readonly minFoldNodes?: number;
+    readonly storage?: CompanionStorage;
+    readonly scope?: {
+      readonly roleId: string;
+      readonly audienceId: string;
+      readonly visibility: VisibilityPolicy;
+      readonly ownerPersonId?: string | null;
+    };
+    readonly nowIso?: string;
+    readonly embedder?: EmbeddingProvider;
+  }): Promise<{
+    readonly folded: boolean;
+    readonly cuesCleaned: number;
+    readonly newWatermarkSeq: number | null;
+    readonly digestHandle: string | null;
+    readonly extractedHandles: readonly string[];
+    readonly replacementSeq: number | null;
+  }> {
+    const session = isRealDshSession(params.session)
+      ? adaptDshSessionForCompactor(params.session)
+      : params.session;
+
+    const plan = planColdCacheFold(session.surfaceNodes, {
       retainRecentTurns: params.retainRecentTurns,
+      minFoldNodes: params.minFoldNodes,
     });
 
     let folded = false;
     let newWatermarkSeq: number | null = null;
+    let digestHandle: string | null = null;
+    let extractedHandles: readonly string[] = [];
+    let replacementSeq: number | null = null;
 
     if (plan.foldRange !== null) {
       // Step 1: Extract raw dialogue into LivingMemory BEFORE folding
       if (plan.extractSlice.length > 0) {
-        await params.extractBeforeFold(plan.extractSlice);
+        const extracted = await params.extractBeforeFold(plan.extractSlice);
+        if (Array.isArray(extracted)) {
+          extractedHandles = extracted;
+        }
       }
 
-      // Step 2: Fold range via standard DSH native `surfaceOp: { op: 'replace' }`
+      // Step 2: Summarize episode, register episode_digest + derived_from edges, then replace surface
       const digest = await params.summarizeEpisode(plan.extractSlice);
-      const digestText = `[Episode digest ${digest.handle} — background continuity only]\n${digest.summary.trim()}`;
+      const cleanSummary = digest.summary.trim();
+      digestHandle = digest.handle.startsWith('ep/') ? digest.handle : `ep/${digest.handle}`;
 
-      params.session.append('user/message', {
+      if (params.storage && params.scope) {
+        const nowIso = params.nowIso ?? new Date().toISOString();
+        const registeredHandle = params.storage.registerEpisodeDigest({
+          digestId: digestHandle.replace(/^ep\//, ''),
+          roleId: params.scope.roleId,
+          audienceId: params.scope.audienceId,
+          visibility: params.scope.visibility,
+          ownerPersonId: params.scope.ownerPersonId ?? null,
+          title: `Episode ${plan.foldRange.startSeq}..${plan.foldRange.endSeq}`,
+          summary: cleanSummary,
+          sessionId: session.id,
+          startSeq: plan.foldRange.startSeq,
+          endSeq: plan.foldRange.endSeq,
+          derivedMemoryHandles: extractedHandles,
+          nowIso,
+        });
+        digestHandle = registeredHandle;
+
+        // Index episode digest vector for semantic recall as well
+        try {
+          const embedder = params.embedder ?? createDefaultEmbeddingProvider();
+          const emb = await embedder.embedOne(cleanSummary);
+          const epMemId = `ep_${registeredHandle.replace(/^ep\//, '')}`;
+          params.storage.upsertMemoryVecChunk({
+            memId: epMemId,
+            chunkSeq: 0,
+            chunkText: cleanSummary,
+            modelId: emb.modelId,
+            embedding: emb.vector,
+            contentHash: embeddingContentHash(cleanSummary),
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      const digestText = `[Episode digest ${digestHandle} — background continuity only]\n${cleanSummary}`;
+
+      replacementSeq = session.append('user/message', {
         role: 'user',
         content: [{ type: 'text', text: digestText }],
         source: { kind: 'compact-checkpoint' },
@@ -130,7 +379,7 @@ export class CompanionColdCompactor {
 
     // Step 3: Clean up isolated expired <cue> nodes in retained tail via native single-seq replace
     for (const seq of plan.isolatedCueSeqsToNeutralize) {
-      params.session.append('user/message', {
+      session.append('user/message', {
         role: 'user',
         content: [{ type: 'text', text: '[expired turn cue]' }],
         source: { kind: 'compact-checkpoint' },
@@ -147,6 +396,9 @@ export class CompanionColdCompactor {
       folded,
       cuesCleaned: plan.isolatedCueSeqsToNeutralize.length,
       newWatermarkSeq,
+      digestHandle,
+      extractedHandles,
+      replacementSeq,
     };
   }
 }

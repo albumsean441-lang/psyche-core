@@ -4,6 +4,7 @@ import type { DshLlmLike } from '../../protocol/src/index.ts';
 import { CompanionStorage } from '../../storage/src/index.ts';
 import { GovernanceLedger } from '../../governance/src/index.ts';
 import {
+  DEFAULT_ROBOTIC_JARGON_TERMS,
   MANDATORY_ANTI_GUILT_REDLINE,
   MANDATORY_STATIC_EPISTEMOLOGY,
   compileAndLockL0Revision,
@@ -63,6 +64,11 @@ describe('Rigid L0 Persona Compiler & Immutability Lock', () => {
     assert.equal(bundle.spec.staticEpistemology, MANDATORY_STATIC_EPISTEMOLOGY);
     assert.ok(bundle.rendered.text.includes(MANDATORY_ANTI_GUILT_REDLINE));
     assert.ok(bundle.rendered.text.includes('好的主人'));
+    assert.ok(!bundle.rendered.text.includes('targetQuirkRate='));
+    assert.ok(bundle.rendered.text.includes('熟人'));
+    for (const jargon of DEFAULT_ROBOTIC_JARGON_TERMS) {
+      assert.ok(bundle.spec.bannedPhrases.includes(jargon));
+    }
 
     const exitShot = bundle.spec.fewShotScenarios.find((s) => s.scenario === 'graceful_exit')!;
     assert.ok(!exitShot.assistantReply.includes('怎么忍心'));

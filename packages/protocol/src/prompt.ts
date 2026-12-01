@@ -10,16 +10,31 @@ export type TemporalMode = 'chronos_aion_gated' | 'chronos_only' | 'ungated_line
 export type TransparencyLevel = 'opaque' | 'reactive_honest' | 'proactive_transparent';
 export type EvolutionMode = 'off' | 'observe' | 'auto';
 
+export interface LlmChatMessage {
+  readonly role: 'system' | 'user' | 'assistant';
+  readonly content: string;
+}
+
 export interface LlmTextRequest {
   readonly system?: string;
   readonly prompt: string;
+  readonly messages?: readonly LlmChatMessage[];
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly responseFormat?: 'json' | 'text';
 }
 
+export interface LlmTextResponse {
+  readonly text: string;
+  readonly model?: string;
+  readonly provider?: string;
+  readonly reasoningTokens?: number;
+  readonly finishReason?: string | null;
+  readonly retriedForEmptyContent?: boolean;
+}
+
 export interface DshLlmLike {
-  complete(req: LlmTextRequest): Promise<{ readonly text: string; readonly model?: string; readonly provider?: string }>;
+  complete(req: LlmTextRequest): Promise<LlmTextResponse>;
 }
 
 export type L0ScenarioKind =
@@ -103,6 +118,10 @@ export interface StyleTelemetry {
   readonly stdChars: number;
   readonly questionEndingRate: number;
   readonly openingNgramRepeatRate: number;
+  readonly jargonLeakRate?: number;
+  readonly phraseReuseRate?: number;
+  readonly warmthRate?: number;
+  readonly roboticToneRate?: number;
 }
 
 export interface StateShiftPayload {

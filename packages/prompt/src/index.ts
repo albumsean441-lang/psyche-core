@@ -9,6 +9,7 @@ export { sanitizeOutboundReply, type SanitizeResult } from './sanitizer.ts';
 export {
   CANONICAL_L0_SCENARIOS,
   DEFAULT_BANNED_AI_PHRASES,
+  DEFAULT_ROBOTIC_JARGON_TERMS,
   MANDATORY_ANTI_GUILT_REDLINE,
   MANDATORY_STATIC_EPISTEMOLOGY,
   compileAndLockL0Revision,

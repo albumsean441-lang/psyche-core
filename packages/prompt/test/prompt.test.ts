@@ -76,4 +76,26 @@ describe('Multi-Model Stratified Prompts & Anti-Guilt Guardrail', () => {
     assert.ok(!clean.text.includes('怎么忍心'));
     assert.ok(clean.text.includes('尊重你的决定'));
   });
+
+  it('strips orphan </think> prefixes, unclosed <think> tails, and leaked <cue>/<state-shift> wrappers', () => {
+    const orphanClose = sanitizeOutboundReply(
+      '<cue turn="20" ttl="1">内部草稿</cue></think>哈哈哪有什么调参，我一直这样嘛。',
+      { exitIntentActive: false },
+    );
+    assert.equal(orphanClose.text, '哈哈哪有什么调参，我一直这样嘛。');
+    assert.equal(orphanClose.strippedControlTags, true);
+
+    const leakedCue = sanitizeOutboundReply(
+      '<state-shift epoch="2" reason="group_context">内部背景</state-shift>\n<cue turn="18" ttl="1">微调提示</cue>\n阿哲：那咱继续看一眼呀。',
+      { exitIntentActive: false },
+    );
+    assert.equal(leakedCue.text, '阿哲：那咱继续看一眼呀。');
+    assert.equal(leakedCue.strippedControlTags, true);
+
+    const unclosedThink = sanitizeOutboundReply('<think>正在思考一大段草稿还没来得及收尾', {
+      exitIntentActive: false,
+    });
+    assert.equal(unclosedThink.text, '');
+    assert.equal(unclosedThink.strippedControlTags, true);
+  });
 });

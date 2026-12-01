@@ -19,6 +19,7 @@ async function main(): Promise<void> {
       'api-base': { type: 'string' },
       'api-key': { type: 'string' },
       model: { type: 'string' },
+      'disable-thinking': { type: 'boolean', default: false },
       'evolve-every': { type: 'string', default: '15' },
       events: { type: 'string' },
       python: { type: 'string' },
@@ -44,6 +45,7 @@ async function main(): Promise<void> {
     apiBase: values['api-base'] ? String(values['api-base']) : undefined,
     apiKey: values['api-key'] ? String(values['api-key']) : undefined,
     model: values.model ? String(values.model) : undefined,
+    disableThinking: Boolean(values['disable-thinking']),
     evolveEveryNTurns: Number(values['evolve-every']),
     exogenousEvents,
     pythonBin: values.python ? String(values.python) : undefined,
@@ -54,5 +56,5 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   process.stderr.write(`${err instanceof Error ? err.stack : String(err)}\n`);
-  process.exit(1);
+  process.exitCode = 1;
 });

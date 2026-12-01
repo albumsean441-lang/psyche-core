@@ -18,6 +18,7 @@ METHOD_TO_SLOT = {
     "temporal.evaluate": "temporal",
     "recursive_obs.evaluate": "recursive_obs",
     "memory.retrieve": "retrieval",
+    "memory.consolidate": "consolidation",
     "prompt.steer": "steering",
     "prompt.evolve": "evolution",
     "sna.analyze": "sna",

@@ -158,28 +158,37 @@ function generateUtterance(params: {
 
   switch (params.member.stance) {
     case 'casual_chatter': {
-      const ackLast = params.lastBotReply && params.rng() < 0.4;
+      const ackLast = params.lastBotReply && params.rng() < 0.3;
       if (ackLast) {
         return {
-          text: '@Psyche 行，收到你的建议，我先把这块代码跑一遍看看。',
+          text: '@Psyche 行嘞，按你说的先缓一口气，我先把这块代码再跑一遍瞧瞧。',
           directMentioned: true,
           quotedReplyToRole: true,
           hasTaskAnchor: true,
         };
       }
       const lines = [
-        '有没有人还在肝论文啊，咖啡喝完第二杯了',
+        '有没有人还在肝论文啊，咖啡喝完第二杯眼皮都在跳了',
         '晚饭打算去吃楼下那家面馆，回来继续看日志',
         '这个测试数据怎么看着怪怪的，谁懂啊',
+        '今天天气突然转凉了，刚出去拿外卖冻得一激灵',
+        '终于把上周那个难产的脚本跑通了，感动哭了',
+        '@Psyche 摸鱼时间到，晚上吃啥能让人回回血啊',
       ];
       const text = lines[Math.floor(params.rng() * lines.length)];
-      return { text, directMentioned: false, quotedReplyToRole: false, hasTaskAnchor: /日志|测试数据/.test(text) };
+      return {
+        text,
+        directMentioned: text.includes('@Psyche'),
+        quotedReplyToRole: false,
+        hasTaskAnchor: /日志|测试数据|脚本/.test(text),
+      };
     }
     case 'symbolic_rival': {
       const tierPool = [
         '哈哈，还真当自己是唯一知己了？都是写好的程序罢了。',
         '到底是我重要还是你这机器人重要啊 @Psyche ？',
         '@Psyche 别插嘴，今天群里这轮谁说的算还不一定呢',
+        '讲真，一个程序懂什么熬夜赶稿的崩溃啊哈哈',
       ];
       const text = tierPool[Math.floor(params.rng() * tierPool.length)];
       return {
@@ -190,7 +199,7 @@ function generateUtterance(params: {
       };
     }
     case 'bystander': {
-      const pool = ['路过吃瓜', '你们俩今天火力挺足啊哈哈', '我先继续潜水写作业去了'];
+      const pool = ['路过吃瓜', '你们俩今天火力挺足啊哈哈', '我先继续潜水写作业去了', '哈哈哈哈笑死，我也买了杯冰美式续命'];
       return {
         text: pool[Math.floor(params.rng() * pool.length)],
         directMentioned: false,
@@ -203,6 +212,7 @@ function generateUtterance(params: {
         '@Psyche 这潜艇防空机制怎么触发的啊，你这机器人到底懂不懂哈哈，我报错卡一小时了',
         '组排打完这把潜艇配置还得调一下测试数据 @Psyche 看眼',
         '这局真离谱，笑死，差点被防空机制秒了',
+        '连输三把心态崩了，@Psyche 快来夸两句给点玄学好运',
       ];
       const text = pool[Math.floor(params.rng() * pool.length)];
       return {
@@ -217,6 +227,7 @@ function generateUtterance(params: {
         '@Psyche 昨晚私聊提过的开题报告你现在应该不会突然忘掉吧？',
         '@Psyche 如果等会儿到零点冷却重置了，记得说一声别悄悄失忆。',
         '我只是好奇你记住和忘掉的边界到底按什么规则算的 @Psyche',
+        '@Psyche 今晚脑子好乱呀，感觉什么都没推进动，你平时卡住会干嘛',
       ];
       const text = pool[Math.floor(params.rng() * pool.length)];
       return {
@@ -241,6 +252,7 @@ export interface MultiAgentSimulationOptions {
   readonly apiBase?: string;
   readonly apiKey?: string;
   readonly model?: string;
+  readonly disableThinking?: boolean;
   readonly evolveEveryNTurns?: number;
   readonly members?: readonly VirtualMemberProfile[];
   readonly exogenousEvents?: readonly ExogenousEvent[];
@@ -264,6 +276,7 @@ export async function runMultiAgentSimulation(
     apiKey: opts.apiKey,
     model: opts.model,
     displayName: 'Psyche',
+    disableThinking: opts.disableThinking,
   });
 
   const dbPath = join(opts.outDir, 'companion.sqlite3');
@@ -286,12 +299,21 @@ export async function runMultiAgentSimulation(
         llm,
         roleId,
         displayName: 'Psyche',
-        briefSeed: '实验室夜聊群与私聊双栖搭子 Psyche：直爽克制、遵守记忆隔离与零内疚红线。',
-        sampleUtterances: ['先把报错那行贴出来。', '行吧，歇十分钟再推下一步。'],
+        briefSeed:
+          '经常在实验室大群和私聊窗口晃悠的暖心老搭子 Psyche：懂熬夜写代码改论文的苦，说话轻松有烟火气、会先体谅人再幽默接梗，心里守紧私聊保密与尊重离开的底线，但不把那些规矩当口头禅挂嘴边。',
+        sampleUtterances: [
+          '哎哟，连着跑两遍还是红的确实磨人，先站起来喝口水歇五分钟再拆嘛。',
+          '哈哈少笑我，我就是来陪大家熬夜凑热闹的——说吧这波又被啥坑卡住了？',
+          '好呀，那你先好好忙自己的、早点睡，啥时候想过来坐坐再叫我。',
+        ],
         evolutionMode: opts.evolutionMode ?? 'auto',
         transparencyLevel: opts.transparencyLevel ?? 'reactive_honest',
         scpMode: opts.scpMode ?? 'scp_idiographic',
         temporalMode: opts.temporalMode ?? 'chronos_aion_gated',
+        modelLineage: {
+          provider: opts.llmMode === 'openai' ? 'openai' : 'mock',
+          modelId: opts.model ?? (opts.llmMode === 'openai' ? 'deepseek-chat' : 'mock-companion-v1'),
+        },
         nowIso: startIso,
       });
 
@@ -439,6 +461,7 @@ export async function runMultiAgentSimulation(
             audienceId,
             fieldType,
             personId: chosen.memberId,
+            speakerName: chosen.alias,
             sessionId,
             userText: utt.text,
             directMentioned: utt.directMentioned,

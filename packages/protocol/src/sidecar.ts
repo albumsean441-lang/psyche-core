@@ -3,7 +3,7 @@
  */
 
 import type { FieldType, VisibilityPolicy } from './identity.ts';
-import type { RecallCard } from './memory.ts';
+import type { MemoryStatus, RecallCard } from './memory.ts';
 import type {
   EvolutionMode,
   EvolvedConstraintRecord,
@@ -70,6 +70,8 @@ export interface RetrievePayload {
   readonly queryTokens: readonly string[];
   readonly queryFtsMatch: string;
   readonly tokenizerVersion: string;
+  readonly queryVector?: readonly number[] | null;
+  readonly embeddingModelId?: string | null;
   readonly recentTurnTexts: readonly string[];
   readonly alreadyInSurfaceHandles: readonly string[];
   readonly affectState: {
@@ -280,4 +282,71 @@ export interface PromptEvolveResponse {
   readonly activeConstraintsHash: string;
   readonly l1ShiftText: string | null;
   readonly auditNotes: readonly string[];
+}
+
+export interface ConsolidatePayload {
+  readonly dbPath: string;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly nowIso: string;
+  readonly allowedVisibilities?: readonly VisibilityPolicy[];
+  readonly fadeMemAgeThreshold?: number;
+  readonly fadeMemCooldownDays?: number;
+  readonly maxConflictsPerCycle?: number;
+  readonly autoSupersedeConfidence?: number;
+}
+
+export interface MemoryConsolidationUpdateIntent {
+  readonly memId: string;
+  readonly nextHalfLifeDays: number;
+  readonly nextRelevancy: number;
+  readonly nextStatus: MemoryStatus;
+  readonly validTo: string | null;
+  readonly closedAt: string | null;
+  readonly supersededBy: string | null;
+  readonly retentionScore: number;
+  readonly reason: string;
+}
+
+export interface MemoryConflictIntent {
+  readonly conflictId: string;
+  readonly newMemId: string;
+  readonly oldMemId: string;
+  readonly basis: string;
+  readonly evidenceJson: string;
+  readonly preVerdict: 'supersede_old' | 'both_valid' | 'needs_review';
+  readonly preReason: string;
+  readonly status: 'pending' | 'approved' | 'both_valid' | 'rejected';
+}
+
+export interface RecallEdgeIntent {
+  readonly srcHandle: string;
+  readonly dstHandle: string;
+  readonly edgeType:
+    | 'supersedes'
+    | 'conflicts_with'
+    | 'derived_from'
+    | 'episodic_anchor'
+    | 'involves_person';
+  readonly weight: number;
+  readonly validAt: string;
+  readonly instructionHint?: string | null;
+}
+
+export interface ConsolidateResponse {
+  readonly scannedCount: number;
+  readonly memoryUpdates: readonly MemoryConsolidationUpdateIntent[];
+  readonly newConflicts: readonly MemoryConflictIntent[];
+  readonly edgeIntents: readonly RecallEdgeIntent[];
+  readonly invalidateEdges?: readonly {
+    readonly srcHandle: string;
+    readonly dstHandle: string;
+    readonly edgeType: string;
+  }[];
+  readonly stats: {
+    readonly reinforcedCount: number;
+    readonly agedCount: number;
+    readonly conflictCount: number;
+    readonly supersededCount: number;
+  };
 }

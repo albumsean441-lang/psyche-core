@@ -1,14 +1,49 @@
-import type { VolatileExperimentConfig } from '../../protocol/src/index.ts';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { FieldType, VisibilityPolicy, VolatileExperimentConfig } from '../../protocol/src/index.ts';
 import { DEFAULT_DEBOUNCE_POLICY, type DebouncePolicy } from './debounce.ts';
 import { DEFAULT_FAST_GATE_CONFIG, type FastGateConfig } from './fast-gate.ts';
 
+export interface AutoBindScopeConfig {
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly kind: 'private' | 'group' | 'role_self' | 'session_isolated';
+  readonly visibilityPolicy: VisibilityPolicy;
+  readonly personId?: string | null;
+  readonly personName?: string;
+}
+
 export interface CompanionLabConfig {
   readonly dbPath: string;
+  readonly roleId?: string;
+  readonly autoBindDefaultScope?: AutoBindScopeConfig;
   readonly sidecar: {
     readonly enabled: boolean;
     readonly url?: string;
     readonly authToken?: string;
+    readonly pythonBin?: string;
+    readonly pythonRootDir?: string;
+    readonly host?: string;
+    readonly port?: number;
     readonly budgetMs: number;
+  };
+  readonly embeddings?: {
+    readonly baseUrl?: string;
+    readonly apiKey?: string;
+    readonly apiKeyEnv?: string;
+    readonly model?: string;
+    readonly localDims?: number;
+  };
+  readonly llmRoute?: {
+    readonly provider?: string;
+    readonly model?: string;
+  };
+  readonly l0Persona?: {
+    readonly roleName?: string;
+    readonly personaBrief?: string;
+    readonly sampleUtterances?: readonly string[];
+    readonly autoCompileViaLlm?: boolean;
   };
   readonly experiment: VolatileExperimentConfig;
   readonly debounce?: Partial<DebouncePolicy>;
@@ -18,9 +53,15 @@ export interface CompanionLabConfig {
 export function defaultCompanionLabConfig(dbPath: string): CompanionLabConfig {
   return {
     dbPath,
+    roleId: 'companion-default',
     sidecar: {
       enabled: true,
+      host: '127.0.0.1',
+      port: 0,
       budgetMs: 250,
+    },
+    embeddings: {
+      localDims: 128,
     },
     experiment: {
       scpMode: 'scp_idiographic',
@@ -37,3 +78,314 @@ export function defaultCompanionLabConfig(dbPath: string): CompanionLabConfig {
     fastGate: { ...DEFAULT_FAST_GATE_CONFIG },
   };
 }
+
+/**
+ * Normalize either a structured `CompanionLabConfig` or a Cordis YAML patch config
+ * (where experimental knobs may live either under `experiment.*` or flat at top level).
+ */
+export function resolveCompanionLabConfig(raw: Record<string, unknown> | CompanionLabConfig | undefined): CompanionLabConfig {
+  const input = (raw ?? {}) as Record<string, unknown>;
+  const base = defaultCompanionLabConfig(
+    typeof input.dbPath === 'string' && input.dbPath.trim().length > 0
+      ? input.dbPath.trim()
+      : ':memory:',
+  );
+
+  const rawSidecar = (input.sidecar && typeof input.sidecar === 'object' ? input.sidecar : {}) as Record<string, unknown>;
+  const rawExp = (input.experiment && typeof input.experiment === 'object' ? input.experiment : {}) as Record<string, unknown>;
+  const rawScp = (input.scp && typeof input.scp === 'object' ? input.scp : {}) as Record<string, unknown>;
+  const rawTemporal = (input.temporal && typeof input.temporal === 'object' ? input.temporal : {}) as Record<string, unknown>;
+  const rawRecObs = (input.recursiveObs && typeof input.recursiveObs === 'object' ? input.recursiveObs : {}) as Record<string, unknown>;
+  const rawPrompt = (input.prompt && typeof input.prompt === 'object' ? input.prompt : {}) as Record<string, unknown>;
+  const rawEvolution = (input.evolution && typeof input.evolution === 'object' ? input.evolution : {}) as Record<string, unknown>;
+  const rawEmb = (input.embeddings && typeof input.embeddings === 'object' ? input.embeddings : {}) as Record<string, unknown>;
+  const rawLlmRoute = (input.llmRoute && typeof input.llmRoute === 'object' ? input.llmRoute : {}) as Record<string, unknown>;
+  const rawL0 = (input.l0Persona && typeof input.l0Persona === 'object' ? input.l0Persona : {}) as Record<string, unknown>;
+  const rawAutoBind =
+    input.autoBindDefaultScope && typeof input.autoBindDefaultScope === 'object'
+      ? (input.autoBindDefaultScope as Record<string, unknown>)
+      : null;
+
+  const sidecarBudgetMs = Number(
+    (typeof rawSidecar.budgetMs === 'number' && rawSidecar.budgetMs !== base.sidecar.budgetMs
+      ? rawSidecar.budgetMs
+      : undefined) ??
+      rawExp.sidecarBudgetMs ??
+      input.sidecarBudgetMs ??
+      rawSidecar.budgetMs ??
+      base.experiment.sidecarBudgetMs,
+  );
+
+  const autoBindEnabled =
+    rawAutoBind !== null &&
+    rawAutoBind.enabled !== false &&
+    typeof rawAutoBind.audienceId === 'string' &&
+    rawAutoBind.audienceId.trim().length > 0;
+
+  const autoBindDefaultScope: AutoBindScopeConfig | undefined = autoBindEnabled
+    ? {
+        roleId: String(rawAutoBind!.roleId ?? input.roleId ?? base.roleId ?? 'companion-default'),
+        audienceId: String(rawAutoBind!.audienceId),
+        kind: (rawAutoBind!.kind as AutoBindScopeConfig['kind']) ?? 'private',
+        visibilityPolicy: (rawAutoBind!.visibilityPolicy as VisibilityPolicy) ?? 'private_only',
+        personId: rawAutoBind!.personId == null ? null : String(rawAutoBind!.personId),
+        personName: rawAutoBind!.personName == null ? undefined : String(rawAutoBind!.personName),
+      }
+    : undefined;
+
+  return {
+    dbPath: base.dbPath,
+    roleId: typeof input.roleId === 'string' && input.roleId.trim() ? input.roleId.trim() : base.roleId,
+    autoBindDefaultScope,
+    sidecar: {
+      enabled: rawSidecar.enabled !== undefined ? Boolean(rawSidecar.enabled) : base.sidecar.enabled,
+      url: typeof rawSidecar.url === 'string' && rawSidecar.url.trim() ? rawSidecar.url.trim() : undefined,
+      authToken: typeof rawSidecar.authToken === 'string' ? rawSidecar.authToken : undefined,
+      pythonBin: typeof rawSidecar.pythonBin === 'string' && rawSidecar.pythonBin.trim() ? rawSidecar.pythonBin.trim() : undefined,
+      pythonRootDir:
+        typeof rawSidecar.pythonRootDir === 'string' && rawSidecar.pythonRootDir.trim()
+          ? rawSidecar.pythonRootDir.trim()
+          : undefined,
+      host: typeof rawSidecar.host === 'string' ? rawSidecar.host : base.sidecar.host,
+      port: typeof rawSidecar.port === 'number' ? rawSidecar.port : base.sidecar.port,
+      budgetMs: Number.isFinite(sidecarBudgetMs) ? Math.max(50, sidecarBudgetMs) : base.sidecar.budgetMs,
+    },
+    embeddings: {
+      baseUrl: typeof rawEmb.baseUrl === 'string' && rawEmb.baseUrl.trim() ? rawEmb.baseUrl.trim() : undefined,
+      apiKey: typeof rawEmb.apiKey === 'string' ? rawEmb.apiKey : undefined,
+      apiKeyEnv: typeof rawEmb.apiKeyEnv === 'string' && rawEmb.apiKeyEnv.trim() ? rawEmb.apiKeyEnv.trim() : undefined,
+      model: typeof rawEmb.model === 'string' && rawEmb.model.trim() ? rawEmb.model.trim() : undefined,
+      localDims: typeof rawEmb.localDims === 'number' ? rawEmb.localDims : base.embeddings?.localDims,
+    },
+    llmRoute:
+      rawLlmRoute.provider || rawLlmRoute.model
+        ? {
+            provider: typeof rawLlmRoute.provider === 'string' ? rawLlmRoute.provider : undefined,
+            model: typeof rawLlmRoute.model === 'string' ? rawLlmRoute.model : undefined,
+          }
+        : undefined,
+    l0Persona:
+      rawL0.personaBrief || rawL0.roleName || Array.isArray(rawL0.sampleUtterances)
+        ? {
+            roleName: typeof rawL0.roleName === 'string' ? rawL0.roleName : undefined,
+            personaBrief: typeof rawL0.personaBrief === 'string' ? rawL0.personaBrief : undefined,
+            sampleUtterances: Array.isArray(rawL0.sampleUtterances)
+              ? rawL0.sampleUtterances.map((s) => String(s))
+              : undefined,
+            autoCompileViaLlm:
+              rawL0.autoCompileViaLlm !== undefined ? Boolean(rawL0.autoCompileViaLlm) : false,
+          }
+        : undefined,
+    experiment: {
+      scpMode: (rawExp.scpMode ?? input.scpMode ?? rawScp.mode ?? base.experiment.scpMode) as VolatileExperimentConfig['scpMode'],
+      temporalMode: (rawExp.temporalMode ??
+        input.temporalMode ??
+        rawTemporal.mode ??
+        base.experiment.temporalMode) as VolatileExperimentConfig['temporalMode'],
+      transparencyLevel: (rawExp.transparencyLevel ??
+        input.transparencyLevel ??
+        rawRecObs.transparencyLevel ??
+        base.experiment.transparencyLevel) as VolatileExperimentConfig['transparencyLevel'],
+      l1Transport: (rawExp.l1Transport ??
+        input.l1Transport ??
+        rawPrompt.l1Transport ??
+        base.experiment.l1Transport) as VolatileExperimentConfig['l1Transport'],
+      cueCleanupMode: (rawExp.cueCleanupMode ??
+        input.cueCleanupMode ??
+        rawPrompt.cueCleanupMode ??
+        base.experiment.cueCleanupMode) as VolatileExperimentConfig['cueCleanupMode'],
+      maxCueChars: Number(rawExp.maxCueChars ?? input.maxCueChars ?? rawPrompt.maxCueChars ?? base.experiment.maxCueChars),
+      idleFoldMinutes: Number(
+        rawExp.idleFoldMinutes ?? input.idleFoldMinutes ?? rawTemporal.idleFoldMinutes ?? base.experiment.idleFoldMinutes,
+      ),
+      sidecarBudgetMs: Number.isFinite(sidecarBudgetMs) ? Math.max(50, sidecarBudgetMs) : base.experiment.sidecarBudgetMs,
+      evolutionMode: (rawExp.evolutionMode ??
+        input.evolutionMode ??
+        rawEvolution.mode ??
+        base.experiment.evolutionMode) as VolatileExperimentConfig['evolutionMode'],
+    },
+    debounce: {
+      ...DEFAULT_DEBOUNCE_POLICY,
+      ...(input.debounce && typeof input.debounce === 'object' ? (input.debounce as Partial<DebouncePolicy>) : {}),
+    },
+    fastGate: {
+      ...DEFAULT_FAST_GATE_CONFIG,
+      ...(input.fastGate && typeof input.fastGate === 'object' ? (input.fastGate as Partial<FastGateConfig>) : {}),
+    },
+  };
+}
+
+/**
+ * Defensive `.volatile()` helper modeled after bowenliang123/dsh-context.
+ * Safely marks hot-reloadable experimental fields on Schemastery 3.18+ without
+ * breaking older or mock schema builders.
+ */
+export function volatileField<S>(field: S): S {
+  const volatile = (field as unknown as { volatile?: () => S }).volatile;
+  return typeof volatile === 'function' ? volatile.call(field) : field;
+}
+
+export interface SchemasteryLike {
+  object(shape: Record<string, unknown>): any;
+  string(): any;
+  number(): any;
+  boolean(): any;
+  array(inner: unknown): any;
+  union(items: readonly unknown[]): any;
+}
+
+/**
+ * Build a `@deepseek-ai/schemastery` Config schema with `.volatile()` hot-reload
+ * fields for Cordis host deployments.
+ */
+export function buildCompanionConfigSchema(z: SchemasteryLike): any {
+  const looseStr = (def = '') => z.string().default(def);
+  const volatileUnion = (vals: readonly string[], def: string) => {
+    const u = z.union(vals).default(def);
+    const loosed = typeof u.loose === 'function' ? u.loose() : u;
+    return volatileField(loosed);
+  };
+  const volatileNum = (def: number, min: number) => {
+    const n = z.number().min(min).default(def);
+    const loosed = typeof n.loose === 'function' ? n.loose() : n;
+    return volatileField(loosed);
+  };
+
+  return z.object({
+    dbPath: looseStr(':memory:'),
+    roleId: looseStr('companion-default'),
+    autoBindDefaultScope: z.object({
+      enabled: z.boolean().default(false),
+      roleId: z.string(),
+      audienceId: z.string(),
+      kind: z.union(['private', 'group', 'role_self', 'session_isolated']).default('private'),
+      visibilityPolicy: z
+        .union(['private_only', 'group_public', 'role_shared', 'session_isolated'])
+        .default('private_only'),
+      personId: z.string(),
+      personName: z.string(),
+    }),
+    sidecar: z
+      .object({
+        enabled: z.boolean().default(true),
+        url: z.string(),
+        authToken: z.string(),
+        pythonBin: z.string(),
+        pythonRootDir: z.string(),
+        host: looseStr('127.0.0.1'),
+        port: z.number().default(0),
+        budgetMs: volatileNum(250, 50),
+      })
+      .default({}),
+    embeddings: z
+      .object({
+        baseUrl: z.string(),
+        apiKeyEnv: z.string(),
+        model: z.string(),
+        localDims: z.number().min(32).default(128),
+      })
+      .default({}),
+    llmRoute: z.object({
+      provider: z.string(),
+      model: z.string(),
+    }),
+    l0Persona: z.object({
+      roleName: z.string(),
+      personaBrief: z.string(),
+      sampleUtterances: z.array(z.string()),
+      autoCompileViaLlm: z.boolean().default(false),
+    }),
+    // Volatile top-level & nested experiment controls (hot-reloaded without restarting Cordis fiber)
+    scpMode: volatileUnion(['off', 'scp_idiographic', 'scp_pooled_ablation'], 'scp_idiographic'),
+    temporalMode: volatileUnion(['off', 'chronos_only', 'aion_only', 'chronos_aion_gated'], 'chronos_aion_gated'),
+    transparencyLevel: volatileUnion(['opaque', 'reactive_honest', 'proactive_transparent'], 'reactive_honest'),
+    evolutionMode: volatileUnion(['off', 'observe', 'auto'], 'observe'),
+    maxCueChars: volatileNum(400, 120),
+    idleFoldMinutes: volatileNum(15, 1),
+    sidecarBudgetMs: volatileNum(250, 50),
+    experiment: z
+      .object({
+        scpMode: volatileUnion(['off', 'scp_idiographic', 'scp_pooled_ablation'], 'scp_idiographic'),
+        temporalMode: volatileUnion(['off', 'chronos_only', 'aion_only', 'chronos_aion_gated'], 'chronos_aion_gated'),
+        transparencyLevel: volatileUnion(['opaque', 'reactive_honest', 'proactive_transparent'], 'reactive_honest'),
+        l1Transport: volatileUnion(['user-state-shift', 'system-in-history-if-supported'], 'user-state-shift'),
+        cueCleanupMode: volatileUnion(['cold-boundary', 'every-turn-replace'], 'cold-boundary'),
+        maxCueChars: volatileNum(400, 120),
+        idleFoldMinutes: volatileNum(15, 1),
+        sidecarBudgetMs: volatileNum(250, 50),
+        evolutionMode: volatileUnion(['off', 'observe', 'auto'], 'observe'),
+      })
+      .default({}),
+    debounce: z
+      .object({
+        enabled: z.boolean().default(true),
+        minMs: z.number().min(0).default(1500),
+        maxMs: z.number().min(0).default(4000),
+        totalCeilingMs: z.number().min(0).default(8000),
+        maxMergedChars: z.number().min(200).default(8000),
+      })
+      .default({}),
+    fastGate: z
+      .object({
+        groupHighIntensityWindowSec: z.number().min(10).default(120),
+        groupHighIntensityThreshold: z.number().min(1).default(4),
+        groupHighIntensityCooldownSec: z.number().min(10).default(180),
+      })
+      .default({}),
+  });
+}
+
+async function loadOptionalSchemasteryConfig(): Promise<any> {
+  const spec = '@deepseek-ai/schemastery';
+  const candidates: string[] = [spec];
+  try {
+    const req = createRequire(join(process.cwd(), 'package.json'));
+    const resolved = req.resolve(spec);
+    candidates.push(pathToFileURL(resolved).href);
+  } catch {
+    // Ignore when cwd has no host node_modules
+  }
+  if (process.env.DSH_HOME) {
+    try {
+      const req = createRequire(join(process.env.DSH_HOME, 'profiles', 'package.json'));
+      const resolved = req.resolve(spec);
+      candidates.push(pathToFileURL(resolved).href);
+    } catch {
+      // Ignore if profile fallback does not include schemastery
+    }
+  }
+
+  for (const target of candidates) {
+    try {
+      const mod = (await import(target)) as { default?: SchemasteryLike };
+      const z = mod.default ?? (mod as unknown as SchemasteryLike);
+      if (z && typeof z.object === 'function') {
+        return buildCompanionConfigSchema(z);
+      }
+    } catch {
+      // Try next resolution candidate
+    }
+  }
+
+  // Zero-dependency standalone fallback implementing Standard Schema v1 for Cordis 4
+  const fallbackFn = (raw?: Record<string, unknown>) => resolveCompanionLabConfig(raw);
+  Object.defineProperty(fallbackFn, '~standard', {
+    enumerable: true,
+    value: {
+      version: 1,
+      vendor: 'dsh-companion-lab',
+      validate(value: unknown) {
+        return { value: resolveCompanionLabConfig(value as Record<string, unknown> | undefined) };
+      },
+    },
+  });
+  return fallbackFn;
+}
+
+/**
+ * Cordis-discoverable `Config` schema export:
+ *   - Inside a DeepSeek Harness host: a real `@deepseek-ai/schemastery` schema with `.volatile()` fields.
+ *   - Standalone without `node_modules`: a callable resolver function.
+ */
+export const Config: any = await loadOptionalSchemasteryConfig();
+export type ResolvedFieldType = FieldType;

@@ -1,4 +1,4 @@
-import type { VisibilityPolicy } from '../../protocol/src/index.ts';
+import type { RecallObjectType, VisibilityPolicy } from '../../protocol/src/index.ts';
 import type { CompanionStorage } from '../../storage/src/index.ts';
 
 export interface RecallReadRequest {
@@ -7,19 +7,26 @@ export interface RecallReadRequest {
   readonly limit?: number;
 }
 
+export interface RecallLinkedHandle {
+  readonly handle: string;
+  readonly edgeType: string;
+  readonly direction: 'outgoing' | 'incoming';
+  readonly objectType?: string;
+  readonly previewText: string;
+  readonly instructionHint?: string | null;
+}
+
 export interface RecallReadResult {
   readonly found: boolean;
   readonly handle: string;
+  readonly objectType?: RecallObjectType;
   readonly preview?: string;
   readonly contentSlice?: string;
   readonly totalChars?: number;
   readonly nextOffset?: number | null;
   readonly metadata?: Readonly<Record<string, unknown>>;
-  readonly linkedHandles?: readonly {
-    readonly handle: string;
-    readonly edgeType: string;
-    readonly previewText: string;
-  }[];
+  readonly linkedHandles?: readonly RecallLinkedHandle[];
+  readonly errorCode?: 'INVALID_HANDLE' | 'HANDLE_NOT_FOUND_OR_UNAUTHORIZED';
   readonly error?: string;
 }
 
@@ -31,14 +38,31 @@ export function executeRecallRead(
     readonly allowedVisibilities: readonly VisibilityPolicy[];
   },
   req: RecallReadRequest,
+  nowIso?: string,
 ): RecallReadResult {
-  const found = storage.getRecallObjectWithAcl(req.handle, scope);
+  const cleanHandle = typeof req.handle === 'string' ? req.handle.trim() : '';
+  if (!cleanHandle) {
+    return {
+      found: false,
+      handle: String(req.handle ?? ''),
+      errorCode: 'INVALID_HANDLE',
+      error: 'Recall handle must be a non-empty string (e.g. mem/..., ep/..., slice/..., person/...)',
+    };
+  }
+
+  const found = storage.getRecallObjectWithAcl(cleanHandle, scope);
   if (!found) {
     return {
       found: false,
-      handle: req.handle,
-      error: 'Handle not found or outside authorized 3D scope',
+      handle: cleanHandle,
+      errorCode: 'HANDLE_NOT_FOUND_OR_UNAUTHORIZED',
+      error: `Recall handle "${cleanHandle}" not found or outside authorized 3D scope`,
     };
+  }
+
+  // Record access reinforcement for memory objects so memory.consolidate tracks usage
+  if (found.object.targetTable === 'memories') {
+    storage.recordMemoryHit(found.object.targetPk, nowIso ?? new Date().toISOString());
   }
 
   const fullText =
@@ -50,25 +74,85 @@ export function executeRecallRead(
   const contentSlice = fullText.slice(offset, offset + limit);
   const nextOffset = offset + limit < fullText.length ? offset + limit : null;
 
+  const linked: RecallLinkedHandle[] = [];
+  const seen = new Set<string>();
+
+  for (const edge of found.outgoingEdges) {
+    const h = String(edge.dst_handle);
+    const et = String(edge.edge_type);
+    const key = `out|${h}|${et}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    linked.push({
+      handle: h,
+      edgeType: et,
+      direction: 'outgoing',
+      objectType: edge.object_type ? String(edge.object_type) : undefined,
+      previewText: String(edge.preview_text ?? ''),
+      instructionHint: edge.instruction_hint == null ? null : String(edge.instruction_hint),
+    });
+  }
+
+  for (const edge of found.incomingEdges) {
+    const h = String(edge.src_handle);
+    const et = String(edge.edge_type);
+    const key = `in|${h}|${et}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    linked.push({
+      handle: h,
+      edgeType: et,
+      direction: 'incoming',
+      objectType: edge.object_type ? String(edge.object_type) : undefined,
+      previewText: String(edge.preview_text ?? ''),
+      instructionHint: edge.instruction_hint == null ? null : String(edge.instruction_hint),
+    });
+  }
+
+  let metadata: Record<string, unknown> | undefined;
+  if (found.detail) {
+    if (found.object.targetTable === 'memories') {
+      metadata = {
+        kind: found.detail.kind,
+        epistemicKind: found.detail.epistemic_kind,
+        eventAt: found.detail.event_at,
+        ingestedAt: found.detail.ingested_at,
+        validTo: found.detail.valid_to,
+        status: found.detail.status,
+        supersededBy: found.detail.superseded_by,
+        halfLifeDays: found.detail.half_life_days,
+        hitCount: Number(found.detail.hit_count ?? 0) + 1,
+        validatedCount: found.detail.validated_count,
+        relevancy: found.detail.relevancy,
+      };
+    } else if (found.object.targetTable === 'episodic_anchors') {
+      metadata = {
+        anchorId: found.detail.anchor_id,
+        memId: found.detail.mem_id,
+        sessionId: found.detail.session_id,
+        startSeq: found.detail.start_seq,
+        endSeq: found.detail.end_seq,
+        speakerPersonId: found.detail.speaker_person_id,
+        occurredAt: found.detail.occurred_at,
+      };
+    } else if (found.object.targetTable === 'persons') {
+      metadata = {
+        personId: found.detail.person_id,
+        canonicalName: found.detail.canonical_name,
+        updatedAt: found.detail.updated_at,
+      };
+    }
+  }
+
   return {
     found: true,
     handle: found.object.handle,
+    objectType: found.object.objectType,
     preview: found.object.previewText,
     contentSlice,
     totalChars: fullText.length,
     nextOffset,
-    metadata: found.detail
-      ? {
-          kind: found.detail.kind,
-          epistemicKind: found.detail.epistemic_kind,
-          eventAt: found.detail.event_at,
-          status: found.detail.status,
-        }
-      : undefined,
-    linkedHandles: found.outgoingEdges.map((edge) => ({
-      handle: String(edge.dst_handle),
-      edgeType: String(edge.edge_type),
-      previewText: String(edge.preview_text),
-    })),
+    metadata,
+    linkedHandles: linked,
   };
 }

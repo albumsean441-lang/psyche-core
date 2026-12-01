@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
+from .engines.consolidation import consolidate_memories
 from .engines.governance_audit import audit_p6_missingness
 from .engines.prompt_evolver import evaluate_prompt_evolution
 from .engines.recursive_obs import evaluate_recursive_observation
@@ -27,6 +28,7 @@ class AlgorithmRegistry:
             "temporal": {},
             "recursive_obs": {},
             "retrieval": {},
+            "consolidation": {},
             "steering": {},
             "evolution": {},
             "sna": {},
@@ -39,6 +41,7 @@ class AlgorithmRegistry:
         self.register("temporal", "baseline.chronos_aion_v1", "1.0.0", lambda p, _m: evaluate_temporal_affect(p))
         self.register("recursive_obs", "baseline.recursive_obs_v1", "1.0.0", lambda p, _m: evaluate_recursive_observation(p))
         self.register("retrieval", "baseline.fts_ppr_affect_v1", "1.0.0", lambda p, _m: retrieve_memories(p))
+        self.register("consolidation", "baseline.living_consolidate_v1", "1.0.0", lambda p, _m: consolidate_memories(p))
         self.register(
             "steering",
             "baseline.schmitt_rotation_v1",

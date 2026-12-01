@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   DshLlmLike,
   EpistemicKind,
@@ -7,6 +7,11 @@ import type {
 } from '../../protocol/src/index.ts';
 import type { CompanionStorage } from '../../storage/src/index.ts';
 import type { DshSurfaceNodeView } from './compactor.ts';
+import {
+  createDefaultEmbeddingProvider,
+  embeddingContentHash,
+  type EmbeddingProvider,
+} from './embeddings.ts';
 
 const VALID_KINDS: readonly MemoryKind[] = [
   'episode',
@@ -37,6 +42,7 @@ export interface ExtractMemoriesParams {
   readonly sessionId: string;
   readonly nowIso: string;
   readonly speakerPersonId?: string | null;
+  readonly embedder?: EmbeddingProvider;
 }
 
 export interface ExtractMemoriesResult {
@@ -44,6 +50,8 @@ export interface ExtractMemoriesResult {
   readonly deduplicatedIds: readonly string[];
   readonly skippedCount: number;
   readonly source: 'llm' | 'deterministic';
+  readonly embeddingModelId: string | null;
+  readonly vectorsWritten: number;
 }
 
 interface RawExtractedAtom {
@@ -180,7 +188,14 @@ export async function extractMemoriesFromTurns(
   );
 
   if (usableNodes.length === 0) {
-    return { extractedHandles: [], deduplicatedIds: [], skippedCount: 0, source: 'deterministic' };
+    return {
+      extractedHandles: [],
+      deduplicatedIds: [],
+      skippedCount: 0,
+      source: 'deterministic',
+      embeddingModelId: null,
+      vectorsWritten: 0,
+    };
   }
 
   let atoms: RawExtractedAtom[] = [];
@@ -201,7 +216,7 @@ export async function extractMemoriesFromTurns(
           transcript,
         ].join('\n\n'),
         temperature: 0.1,
-        maxTokens: 1200,
+        maxTokens: 2048,
         responseFormat: 'json',
       });
       const parsed = extractJsonArray(resp.text);
@@ -243,8 +258,16 @@ export async function extractMemoriesFromTurns(
     .digest('hex');
 
   const extractedHandles: string[] = [];
+  const extractedForEmbedding: Array<{ readonly memId: string; readonly chunkText: string }> = [];
   const deduplicatedIds: string[] = [];
   let skippedCount = 0;
+  const seenInBatch = new Map<string, string>();
+  const norm = (s: string): string =>
+    s
+      .trim()
+      .replace(/([\u4e00-\u9fff\u3400-\u4dbf])\s+([\u4e00-\u9fff\u3400-\u4dbf])/g, '$1$2')
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
 
   for (let i = 0; i < atoms.length; i += 1) {
     const atom = atoms[i];
@@ -252,8 +275,15 @@ export async function extractMemoriesFromTurns(
       skippedCount += 1;
       continue;
     }
-    const normalizedKey = `${atom.kind}|${atom.epistemicKind}|${atom.title.trim().toLowerCase()}|${atom.content.trim().toLowerCase()}`;
+    const normalizedKey = `${atom.kind}|${atom.epistemicKind}|${norm(atom.title)}|${norm(atom.content)}`;
     const checksum = createHash('sha256').update(normalizedKey).digest('hex');
+
+    const batchExistingId = seenInBatch.get(checksum);
+    if (batchExistingId) {
+      params.storage.bumpMemoryValidation(batchExistingId, params.nowIso);
+      deduplicatedIds.push(batchExistingId);
+      continue;
+    }
 
     const existingId = params.storage.findActiveMemoryByChecksum(
       params.scope.roleId,
@@ -262,12 +292,13 @@ export async function extractMemoriesFromTurns(
     );
     if (existingId) {
       params.storage.bumpMemoryValidation(existingId, params.nowIso);
+      seenInBatch.set(checksum, existingId);
       deduplicatedIds.push(existingId);
       continue;
     }
 
     const memId = `m_${createHash('sha256')
-      .update(`${params.sessionId}:${params.nowIso}:${i}:${checksum}`)
+      .update(`${params.sessionId}:${params.nowIso}:${startSeq}:${endSeq}:${i}:${checksum}:${randomUUID()}`)
       .digest('hex')
       .slice(0, 16)}`;
 
@@ -303,7 +334,38 @@ export async function extractMemoriesFromTurns(
         occurredAt: params.nowIso,
       },
     });
+    seenInBatch.set(checksum, memId);
     extractedHandles.push(handle);
+    extractedForEmbedding.push({
+      memId,
+      chunkText: `${atom.title} ${atom.content} ${atom.firstPersonCue}`.trim(),
+    });
+  }
+
+  let embeddingModelId: string | null = null;
+  let vectorsWritten = 0;
+  if (extractedForEmbedding.length > 0) {
+    const embedder = params.embedder ?? createDefaultEmbeddingProvider();
+    try {
+      const batch = await embedder.embedBatch(extractedForEmbedding.map((item) => item.chunkText));
+      embeddingModelId = batch.modelId;
+      for (let i = 0; i < extractedForEmbedding.length; i += 1) {
+        const vec = batch.vectors[i];
+        if (!vec || vec.length === 0) continue;
+        const item = extractedForEmbedding[i];
+        const wrote = params.storage.upsertMemoryVecChunk({
+          memId: item.memId,
+          chunkSeq: 0,
+          chunkText: item.chunkText,
+          modelId: batch.modelId,
+          embedding: vec,
+          contentHash: embeddingContentHash(item.chunkText),
+        });
+        if (wrote) vectorsWritten += 1;
+      }
+    } catch {
+      // Embedding failure never breaks primary memory durability
+    }
   }
 
   return {
@@ -311,5 +373,7 @@ export async function extractMemoriesFromTurns(
     deduplicatedIds,
     skippedCount,
     source,
+    embeddingModelId,
+    vectorsWritten,
   };
 }

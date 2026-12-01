@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
   AudienceRecord,
   ChannelObservation,
+  ConsolidateResponse,
   EpistemicKind,
   EvolvedConstraintRecord,
   EvolvedConstraintStatus,
@@ -106,6 +108,46 @@ export interface GroupInterjectionLedgerRow {
   readonly updatedAt: string;
 }
 
+export interface UpsertMemoryVecChunkInput {
+  readonly memId: string;
+  readonly chunkSeq?: number;
+  readonly chunkText: string;
+  readonly modelId: string;
+  readonly embedding: Float32Array | readonly number[];
+  readonly contentHash: string;
+}
+
+export interface RegisterEpisodeDigestInput {
+  readonly digestId: string;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly visibility: VisibilityPolicy;
+  readonly ownerPersonId?: string | null;
+  readonly title: string;
+  readonly summary: string;
+  readonly sessionId: string;
+  readonly startSeq: number;
+  readonly endSeq: number;
+  readonly derivedMemoryHandles?: readonly string[];
+  readonly nowIso: string;
+  readonly excerptSha256?: string;
+}
+
+export interface ApplyConsolidationResult {
+  readonly updatedMemories: number;
+  readonly insertedConflicts: number;
+  readonly linkedEdges: number;
+  readonly invalidatedEdges: number;
+}
+
+export function buildScopedPersonHandle(
+  audienceId: string,
+  visibility: VisibilityPolicy,
+  personId: string,
+): string {
+  return `person/${audienceId}/${visibility}/${personId}`;
+}
+
 export class CompanionStorage {
   private readonly dbPath: string;
   private db: DatabaseSync | null = null;
@@ -143,6 +185,10 @@ export class CompanionStorage {
   get connection(): DatabaseSync {
     if (this.db === null) return this.open();
     return this.db;
+  }
+
+  getDbPath(): string {
+    return this.dbPath;
   }
 
   transaction<T>(fn: (db: DatabaseSync) => T): T {
@@ -312,9 +358,127 @@ export class CompanionStorage {
     });
   }
 
+  private weaveAnchorAndPersonInTx(
+    db: DatabaseSync,
+    params: {
+      readonly srcHandle: string;
+      readonly memId: string;
+      readonly roleId: string;
+      readonly audienceId: string;
+      readonly visibility: VisibilityPolicy;
+      readonly ownerPersonId: string | null;
+      readonly ingestedAt: string;
+      readonly anchor?: InsertMemoryInput['anchor'];
+    },
+  ): void {
+    if (params.anchor) {
+      db.prepare(
+        `INSERT INTO episodic_anchors(
+          anchor_id, mem_id, session_id, start_seq, end_seq, speaker_person_id, excerpt_sha256, occurred_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(anchor_id) DO NOTHING`,
+      ).run(
+        params.anchor.anchorId,
+        params.memId,
+        params.anchor.sessionId,
+        params.anchor.startSeq,
+        params.anchor.endSeq,
+        params.anchor.speakerPersonId,
+        params.anchor.excerptSha256,
+        params.anchor.occurredAt,
+      );
+
+      const sliceHandle = `slice/${params.anchor.anchorId}`;
+      const slicePreview = `Turn slice ${params.anchor.sessionId} [seq ${params.anchor.startSeq}..${params.anchor.endSeq}]`;
+      db.prepare(
+        `INSERT INTO recall_objects(
+          handle, object_type, role_id, audience_id, visibility, preview_text,
+          target_table, target_pk, created_at
+        ) VALUES (?, 'turn_slice', ?, ?, ?, ?, 'episodic_anchors', ?, ?)
+        ON CONFLICT(handle) DO UPDATE SET preview_text = excluded.preview_text`,
+      ).run(
+        sliceHandle,
+        params.roleId,
+        params.audienceId,
+        params.visibility,
+        slicePreview.slice(0, 160),
+        params.anchor.anchorId,
+        params.anchor.occurredAt,
+      );
+
+      db.prepare(
+        `INSERT INTO recall_edges(src_handle, dst_handle, edge_type, weight, valid_at, instruction_hint)
+         VALUES (?, ?, 'episodic_anchor', 1.0, ?, 'Inspect originating turn slice provenance')
+         ON CONFLICT(src_handle, dst_handle, edge_type) DO UPDATE SET
+           weight = excluded.weight,
+           invalid_at = NULL`,
+      ).run(params.srcHandle, sliceHandle, params.ingestedAt);
+    }
+
+    if (params.ownerPersonId) {
+      const personRow = db
+        .prepare('SELECT canonical_name FROM persons WHERE person_id = ?')
+        .get(params.ownerPersonId) as { canonical_name?: string } | undefined;
+      if (personRow) {
+        const personHandle = buildScopedPersonHandle(
+          params.audienceId,
+          params.visibility,
+          params.ownerPersonId,
+        );
+        const personPreview = `Person card: ${String(personRow.canonical_name ?? params.ownerPersonId)}`;
+        db.prepare(
+          `INSERT INTO recall_objects(
+            handle, object_type, role_id, audience_id, visibility, preview_text,
+            target_table, target_pk, created_at
+          ) VALUES (?, 'person_card', ?, ?, ?, ?, 'persons', ?, ?)
+          ON CONFLICT(handle) DO UPDATE SET preview_text = excluded.preview_text`,
+        ).run(
+          personHandle,
+          params.roleId,
+          params.audienceId,
+          params.visibility,
+          personPreview.slice(0, 160),
+          params.ownerPersonId,
+          params.ingestedAt,
+        );
+
+        db.prepare(
+          `INSERT INTO recall_edges(src_handle, dst_handle, edge_type, weight, valid_at, instruction_hint)
+           VALUES (?, ?, 'involves_person', 0.9, ?, 'Inspect scoped person profile card')
+           ON CONFLICT(src_handle, dst_handle, edge_type) DO UPDATE SET
+             weight = excluded.weight,
+             invalid_at = NULL`,
+        ).run(params.srcHandle, personHandle, params.ingestedAt);
+      }
+    }
+  }
+
   insertMemory(input: InsertMemoryInput): string {
     const handle = `mem/${input.memId}`;
     this.transaction((db) => {
+      const existing = db
+        .prepare('SELECT mem_id FROM memories WHERE mem_id = ?')
+        .get(input.memId) as { mem_id?: string } | undefined;
+      if (existing?.mem_id) {
+        db.prepare(
+          `UPDATE memories
+           SET validated_count = validated_count + 1,
+               last_hit_at = ?
+           WHERE mem_id = ?`,
+        ).run(input.ingestedAt, input.memId);
+        this.weaveAnchorAndPersonInTx(db, {
+          srcHandle: handle,
+          memId: input.memId,
+          roleId: input.roleId,
+          audienceId: input.audienceId,
+          visibility: input.visibility,
+          ownerPersonId: input.ownerPersonId ?? null,
+          ingestedAt: input.ingestedAt,
+          anchor: input.anchor,
+        });
+        return;
+      }
+
       db.prepare(
         `INSERT INTO memories(
           mem_id, role_id, audience_id, visibility, owner_person_id, kind, epistemic_kind,
@@ -362,7 +526,9 @@ export class CompanionStorage {
         `INSERT INTO recall_objects(
           handle, object_type, role_id, audience_id, visibility, preview_text,
           target_table, target_pk, created_at
-        ) VALUES (?, 'memory', ?, ?, ?, ?, 'memories', ?, ?)`,
+        ) VALUES (?, 'memory', ?, ?, ?, ?, 'memories', ?, ?)
+        ON CONFLICT(handle) DO UPDATE SET
+          preview_text = excluded.preview_text`,
       ).run(
         handle,
         input.roleId,
@@ -373,24 +539,295 @@ export class CompanionStorage {
         input.ingestedAt,
       );
 
-      if (input.anchor) {
-        db.prepare(
-          `INSERT INTO episodic_anchors(
-            anchor_id, mem_id, session_id, start_seq, end_seq, speaker_person_id, excerpt_sha256, occurred_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          input.anchor.anchorId,
-          input.memId,
-          input.anchor.sessionId,
-          input.anchor.startSeq,
-          input.anchor.endSeq,
-          input.anchor.speakerPersonId,
-          input.anchor.excerptSha256,
-          input.anchor.occurredAt,
-        );
-      }
+      this.weaveAnchorAndPersonInTx(db, {
+        srcHandle: handle,
+        memId: input.memId,
+        roleId: input.roleId,
+        audienceId: input.audienceId,
+        visibility: input.visibility,
+        ownerPersonId: input.ownerPersonId ?? null,
+        ingestedAt: input.ingestedAt,
+        anchor: input.anchor,
+      });
     });
     return handle;
+  }
+
+  registerEpisodeDigest(input: RegisterEpisodeDigestInput): string {
+    const cleanId = input.digestId.replace(/^ep\//, '');
+    const handle = `ep/${cleanId}`;
+    const memId = `ep_${cleanId}`;
+    const summary = input.summary.trim() || input.title.trim();
+    const checksum = createHash('sha256')
+      .update(`episode_digest|${cleanId}|${summary}`)
+      .digest('hex');
+    const excerptSha256 =
+      input.excerptSha256 ??
+      createHash('sha256')
+        .update(`${input.sessionId}:${input.startSeq}:${input.endSeq}:${summary}`)
+        .digest('hex');
+
+    this.transaction((db) => {
+      const existing = db
+        .prepare('SELECT mem_id FROM memories WHERE mem_id = ?')
+        .get(memId) as { mem_id?: string } | undefined;
+      if (!existing?.mem_id) {
+        db.prepare(
+          `INSERT INTO memories(
+            mem_id, role_id, audience_id, visibility, owner_person_id, kind, epistemic_kind,
+            title, content, first_person_cue, spoken_prefix, checksum, event_at, ingested_at,
+            status, valence, arousal, importance, confidence, half_life_days, essential,
+            source_session_id, source_kind
+          ) VALUES (?, ?, ?, ?, ?, 'episode', 'reality', ?, ?, ?, '前情摘要：', ?, ?, ?, 'active', 0.0, 0.25, 0.65, 0.95, 60.0, 0, ?, 'episode_digest')`,
+        ).run(
+          memId,
+          input.roleId,
+          input.audienceId,
+          input.visibility,
+          input.ownerPersonId ?? null,
+          input.title.slice(0, 80),
+          summary,
+          summary.slice(0, 140),
+          checksum,
+          input.nowIso,
+          input.nowIso,
+          input.sessionId,
+        );
+
+        const ftsDoc = tokensToFtsDoc(tokenize(`${input.title} ${summary}`));
+        db.prepare('INSERT INTO memories_fts(mem_id, tokens) VALUES (?, ?)').run(memId, ftsDoc);
+      }
+
+      db.prepare(
+        `INSERT INTO recall_objects(
+          handle, object_type, role_id, audience_id, visibility, preview_text,
+          target_table, target_pk, created_at
+        ) VALUES (?, 'episode_digest', ?, ?, ?, ?, 'memories', ?, ?)
+        ON CONFLICT(handle) DO UPDATE SET preview_text = excluded.preview_text`,
+      ).run(
+        handle,
+        input.roleId,
+        input.audienceId,
+        input.visibility,
+        summary.slice(0, 160),
+        memId,
+        input.nowIso,
+      );
+
+      this.weaveAnchorAndPersonInTx(db, {
+        srcHandle: handle,
+        memId,
+        roleId: input.roleId,
+        audienceId: input.audienceId,
+        visibility: input.visibility,
+        ownerPersonId: input.ownerPersonId ?? null,
+        ingestedAt: input.nowIso,
+        anchor: {
+          anchorId: `anc_${memId}`,
+          sessionId: input.sessionId,
+          startSeq: input.startSeq,
+          endSeq: input.endSeq,
+          speakerPersonId: input.ownerPersonId ?? null,
+          excerptSha256,
+          occurredAt: input.nowIso,
+        },
+      });
+
+      for (const memHandle of input.derivedMemoryHandles ?? []) {
+        const target = db
+          .prepare(
+            `SELECT handle FROM recall_objects
+             WHERE handle = ? AND role_id = ? AND audience_id = ? AND visibility = ?`,
+          )
+          .get(memHandle, input.roleId, input.audienceId, input.visibility) as
+          | { handle?: string }
+          | undefined;
+        if (!target?.handle) continue;
+        db.prepare(
+          `INSERT INTO recall_edges(src_handle, dst_handle, edge_type, weight, valid_at, instruction_hint)
+           VALUES (?, ?, 'derived_from', 1.0, ?, 'Expand memory atom distilled from this episode')
+           ON CONFLICT(src_handle, dst_handle, edge_type) DO UPDATE SET
+             weight = excluded.weight,
+             invalid_at = NULL`,
+        ).run(handle, memHandle, input.nowIso);
+      }
+    });
+
+    return handle;
+  }
+
+  upsertMemoryVecChunk(input: UpsertMemoryVecChunkInput): boolean {
+    const chunkSeq = input.chunkSeq ?? 0;
+    const f32 =
+      input.embedding instanceof Float32Array
+        ? input.embedding
+        : Float32Array.from(input.embedding);
+    if (f32.length === 0) return false;
+
+    const existing = this.connection
+      .prepare(
+        `SELECT content_hash FROM memories_vec_chunks
+         WHERE mem_id = ? AND chunk_seq = ? AND model_id = ?`,
+      )
+      .get(input.memId, chunkSeq, input.modelId) as { content_hash?: string } | undefined;
+    if (existing?.content_hash === input.contentHash) {
+      return false;
+    }
+
+    const blob = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+    this.connection
+      .prepare(
+        `INSERT INTO memories_vec_chunks(
+          mem_id, chunk_seq, chunk_text, model_id, dims, embedding, content_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(mem_id, chunk_seq, model_id) DO UPDATE SET
+          chunk_text = excluded.chunk_text,
+          dims = excluded.dims,
+          embedding = excluded.embedding,
+          content_hash = excluded.content_hash`,
+      )
+      .run(
+        input.memId,
+        chunkSeq,
+        input.chunkText.slice(0, 600),
+        input.modelId,
+        f32.length,
+        blob,
+        input.contentHash,
+      );
+    return true;
+  }
+
+  recordMemoryHit(memId: string, nowIso: string): void {
+    this.connection
+      .prepare(
+        `UPDATE memories
+         SET hit_count = hit_count + 1,
+             last_hit_at = ?
+         WHERE mem_id = ?`,
+      )
+      .run(nowIso, memId);
+  }
+
+  applyConsolidationIntents(
+    intents: ConsolidateResponse,
+    nowIso: string,
+  ): ApplyConsolidationResult {
+    return this.transaction((db) => {
+      let updatedMemories = 0;
+      let insertedConflicts = 0;
+      let linkedEdges = 0;
+      let invalidatedEdges = 0;
+
+      const updateStmt = db.prepare(
+        `UPDATE memories
+         SET half_life_days = ?,
+             relevancy = ?,
+             status = ?,
+             valid_to = COALESCE(?, valid_to),
+             closed_at = COALESCE(?, closed_at),
+             superseded_by = COALESCE(?, superseded_by)
+         WHERE mem_id = ?`,
+      );
+
+      for (const u of intents.memoryUpdates) {
+        const halfLife = Math.max(1.0, Math.min(3650.0, Number(u.nextHalfLifeDays) || 28.0));
+        const relevancy = Math.max(0.5, Math.min(1.5, Number(u.nextRelevancy) || 1.0));
+        const res = updateStmt.run(
+          halfLife,
+          relevancy,
+          u.nextStatus,
+          u.validTo,
+          u.closedAt,
+          u.supersededBy,
+          u.memId,
+        );
+        if (Number(res.changes) > 0) updatedMemories += 1;
+      }
+
+      const conflictStmt = db.prepare(
+        `INSERT INTO memory_conflicts(
+          conflict_id, new_mem_id, old_mem_id, basis, evidence_json,
+          pre_verdict, pre_reason, status, decided_by, created_at, decided_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conflict_id) DO NOTHING`,
+      );
+
+      for (const c of intents.newConflicts) {
+        const decided = c.status !== 'pending';
+        const res = conflictStmt.run(
+          c.conflictId,
+          c.newMemId,
+          c.oldMemId,
+          c.basis,
+          c.evidenceJson,
+          c.preVerdict,
+          c.preReason,
+          c.status,
+          decided ? 'consolidator_auto' : null,
+          nowIso,
+          decided ? nowIso : null,
+        );
+        if (Number(res.changes) > 0) insertedConflicts += 1;
+      }
+
+      const checkObjStmt = db.prepare('SELECT handle FROM recall_objects WHERE handle = ?');
+      const edgeStmt = db.prepare(
+        `INSERT INTO recall_edges(src_handle, dst_handle, edge_type, weight, valid_at, instruction_hint)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(src_handle, dst_handle, edge_type) DO UPDATE SET
+           weight = excluded.weight,
+           invalid_at = NULL,
+           instruction_hint = COALESCE(excluded.instruction_hint, recall_edges.instruction_hint)`,
+      );
+
+      for (const e of intents.edgeIntents) {
+        const srcOk = checkObjStmt.get(e.srcHandle) as { handle?: string } | undefined;
+        const dstOk = checkObjStmt.get(e.dstHandle) as { handle?: string } | undefined;
+        if (!srcOk?.handle || !dstOk?.handle) continue;
+        edgeStmt.run(
+          e.srcHandle,
+          e.dstHandle,
+          e.edgeType,
+          e.weight,
+          e.validAt || nowIso,
+          e.instructionHint ?? null,
+        );
+        linkedEdges += 1;
+      }
+
+      const invStmt = db.prepare(
+        `UPDATE recall_edges
+         SET invalid_at = ?
+         WHERE src_handle = ? AND dst_handle = ? AND edge_type = ? AND invalid_at IS NULL`,
+      );
+      for (const inv of intents.invalidateEdges ?? []) {
+        const res = invStmt.run(nowIso, inv.srcHandle, inv.dstHandle, inv.edgeType);
+        invalidatedEdges += Number(res.changes);
+      }
+
+      return { updatedMemories, insertedConflicts, linkedEdges, invalidatedEdges };
+    });
+  }
+
+  getMemoryById(memId: string): Record<string, unknown> | null {
+    const row = this.connection
+      .prepare('SELECT * FROM memories WHERE mem_id = ?')
+      .get(memId) as Record<string, unknown> | undefined;
+    return row ? { ...row } : null;
+  }
+
+  listMemoryConflicts(roleId: string, audienceId: string): Record<string, unknown>[] {
+    const rows = this.connection
+      .prepare(
+        `SELECT c.*
+         FROM memory_conflicts c
+         JOIN memories m ON m.mem_id = c.new_mem_id
+         WHERE m.role_id = ? AND m.audience_id = ?
+         ORDER BY c.created_at DESC`,
+      )
+      .all(roleId, audienceId) as Record<string, unknown>[];
+    return rows.map((r) => ({ ...r }));
   }
 
   registerRecallObject(obj: RecallObject): void {
@@ -441,7 +878,12 @@ export class CompanionStorage {
   getRecallObjectWithAcl(
     handle: string,
     scope: { readonly roleId: string; readonly audienceId: string; readonly allowedVisibilities: readonly VisibilityPolicy[] },
-  ): { readonly object: RecallObject; readonly detail: Record<string, unknown> | null; readonly outgoingEdges: readonly Record<string, unknown>[] } | null {
+  ): {
+    readonly object: RecallObject;
+    readonly detail: Record<string, unknown> | null;
+    readonly outgoingEdges: readonly Record<string, unknown>[];
+    readonly incomingEdges: readonly Record<string, unknown>[];
+  } | null {
     if (scope.allowedVisibilities.length === 0) return null;
     const placeholders = scope.allowedVisibilities.map(() => '?').join(',');
     const row = this.connection.prepare(
@@ -465,22 +907,60 @@ export class CompanionStorage {
     let detail: Record<string, unknown> | null = null;
     if (object.targetTable === 'memories') {
       const mem = this.connection.prepare(
-        `SELECT mem_id, kind, epistemic_kind, title, content, first_person_cue, event_at, ingested_at, status, valence, arousal
+        `SELECT mem_id, kind, epistemic_kind, title, content, first_person_cue, event_at, ingested_at,
+                valid_to, closed_at, status, superseded_by, valence, arousal, importance, confidence,
+                half_life_days, validated_count, hit_count, relevancy, essential, source_session_id, source_kind
          FROM memories WHERE mem_id = ?`,
       ).get(object.targetPk) as Record<string, unknown> | undefined;
       detail = mem ? { ...mem } : null;
+    } else if (object.targetTable === 'episodic_anchors') {
+      const anc = this.connection.prepare(
+        `SELECT anchor_id, mem_id, session_id, start_seq, end_seq, speaker_person_id, excerpt_sha256, occurred_at
+         FROM episodic_anchors WHERE anchor_id = ?`,
+      ).get(object.targetPk) as Record<string, unknown> | undefined;
+      if (anc) {
+        detail = {
+          ...anc,
+          kind: 'turn_slice',
+          content:
+            `Turn slice provenance: session=${String(anc.session_id)}, seq=${Number(anc.start_seq)}..${Number(anc.end_seq)}, ` +
+            `speaker=${anc.speaker_person_id ? String(anc.speaker_person_id) : 'unknown'}, ` +
+            `occurred_at=${String(anc.occurred_at)}, sha256=${String(anc.excerpt_sha256).slice(0, 16)}`,
+        };
+      }
+    } else if (object.targetTable === 'persons') {
+      const person = this.connection.prepare(
+        `SELECT person_id, canonical_name, profile_json, created_at, updated_at
+         FROM persons WHERE person_id = ?`,
+      ).get(object.targetPk) as Record<string, unknown> | undefined;
+      if (person) {
+        detail = {
+          ...person,
+          kind: 'person_card',
+          content: `Person: ${String(person.canonical_name)} (id=${String(person.person_id)})\nProfile: ${String(person.profile_json)}`,
+        };
+      }
     }
 
     const outgoingEdges = this.connection.prepare(
-      `SELECT e.dst_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text
+      `SELECT e.dst_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text, o.object_type
        FROM recall_edges e
        JOIN recall_objects o ON o.handle = e.dst_handle
        WHERE e.src_handle = ? AND e.invalid_at IS NULL
          AND o.role_id = ? AND o.audience_id = ? AND o.visibility IN (${placeholders})
-       ORDER BY e.weight DESC LIMIT 10`,
+       ORDER BY e.weight DESC LIMIT 12`,
     ).all(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities) as Record<string, unknown>[];
 
-    return { object, detail, outgoingEdges };
+    const incomingEdges = this.connection.prepare(
+      `SELECT e.src_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text, o.object_type
+       FROM recall_edges e
+       JOIN recall_objects o ON o.handle = e.src_handle
+       WHERE e.dst_handle = ? AND e.invalid_at IS NULL
+         AND o.role_id = ? AND o.audience_id = ? AND o.visibility IN (${placeholders})
+       ORDER BY e.weight DESC LIMIT 12`,
+    ).all(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities) as Record<string, unknown>[];
+
+    return { object, detail, outgoingEdges, incomingEdges };
   }
 
   saveGovernanceSnapshot(theta: GovernanceSnapshotTheta): void {
@@ -523,7 +1003,13 @@ export class CompanionStorage {
         obs_id, session_id, role_id, audience_id, person_id, theta_hash,
         missingness_class, outcome_code, veto_layer, attack_onset_to_cutoff_sec,
         occurred_at, notes_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(obs_id) DO UPDATE SET
+        missingness_class = excluded.missingness_class,
+        outcome_code = excluded.outcome_code,
+        veto_layer = excluded.veto_layer,
+        occurred_at = excluded.occurred_at,
+        notes_json = excluded.notes_json`,
     ).run(
       obs.obsId,
       obs.sessionId,
@@ -706,7 +1192,16 @@ export class CompanionStorage {
         cycle_id, role_id, audience_id, mode, input_summary_json,
         proposed_count, promoted_ids_json, pruned_ids_json, rejected_l0_ids_json,
         active_constraints_hash, theta_hash, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(cycle_id) DO UPDATE SET
+        input_summary_json = excluded.input_summary_json,
+        proposed_count = excluded.proposed_count,
+        promoted_ids_json = excluded.promoted_ids_json,
+        pruned_ids_json = excluded.pruned_ids_json,
+        rejected_l0_ids_json = excluded.rejected_l0_ids_json,
+        active_constraints_hash = excluded.active_constraints_hash,
+        theta_hash = excluded.theta_hash,
+        created_at = excluded.created_at`,
     ).run(
       cycle.cycleId,
       cycle.roleId,

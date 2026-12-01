@@ -14,7 +14,8 @@ export interface L0PrefixBundle {
 
 const META_PROTOCOL_TEXT = `对话流中可能出现带明确边界标记的提示块：
 - <state-shift epoch="K"> 表示背景状态更新，永远只以最大 epoch 为准，旧 epoch 自动作废。
-- <cue turn="N" ttl="1"> 仅对紧随其后的第 N 轮这一次回复生效，过往回合的 <cue> 一律已过期，不得沿用到后续回合。`;
+- <cue turn="N" ttl="1"> 仅对紧随其后的第 N 轮这一次回复生效，过往回合的 <cue> 一律已过期，不得沿用到后续回合。
+这些标签块只给你自己在心里参考，开口回复时绝对不要复述标签、术语或解释规则本身，直接用自然人话聊天。`;
 
 /**
  * Build session-immutable L0 prefix (Node 0). Never contains timestamps,

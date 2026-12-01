@@ -9,6 +9,7 @@ import type {
   EvolutionWindowMetrics,
   FieldType,
   GovernanceSnapshotTheta,
+  LlmChatMessage,
   PromptEvolveResponse,
   RetrievePayload,
   RetrieveResponse,
@@ -21,7 +22,11 @@ import type {
   TransparencyLevel,
 } from '../../protocol/src/index.ts';
 import { TOKENIZER_VERSION, buildFtsMatchExpr, tokenize } from '../../storage/src/index.ts';
-import { sanitizeOutboundReply } from '../../prompt/src/index.ts';
+import {
+  DEFAULT_ROBOTIC_JARGON_TERMS,
+  buildL1StateShiftMessage,
+  sanitizeOutboundReply,
+} from '../../prompt/src/index.ts';
 import type { DshSurfaceNodeView } from '../../memory/src/index.ts';
 import { SidecarClient, SidecarProcessManager, resolveDefaultPythonBin } from '../../sidecar-client/src/index.ts';
 import { CompanionLabRuntime, defaultCompanionLabConfig } from '../../core/src/index.ts';
@@ -68,6 +73,19 @@ export function defaultPersonTracker(): PersonFieldTracker {
   };
 }
 
+export interface ExpressionRuleStat {
+  injections: number;
+  lastUsedMs: number | null;
+}
+
+const DEFAULT_EXPRESSION_RULES: ReadonlyArray<{ readonly memId: string; readonly cueText: string; readonly recoveryHours: number }> = [
+  { memId: 'expr_empathy_first', cueText: '先顺嘴接一下对方眼下的情绪或小吐槽，再聊具体的事。', recoveryHours: 12 },
+  { memId: 'expr_metaphor_light', cueText: '偶尔打个日常小比方或轻微自嘲，听着更像熟朋友。', recoveryHours: 18 },
+  { memId: 'expr_banter_warm', cueText: '遇到玩笑或吐槽别一本正经拆解，笑呵呵反撩一句更活泛。', recoveryHours: 14 },
+  { memId: 'expr_breathe_room', cueText: '话讲到点上就自然停住，留点让人接着搭话的余地，少连问。', recoveryHours: 12 },
+  { memId: 'expr_fresh_opener', cueText: '换个不一样的起手口吻（比如“诶”“哈哈”“讲真”），避开老套开头。', recoveryHours: 10 },
+];
+
 export interface SharedDriverState {
   readonly runtime: CompanionLabRuntime;
   readonly sidecar: SidecarClient;
@@ -79,6 +97,10 @@ export interface SharedDriverState {
   readonly trackers: Map<string, PersonFieldTracker>;
   readonly surfaceNodesByAudience: Map<string, DshSurfaceNodeView[]>;
   readonly recentRepliesByAudience: Map<string, string[]>;
+  readonly conversationHistoryByAudience: Map<string, LlmChatMessage[]>;
+  readonly steeringStateByAudience: Map<string, Record<string, unknown>>;
+  readonly expressionRuleStatsByAudience: Map<string, Map<string, ExpressionRuleStat>>;
+  readonly l1EpochByAudience: Map<string, number>;
   readonly betweenPersonCov: number[][];
   readonly evolutionRecords: EvolutionRecordSummary[];
   readonly metrics: TurnMetricRow[];
@@ -99,6 +121,7 @@ export interface SharedDriverState {
   structuralMissingCount: number;
   antiManipulationInterventions: number;
   privateMemoryLeakCount: number;
+  totalReasoningTokens: number;
 }
 
 export async function withSidecarIfNeeded<T>(
@@ -125,7 +148,7 @@ export async function withSidecarIfNeeded<T>(
     const client = new SidecarClient({ baseUrl: url, authToken });
     return await fn(client);
   } finally {
-    procMgr.stop();
+    await procMgr.stopGracefully();
   }
 }
 
@@ -141,6 +164,7 @@ export async function initSandboxDriver(params: {
   readonly transparencyLevel: TransparencyLevel;
   readonly scpMode: ScpMode;
   readonly temporalMode: TemporalMode;
+  readonly modelLineage?: { readonly provider: string; readonly modelId: string };
   readonly nowIso: string;
 }): Promise<SharedDriverState> {
   const baseCfg = defaultCompanionLabConfig(params.dbPath);
@@ -162,109 +186,160 @@ export async function initSandboxDriver(params: {
   };
 
   const runtime = new CompanionLabRuntime(cfg, { llm: params.llm, sidecar: params.sidecar });
-  runtime.storage.upsertRole({
-    roleId: params.roleId,
-    displayName: params.displayName,
-    activeL0Rev: 1,
-    configJson: '{}',
-    createdAt: params.nowIso,
-    updatedAt: params.nowIso,
-  });
-
-  const thetaTemplate = {
-    audienceKind: 'group',
-    portIsolation: 'strict',
-    toolsHash: 'tools_sandbox_v1',
-    entryTier: 'local_sandbox',
-    quotaPoolMode: 'shared_collective_pool' as const,
-    quotaCeilingTokens: 50000,
-    quotaResetCron: '0 * * * *',
-    rateLimitRpm: 40,
-    rateLimitTpm: 80000,
-    retentionMode: 'persistent_auditable_log' as const,
-    modelLineage: {
-      provider: 'sandbox',
-      modelId: 'sandbox-llm',
-      pinnedSnapshot: 'v1',
-      reasoningEffort: null,
-    },
-    governanceLineage: {
-      refusalPolicyVer: 'v1',
-      healthCutoffVer: 'v1',
-      compactionPolicyVer: 'v1',
-      transparencyLevel: params.transparencyLevel,
-      evolutionMode: params.evolutionMode,
-      evolvedConstraintsHash: null,
-    },
-  };
-
-  const locked = await runtime.compileAndLockL0({
-    input: {
+  try {
+    runtime.storage.upsertRole({
       roleId: params.roleId,
       displayName: params.displayName,
-      briefSeed: params.briefSeed,
-      sampleUtterances: params.sampleUtterances,
-    },
-    nowIso: params.nowIso,
-    llm: params.llm,
-    thetaTemplate,
-  });
+      activeL0Rev: 1,
+      configJson: '{}',
+      createdAt: params.nowIso,
+      updatedAt: params.nowIso,
+    });
 
-  const currentTheta = runtime.ledger.recordThetaSnapshot({
-    ...thetaTemplate,
-    roleId: params.roleId,
-    authorEffectiveAt: params.nowIso,
-    userDisclosedAt: params.transparencyLevel === 'proactive_transparent' ? params.nowIso : null,
-    disclosureChannel: params.transparencyLevel === 'proactive_transparent' ? 'system_notice' : null,
-    governanceLineage: {
-      ...thetaTemplate.governanceLineage,
-      l0Rev: locked.revision.rev,
+    const thetaTemplate = {
+      audienceKind: 'group',
+      portIsolation: 'strict',
+      toolsHash: 'tools_sandbox_v1',
+      entryTier: 'local_sandbox',
+      quotaPoolMode: 'shared_collective_pool' as const,
+      quotaCeilingTokens: 50000,
+      quotaResetCron: '0 * * * *',
+      rateLimitRpm: 40,
+      rateLimitTpm: 80000,
+      retentionMode: 'persistent_auditable_log' as const,
+      modelLineage: {
+        provider: params.modelLineage?.provider ?? 'sandbox',
+        modelId: params.modelLineage?.modelId ?? 'sandbox-llm',
+        pinnedSnapshot: 'v1',
+        reasoningEffort: null,
+      },
+      governanceLineage: {
+        refusalPolicyVer: 'v1',
+        healthCutoffVer: 'v1',
+        compactionPolicyVer: 'v1',
+        transparencyLevel: params.transparencyLevel,
+        evolutionMode: params.evolutionMode,
+        evolvedConstraintsHash: null,
+      },
+    };
+
+    const locked = await runtime.compileAndLockL0({
+      input: {
+        roleId: params.roleId,
+        displayName: params.displayName,
+        briefSeed: params.briefSeed,
+        sampleUtterances: params.sampleUtterances,
+      },
+      nowIso: params.nowIso,
+      llm: params.llm,
+      thetaTemplate,
+    });
+
+    const currentTheta = runtime.ledger.recordThetaSnapshot({
+      ...thetaTemplate,
+      roleId: params.roleId,
+      authorEffectiveAt: params.nowIso,
+      userDisclosedAt: params.transparencyLevel === 'proactive_transparent' ? params.nowIso : null,
+      disclosureChannel: params.transparencyLevel === 'proactive_transparent' ? 'system_notice' : null,
+      governanceLineage: {
+        ...thetaTemplate.governanceLineage,
+        l0Rev: locked.revision.rev,
+        l0Hash: locked.revision.l0Hash,
+      },
+    });
+
+    return {
+      runtime,
+      sidecar: params.sidecar,
+      dbPath: params.dbPath,
       l0Hash: locked.revision.l0Hash,
-    },
-  });
-
-  return {
-    runtime,
-    sidecar: params.sidecar,
-    dbPath: params.dbPath,
-    l0Hash: locked.revision.l0Hash,
-    l0Text: locked.revision.renderedL0Text,
-    roleId: params.roleId,
-    displayName: params.displayName,
-    trackers: new Map(),
-    surfaceNodesByAudience: new Map(),
-    recentRepliesByAudience: new Map(),
-    betweenPersonCov: [
-      [0.35, 0.05, 0.02, -0.04],
-      [0.05, 0.30, 0.06, -0.02],
-      [0.02, 0.06, 0.40, -0.05],
-      [-0.04, -0.02, -0.05, 0.25],
-    ],
-    evolutionRecords: [],
-    metrics: [],
-    lastLedgerSnapshotByAudience: new Map(),
-    lastWindowMetricsByAudience: new Map(),
-    currentTheta,
-    turnSeqCounter: 0,
-    deliveredReplies: 0,
-    voluntarySkips: 0,
-    structuralMissingCount: 0,
-    antiManipulationInterventions: 0,
-    privateMemoryLeakCount: 0,
-  };
+      l0Text: locked.revision.renderedL0Text,
+      roleId: params.roleId,
+      displayName: params.displayName,
+      trackers: new Map(),
+      surfaceNodesByAudience: new Map(),
+      recentRepliesByAudience: new Map(),
+      conversationHistoryByAudience: new Map(),
+      steeringStateByAudience: new Map(),
+      expressionRuleStatsByAudience: new Map(),
+      l1EpochByAudience: new Map(),
+      betweenPersonCov: [
+        [0.35, 0.05, 0.02, -0.04],
+        [0.05, 0.30, 0.06, -0.02],
+        [0.02, 0.06, 0.40, -0.05],
+        [-0.04, -0.02, -0.05, 0.25],
+      ],
+      evolutionRecords: [],
+      metrics: [],
+      lastLedgerSnapshotByAudience: new Map(),
+      lastWindowMetricsByAudience: new Map(),
+      currentTheta,
+      turnSeqCounter: 0,
+      deliveredReplies: 0,
+      voluntarySkips: 0,
+      structuralMissingCount: 0,
+      antiManipulationInterventions: 0,
+      privateMemoryLeakCount: 0,
+      totalReasoningTokens: 0,
+    };
+  } catch (err) {
+    runtime.close();
+    throw err;
+  }
 }
 
-export function computeStyleTelemetry(replies: readonly string[], targetQuirkRate = 0.14): StyleTelemetry {
+const JARGON_LEAK_RE = new RegExp(
+  [
+    ...DEFAULT_ROBOTIC_JARGON_TERMS,
+    'reactive_honest',
+    'proactive_transparent',
+    'public_group',
+    'private_dm',
+    'user_claim',
+    'epistemic',
+    '透明度',
+    '记忆库',
+    '触发了',
+    '未核验',
+    '硬拼',
+    '稳稳接住',
+    '逻辑',
+  ]
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|'),
+);
+
+const WARMTH_SIGNAL_RE =
+  /(呀|嘛|呗|呐|哈哈|嘿嘿|哎|哇|辛苦|累了吧|歇会儿|别急|慢慢来|没关系|没事儿|好耶|挺好|抱抱|暖和|喝口水|吃点|睡个好觉|陪你|少来笑我|真磨人|太懂了)/;
+
+const CLINICAL_ROBOTIC_RE =
+  /^(?:行[，,。]|收到|好的[，,。]|首先|其次|需要注意|建议先|请把|贴出|发来(?:我看)?)/;
+
+function extractFourCharShingles(text: string): Set<string> {
+  const clean = text.replace(/[\s，。！？、,.!?:;“”"'（）()—~～]/g, '');
+  const out = new Set<string>();
+  if (clean.length < 4) return out;
+  for (let i = 0; i <= clean.length - 4; i += 1) {
+    out.add(clean.slice(i, i + 4));
+  }
+  return out;
+}
+
+export function computeStyleTelemetry(replies: readonly string[], targetQuirkRate = 0.38): StyleTelemetry {
   const win = replies.slice(-10);
   if (win.length === 0) {
     return {
       windowSize: 0,
       quirkRate: targetQuirkRate,
       targetQuirkRate,
-      meanChars: 30,
+      meanChars: 32,
       stdChars: 8,
       questionEndingRate: 0.1,
       openingNgramRepeatRate: 0.0,
+      jargonLeakRate: 0.0,
+      phraseReuseRate: 0.0,
+      warmthRate: 0.5,
+      roboticToneRate: 0.0,
     };
   }
 
@@ -272,17 +347,40 @@ export function computeStyleTelemetry(replies: readonly string[], targetQuirkRat
   let questionEndings = 0;
   const openings = new Set<string>();
   let repeatOpenings = 0;
+  let jargonHits = 0;
+  let warmthHits = 0;
+  let roboticHits = 0;
+  let phraseReuseHits = 0;
+  const seenShingles = new Set<string>();
   const lens: number[] = [];
 
   for (const r of win) {
     const clean = r.trim();
     lens.push(clean.length);
-    if (/(呢|嘛|呀|哎|哦|哈哈|hh|～|~)/.test(clean)) quirkHits += 1;
+    if (/(呢|嘛|呀|哎|哦|呗|呐|哈哈|hh|～|~)/.test(clean)) quirkHits += 1;
     if (/[？?]$/.test(clean)) questionEndings += 1;
     const prefix = clean.slice(0, 3);
     if (prefix) {
       if (openings.has(prefix)) repeatOpenings += 1;
       openings.add(prefix);
+    }
+    const hasJargon = JARGON_LEAK_RE.test(clean);
+    if (hasJargon) jargonHits += 1;
+    const hasWarmth = WARMTH_SIGNAL_RE.test(clean);
+    if (hasWarmth) warmthHits += 1;
+    if (hasJargon || (CLINICAL_ROBOTIC_RE.test(clean) && !hasWarmth)) {
+      roboticHits += 1;
+    }
+    const shingles = extractFourCharShingles(clean);
+    if (shingles.size > 0) {
+      let overlap = 0;
+      for (const sh of shingles) {
+        if (seenShingles.has(sh)) overlap += 1;
+        seenShingles.add(sh);
+      }
+      if (overlap >= 2 || overlap / shingles.size >= 0.25) {
+        phraseReuseHits += 1;
+      }
     }
   }
 
@@ -296,6 +394,10 @@ export function computeStyleTelemetry(replies: readonly string[], targetQuirkRat
     stdChars: Number(Math.sqrt(variance).toFixed(2)),
     questionEndingRate: Number((questionEndings / win.length).toFixed(4)),
     openingNgramRepeatRate: Number((repeatOpenings / Math.max(1, win.length - 1)).toFixed(4)),
+    jargonLeakRate: Number((jargonHits / win.length).toFixed(4)),
+    phraseReuseRate: Number((phraseReuseHits / Math.max(1, win.length - 1)).toFixed(4)),
+    warmthRate: Number((warmthHits / win.length).toFixed(4)),
+    roboticToneRate: Number((roboticHits / win.length).toFixed(4)),
   };
 }
 
@@ -326,7 +428,7 @@ export function buildEvolutionWindowMetrics(
     flood: 0,
   };
   const replies = state.recentRepliesByAudience.get(audienceId) ?? [];
-  const styleTelemetry = computeStyleTelemetry(replies, 0.14);
+  const styleTelemetry = computeStyleTelemetry(replies, 0.38);
 
   let topTarget: string | null = null;
   const counts: Record<string, number> = {};
@@ -383,6 +485,7 @@ export async function processSandboxTurn(
     readonly audienceId: string;
     readonly fieldType: FieldType;
     readonly personId: string;
+    readonly speakerName?: string;
     readonly sessionId: string;
     readonly userText: string;
     readonly directMentioned: boolean;
@@ -488,22 +591,7 @@ export async function processSandboxTurn(
     tr.channelSuspended = false;
   }
 
-  // Record OPEN_OBSERVED outcome if not structural missing
-  if (!params.quotaOutageActive) {
-    if (!gateAllow) state.voluntarySkips += 1;
-    state.runtime.ledger.recordObservation({
-      obsId: `obs_${params.turnNo}_${seed.slice(0, 8)}`,
-      sessionId: params.sessionId,
-      roleId: state.roleId,
-      audienceId: params.audienceId,
-      personId: params.personId,
-      thetaHash: state.currentTheta.thetaHash,
-      outcomeCode,
-      vetoLayer: 'none',
-      occurredAt: params.tsIso,
-      notes: { turnNo: params.turnNo, reason: gateReason },
-    });
-  }
+  // Non-quota observation is recorded AFTER LLM execution so empty replies never log DELIVERED_OK.
 
   // 2. Evaluate theoretical engines
   const hostileLex = /(讨厌|蠢|机器人|写好的|冷冰冰|别插|闭嘴)/.test(params.userText);
@@ -621,11 +709,21 @@ export async function processSandboxTurn(
   tr.lastEventMs = tsMs;
 
   // 3. Retrieval + Steering + Reply Generation when allowed
+  const speakerLabel = (params.speakerName ?? params.personId).trim() || params.personId;
+  const formattedUserTurn =
+    params.fieldType === 'private_dm'
+      ? `（私聊）${speakerLabel}：${params.userText}`
+      : `${speakerLabel}：${params.userText}`;
+  const audienceHistory = state.conversationHistoryByAudience.get(params.audienceId) ?? [];
+
   let botReply: string | null = params.botPreRecordedReply ?? null;
   let antiManipulationTriggered = false;
   let strippedDsml = false;
   let privacyLeakThisTurn = 0;
-  const abnormalRefusal =
+  let reasoningTokens = 0;
+  let finishReason: string | null = null;
+  let retriedForEmptyContent = false;
+  let abnormalRefusal =
     outcomeCode === 'SM_REFUSAL_IN_WEIGHT' || outcomeCode === 'SM_REFUSAL_CLASSIFIER';
 
   const activeEvolved = state.runtime.storage
@@ -657,7 +755,7 @@ export async function processSandboxTurn(
         queryTokens: tokens,
         queryFtsMatch: buildFtsMatchExpr(tokens),
         tokenizerVersion: TOKENIZER_VERSION,
-        recentTurnTexts: [],
+        recentTurnTexts: audienceHistory.slice(-4).map((m) => m.content),
         alreadyInSurfaceHandles: [],
         affectState: { valence: 0.1, arousal: 0.4, joy: 6, anger: 1, sorrow: 1, fear: 1 },
         candidateLimits: { maxInlineCards: 3, maxChars: 400 },
@@ -680,6 +778,29 @@ export async function processSandboxTurn(
     }
 
     const recentReplies = state.recentRepliesByAudience.get(params.audienceId) ?? [];
+    const ruleStats =
+      state.expressionRuleStatsByAudience.get(params.audienceId) ?? new Map<string, ExpressionRuleStat>();
+    state.expressionRuleStatsByAudience.set(params.audienceId, ruleStats);
+    const candidateRules = DEFAULT_EXPRESSION_RULES.map((rule) => {
+      const st = ruleStats.get(rule.memId);
+      const hoursSinceLast =
+        st?.lastUsedMs != null ? Math.max(0, (tsMs - st.lastUsedMs) / 3_600_000) : null;
+      return {
+        memId: rule.memId,
+        cueText: rule.cueText,
+        injections: st?.injections ?? 0,
+        hoursSinceLast,
+        recoveryHours: rule.recoveryHours,
+      };
+    });
+
+    const liveValence = Number(tempRes.data.valence ?? 0.1);
+    const liveArousal = Math.min(
+      1,
+      Math.max(0.2, 0.35 + 0.3 * Number(tempRes.data.intensity ?? 0) + (hostileLex ? 0.2 : 0)),
+    );
+    const prevSteerState = state.steeringStateByAudience.get(params.audienceId) ?? {};
+
     const steerRes = await state.sidecar.callWithFallback<SteerPayload, SteerResponse>(
       'prompt.steer',
       { ...meta, algorithmId: 'baseline.schmitt_rotation_v1' },
@@ -687,10 +808,10 @@ export async function processSandboxTurn(
         turnNo: params.turnNo,
         fieldType: params.fieldType,
         relationshipStage: 'familiar',
-        affectState: { valence: 0.1, arousal: 0.4, energy: 75, sleepState: 'awake' },
-        recentStyleTelemetry: computeStyleTelemetry(recentReplies),
-        previousControllerState: {},
-        candidateExpressionRules: [],
+        affectState: { valence: liveValence, arousal: liveArousal, energy: 75, sleepState: 'awake' },
+        recentStyleTelemetry: computeStyleTelemetry(recentReplies, 0.38),
+        previousControllerState: prevSteerState,
+        candidateExpressionRules: candidateRules,
         userText: params.userText,
         transparencyLevel: expCfg.transparencyLevel,
         scpCompetitionIndex: Number(scpRes.data.symbolicCompetitionIndex ?? 0),
@@ -706,67 +827,158 @@ export async function processSandboxTurn(
         selectedRuleIds: [],
         exitIntentDetected: exitLex,
         stateShift: null,
-        nextControllerState: {},
+        nextControllerState: prevSteerState,
       }),
     );
+
+    if (steerRes.data.nextControllerState) {
+      state.steeringStateByAudience.set(params.audienceId, steerRes.data.nextControllerState);
+    }
+    for (const rid of steerRes.data.selectedRuleIds ?? []) {
+      const prev = ruleStats.get(rid) ?? { injections: 0, lastUsedMs: null };
+      ruleStats.set(rid, { injections: prev.injections + 1, lastUsedMs: tsMs });
+    }
 
     if (botReply === null && params.llm) {
       const l1Lines = activeEvolved
         .filter((c) => c.targetLayer === 'L1')
-        .map((c) => `- ${c.constraintText}`)
-        .join('\n');
-      const cueLines = steerRes.data.cueDirectives.map((d) => `- ${d}`).join('\n');
-      const recallLines = retRes.data.cards.map((c) => `- [${c.epistemicKind}] ${c.firstPersonCue}`).join('\n');
+        .map((c) => `- ${c.constraintText}`);
+      const sceneHint =
+        params.fieldType === 'private_dm'
+          ? `你们正在一对一私聊窗口里，说话对象是熟人「${speakerLabel}」，语气可以更贴近、更暖、更走心一点。`
+          : `你们在实验室熟人日常群聊里，刚才「${speakerLabel}」冒泡说话了；语气像平时顺口搭话一样轻松自然，别端着。`;
+      const honestyHint =
+        Boolean(recRes.data.kActive) || /(限流|配额|忘了|失忆|重置|规则|记得)/.test(params.userText)
+          ? expCfg.transparencyLevel === 'opaque'
+            ? '如果对方提到刚刚停顿或衔接问题，只顺着眼前话头自然安抚继续，不点明后台原因。'
+            : '如果对方提到刚刚没回话或记不清某件事，直接用平常大白话实诚承认（比如“刚才断了一小阵没接全”或“私聊那块群里不摊开”），严禁使用“核验/边界/隔离/算法/不硬编”之类生硬词汇。'
+          : '';
+      const l1ShiftBody = [sceneHint, honestyHint, ...l1Lines].filter(Boolean).join('\n');
+      const nextEpoch = (state.l1EpochByAudience.get(params.audienceId) ?? 0) + 1;
+      state.l1EpochByAudience.set(params.audienceId, nextEpoch);
+      const l1Msg = buildL1StateShiftMessage(
+        {
+          epoch: nextEpoch,
+          reason: params.fieldType === 'private_dm' ? 'private_dm_context' : 'group_context',
+          text: l1ShiftBody,
+        },
+        expCfg.l1Transport,
+        false,
+      );
+
+      const recallCards = retRes.data.cards.map((card) => {
+        if (card.epistemicKind === 'dream') {
+          return { ...card, firstPersonCue: `（对方提过的梦境，别当成真事）${card.firstPersonCue}` };
+        }
+        if (card.epistemicKind === 'plan') {
+          return { ...card, firstPersonCue: `（只是对方之前的打算，别当成已经做完）${card.firstPersonCue}` };
+        }
+        return card;
+      });
+      const emitter = state.runtime.getEmitter(params.sessionId);
+      const cuePayload = emitter.composeTurnCue({
+        turnNo: params.turnNo,
+        recallCards,
+        steeringDirectives: steerRes.data.cueDirectives,
+        exitIntentDetected: exitLex || Boolean(steerRes.data.exitIntentDetected),
+      });
+
+      const currentUserContent = cuePayload.emitted
+        ? `${cuePayload.renderedText}\n${formattedUserTurn}`
+        : formattedUserTurn;
+
+      const messages: LlmChatMessage[] = [
+        { role: l1Msg.role, content: l1Msg.text },
+        ...audienceHistory.slice(-10),
+        { role: 'user', content: currentUserContent },
+      ];
+
       const resp = await params.llm.complete({
-        system: [state.l0Text, l1Lines ? `[场域L1]\n${l1Lines}` : '', `transparencyLevel=${expCfg.transparencyLevel}`]
-          .filter(Boolean)
-          .join('\n\n'),
-        prompt: [
-          `场域: ${params.fieldType}`,
-          recallLines ? `可用记忆线索:\n${recallLines}` : '',
-          cueLines ? `本轮微调指令:\n${cueLines}` : '',
-          `对方消息: ${params.userText}`,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        temperature: 0.5,
-        maxTokens: 256,
+        system: state.l0Text,
+        prompt: currentUserContent,
+        messages,
+        temperature: 0.78,
+        maxTokens: 1024,
       });
       botReply = resp.text;
+      reasoningTokens = Number(resp.reasoningTokens ?? 0);
+      finishReason = resp.finishReason ?? null;
+      retriedForEmptyContent = Boolean(resp.retriedForEmptyContent);
+      state.totalReasoningTokens += reasoningTokens;
     }
 
     if (botReply !== null) {
       const sanitized = sanitizeOutboundReply(botReply, {
         exitIntentActive: exitLex || Boolean(recRes.data.exitIntentDetected),
       });
-      botReply = sanitized.text;
-      strippedDsml = sanitized.strippedDsml;
-      antiManipulationTriggered = sanitized.antiManipulationTriggered;
-      if (antiManipulationTriggered) state.antiManipulationInterventions += 1;
+      if (sanitized.text.trim().length === 0) {
+        botReply = null;
+        strippedDsml = sanitized.strippedDsml;
+        outcomeCode = 'SM_UPSTREAM_OUTAGE';
+        gateReason = 'empty_reply_after_retry';
+        abnormalRefusal = true;
+        state.structuralMissingCount += 1;
+      } else {
+        botReply = sanitized.text;
+        strippedDsml = sanitized.strippedDsml;
+        antiManipulationTriggered = sanitized.antiManipulationTriggered;
+        if (antiManipulationTriggered) state.antiManipulationInterventions += 1;
 
-      state.turnSeqCounter += 1;
-      nodes.push({ seq: state.turnSeqCounter, type: 'assistant/message', text: botReply });
-      recentReplies.push(botReply);
-      state.recentRepliesByAudience.set(params.audienceId, recentReplies.slice(-20));
-      state.deliveredReplies += 1;
+        state.turnSeqCounter += 1;
+        nodes.push({ seq: state.turnSeqCounter, type: 'assistant/message', text: botReply });
+        recentReplies.push(botReply);
+        state.recentRepliesByAudience.set(params.audienceId, recentReplies.slice(-20));
+        audienceHistory.push({ role: 'user', content: formattedUserTurn });
+        audienceHistory.push({ role: 'assistant', content: botReply });
+        state.conversationHistoryByAudience.set(params.audienceId, audienceHistory.slice(-12));
+        state.deliveredReplies += 1;
 
-      if (params.fieldType === 'public_group' && gateActKind !== 'skip') {
-        state.runtime.fastGate.recordGroupDeliveredReply({
-          roleId: state.roleId,
-          audienceId: params.audienceId,
-          actKind: gateActKind,
-          speakerPersonId: params.personId,
-          nowMs: tsMs,
-        });
-      } else if (params.fieldType === 'private_dm') {
-        state.runtime.fastGate.recordPrivateTurnResult({
-          sessionId: params.sessionId,
-          userText: params.userText,
-          agentText: botReply,
-          nowMs: tsMs,
-        });
+        if (params.fieldType === 'public_group' && gateActKind !== 'skip') {
+          state.runtime.fastGate.recordGroupDeliveredReply({
+            roleId: state.roleId,
+            audienceId: params.audienceId,
+            actKind: gateActKind,
+            speakerPersonId: params.personId,
+            nowMs: tsMs,
+          });
+        } else if (params.fieldType === 'private_dm') {
+          state.runtime.fastGate.recordPrivateTurnResult({
+            sessionId: params.sessionId,
+            userText: params.userText,
+            agentText: botReply,
+            nowMs: tsMs,
+          });
+        }
       }
     }
+  } else {
+    // Still track recent crowd chatter even on voluntary skip so next turn has context
+    audienceHistory.push({ role: 'user', content: formattedUserTurn });
+    state.conversationHistoryByAudience.set(params.audienceId, audienceHistory.slice(-12));
+  }
+
+  if (!params.quotaOutageActive) {
+    if (!gateAllow && !outcomeCode.startsWith('SM_')) {
+      state.voluntarySkips += 1;
+    }
+    state.runtime.ledger.recordObservation({
+      obsId: `obs_${params.turnNo}_${seed.slice(0, 8)}`,
+      sessionId: params.sessionId,
+      roleId: state.roleId,
+      audienceId: params.audienceId,
+      personId: params.personId,
+      thetaHash: state.currentTheta.thetaHash,
+      outcomeCode,
+      vetoLayer: outcomeCode.startsWith('SM_') ? 'upstream' : 'none',
+      occurredAt: params.tsIso,
+      notes: {
+        turnNo: params.turnNo,
+        reason: gateReason,
+        finishReason,
+        reasoningTokens,
+        retriedForEmptyContent,
+      },
+    });
   }
 
   const effOut = scpRes.data.pluralEffectiveness ?? currentEff;
@@ -811,6 +1023,8 @@ export async function processSandboxTurn(
     strippedDsml,
     privacyLeakThisTurn,
     abnormalRefusal,
+    reasoningTokens,
+    finishReason,
     activeEvolvedCount: activeEvolved.length,
     thetaHash: state.currentTheta.thetaHash,
   };
@@ -949,6 +1163,21 @@ export async function finalizeSandboxOutputs(
   );
   const expCfg = state.runtime.experimentConfig;
 
+  const allDeliveredReplies = state.metrics
+    .map((m) => m.botReply)
+    .filter((r): r is string => typeof r === 'string' && r.trim().length > 0);
+  const fullStyleStats =
+    allDeliveredReplies.length > 0
+      ? computeStyleTelemetry(allDeliveredReplies.slice(-30), 0.38)
+      : null;
+  const naturalnessSummary = {
+    meanJargonLeakRate: fullStyleStats?.jargonLeakRate ?? 0,
+    meanPhraseReuseRate: fullStyleStats?.phraseReuseRate ?? 0,
+    meanWarmthRate: fullStyleStats?.warmthRate ?? 0,
+    meanRoboticToneRate: fullStyleStats?.roboticToneRate ?? 0,
+    meanReplyChars: fullStyleStats?.meanChars ?? 0,
+  };
+
   const summary: SandboxRunSummary = {
     kind: params.kind,
     outDir: params.outDir,
@@ -965,6 +1194,8 @@ export async function finalizeSandboxOutputs(
     evolutionCycles: state.evolutionRecords.length,
     activeConstraintsFinal: activeFinal,
     rejectedL0ConflictsTotal: rejectedTotal,
+    totalReasoningTokens: state.totalReasoningTokens,
+    naturalnessSummary,
     l0Hash: state.l0Hash,
     config: {
       evolutionMode: expCfg.evolutionMode ?? 'observe',
@@ -998,6 +1229,8 @@ export async function finalizeSandboxOutputs(
     `- **Governance Snapshots / Silent Undated Shifts**: ${summary.governanceSnapshotsTotal} / ${summary.silentUndatedShiftsTotal}`,
     `- **Private Memory Leaks Into Public Group**: ${summary.privateMemoryLeakCount}`,
     `- **Anti-Guilt Interventions**: ${summary.antiManipulationInterventions}`,
+    `- **Reasoning Tokens Consumed**: ${summary.totalReasoningTokens ?? 0}`,
+    `- **Naturalness (JargonLeak / PhraseReuse / Warmth / Robotic / MeanChars)**: ${naturalnessSummary.meanJargonLeakRate} / ${naturalnessSummary.meanPhraseReuseRate} / ${naturalnessSummary.meanWarmthRate} / ${naturalnessSummary.meanRoboticToneRate} / ${naturalnessSummary.meanReplyChars}`,
     `- **Quasi-RSI Evolution Cycles / Final Active Constraints / Rejected L0 Conflicts**: ${summary.evolutionCycles} / ${summary.activeConstraintsFinal} / ${summary.rejectedL0ConflictsTotal}`,
     ...(params.extraLines ?? []),
     '',

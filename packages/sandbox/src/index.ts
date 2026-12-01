@@ -1,4 +1,4 @@
-export { createSandboxLlm, type SandboxLlmOptions } from './llm-adapter.ts';
+export { createSandboxLlm, normalizeOpenAiApiBase, type SandboxLlmOptions } from './llm-adapter.ts';
 export {
   cleanAndAnonymizeGroupLog,
   parseRawGroupLog,

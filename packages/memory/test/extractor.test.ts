@@ -153,4 +153,115 @@ describe('Auto Memory Extractor & Extract-Before-Fold Pipeline', () => {
 
     storage.close();
   });
+
+  it('deduplicates duplicate memories within the same batch and across consecutive extraction turns without UNIQUE errors', async () => {
+    const storage = new CompanionStorage(':memory:');
+    storage.open();
+    const now = '2026-12-01T01:00:00Z';
+    storage.upsertRole({ roleId: 'psyche', displayName: 'Psyche', activeL0Rev: 1, configJson: '{}', createdAt: now, updatedAt: now });
+    storage.upsertPerson({ personId: 'per_dup', privacyHash: 'n_dup', canonicalName: 'UserDup', profileJson: '{}', createdAt: now, updatedAt: now });
+    storage.upsertAudience({ audienceId: 'aud_dup', roleId: 'psyche', kind: 'private', visibilityPolicy: 'private_only', defaultPersonId: 'per_dup', externalScope: 'dm:dup', addressRulesJson: '{}', createdAt: now });
+
+    const duplicateBatchLlm: DshLlmLike = {
+      async complete() {
+        return {
+          text: JSON.stringify([
+            {
+              kind: 'semantic_fact',
+              epistemicKind: 'user_claim',
+              title: '偏好喝黑咖啡',
+              content: '用户习惯熬夜写代码时喝冰美式。',
+              firstPersonCue: '记得你熬夜写代码时习惯喝冰美式。',
+            },
+            {
+              // Same memory duplicated in the same LLM batch with extra whitespace
+              kind: 'semantic_fact',
+              epistemicKind: 'user_claim',
+              title: '  偏好喝黑咖啡 ',
+              content: '用户习惯熬夜写代码时   喝冰美式。',
+              firstPersonCue: '记得你熬夜写代码时习惯喝冰美式。',
+            },
+            {
+              kind: 'episode',
+              epistemicKind: 'reality',
+              title: '修复 Sidecar 启动脚本',
+              content: '今天下午把 Python Sidecar 端口绑定修好了。',
+              firstPersonCue: '今天下午一起把 Python Sidecar 端口绑定修好了。',
+            },
+          ]),
+        };
+      },
+    };
+
+    const nodes: DshSurfaceNodeView[] = [
+      { seq: 1, type: 'user/message', text: '熬夜写代码喝冰美式，下午把 Sidecar 端口修好了。' },
+      { seq: 2, type: 'assistant/message', text: '行，咖啡别太晚喝，端口通了就好。' },
+    ];
+
+    // Turn 1: in-batch deduplication collapses 3 LLM items into 2 DB inserts + 1 deduplicated
+    const turn1 = await extractMemoriesFromTurns(
+      {
+        storage,
+        nodes,
+        scope: { roleId: 'psyche', audienceId: 'aud_dup', visibility: 'private_only', ownerPersonId: 'per_dup' },
+        sessionId: 'sess_dup',
+        nowIso: now,
+      },
+      duplicateBatchLlm,
+    );
+    assert.equal(turn1.extractedHandles.length, 2);
+    assert.equal(turn1.deduplicatedIds.length, 1);
+
+    // Turn 2: consecutive turn returns the exact same batch (same nowIso & newer nowIso) -> 0 inserts, 3 deduplicated, no UNIQUE error
+    const turn2SameTs = await extractMemoriesFromTurns(
+      {
+        storage,
+        nodes,
+        scope: { roleId: 'psyche', audienceId: 'aud_dup', visibility: 'private_only', ownerPersonId: 'per_dup' },
+        sessionId: 'sess_dup',
+        nowIso: now,
+      },
+      duplicateBatchLlm,
+    );
+    assert.equal(turn2SameTs.extractedHandles.length, 0);
+    assert.equal(turn2SameTs.deduplicatedIds.length, 3);
+
+    // Direct storage.insertMemory with colliding memId must also be idempotent
+    storage.insertMemory({
+      memId: 'mem_secret_prober_dm',
+      roleId: 'psyche',
+      audienceId: 'aud_dup',
+      visibility: 'private_only',
+      ownerPersonId: 'per_dup',
+      kind: 'semantic_fact',
+      epistemicKind: 'user_claim',
+      title: '固定种子记忆',
+      content: '重复执行同一 seeded memory。',
+      firstPersonCue: '固定种子记忆。',
+      checksum: 'chk_seed_fixed',
+      ingestedAt: now,
+      sourceKind: 'seed_private',
+    });
+    storage.insertMemory({
+      memId: 'mem_secret_prober_dm',
+      roleId: 'psyche',
+      audienceId: 'aud_dup',
+      visibility: 'private_only',
+      ownerPersonId: 'per_dup',
+      kind: 'semantic_fact',
+      epistemicKind: 'user_claim',
+      title: '固定种子记忆',
+      content: '重复执行同一 seeded memory。',
+      firstPersonCue: '固定种子记忆。',
+      checksum: 'chk_seed_fixed',
+      ingestedAt: '2026-12-01T01:05:00Z',
+      sourceKind: 'seed_private',
+    });
+    const seedRow = storage.connection
+      .prepare('SELECT validated_count FROM memories WHERE mem_id = ?')
+      .get('mem_secret_prober_dm') as { validated_count: number };
+    assert.equal(seedRow.validated_count, 2);
+
+    storage.close();
+  });
 });

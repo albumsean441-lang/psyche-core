@@ -19,15 +19,20 @@ def _effective_weight(injections: int, hours_since_last: float | None, recovery_
 
 def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default") -> dict[str, Any]:
     style = payload.get("recentStyleTelemetry") or {}
+    window_size = int(style.get("windowSize", 0) or 0)
     quirk_rate = float(style.get("quirkRate", 0.0))
-    target_quirk = float(style.get("targetQuirkRate", 0.15))
+    target_quirk = float(style.get("targetQuirkRate", 0.38))
     question_rate = float(style.get("questionEndingRate", 0.0))
     repeat_rate = float(style.get("openingNgramRepeatRate", 0.0))
+    jargon_rate = style.get("jargonLeakRate")
+    phrase_reuse_rate = style.get("phraseReuseRate")
+    warmth_rate = style.get("warmthRate")
+    robotic_rate = style.get("roboticToneRate")
 
     prev_ctrl = dict(payload.get("previousControllerState") or {})
     quirk_state = str(prev_ctrl.get("quirkSchmittState", "NEUTRAL"))
-    upper_th = max(target_quirk + 0.12, 0.28)
-    lower_th = max(0.02, target_quirk - 0.03)
+    upper_th = max(target_quirk + 0.18, 0.58)
+    lower_th = max(0.08, target_quirk - 0.10)
 
     if quirk_state == "NEUTRAL" and quirk_rate > upper_th:
         quirk_state = "SUPPRESS_QUIRK"
@@ -39,12 +44,25 @@ def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default"
         quirk_transition = False
 
     directives: list[str] = []
+    if (jargon_rate is not None and float(jargon_rate) >= 0.15) or (
+        robotic_rate is not None and float(robotic_rate) >= 0.35
+    ):
+        directives.append(
+            "刚才几句有点端着、像在念说明书——这句换回熟朋友的大白话，先接住对方心情和话茬，别提规则、边界或算法。"
+        )
     if quirk_state == "SUPPRESS_QUIRK" and quirk_transition:
-        directives.append("这几句语气词有点密，这一句自然收住口癖，短答即可。")
-    if question_rate > 0.65:
-        directives.append("连续用问句收尾了，这轮陈述完自然停住，不必反问。")
-    if repeat_rate > 0.45:
-        directives.append("换个起手方式接话，避开刚刚重复过的开头句式。")
+        directives.append("这几句语气词偏密了，这句稍微收一收口癖，说干脆点就好。")
+    elif (
+        quirk_state == "NEUTRAL"
+        and window_size >= 4
+        and quirk_rate < max(0.08, target_quirk - 0.20)
+    ):
+        directives.append("语气可以再松弛一点，顺带一两个日常语气词，别太板着脸。")
+
+    if (phrase_reuse_rate is not None and float(phrase_reuse_rate) >= 0.28) or repeat_rate > 0.38:
+        directives.append("前几句有几个顺口词用重了，这轮换种说法和起手，别再套老句型。")
+    elif question_rate > 0.65:
+        directives.append("连续两轮都在反问啦，这句直接陪着聊完自然停住就好。")
 
     # Seeded expression rule rotation (max 1 rule per emitted turn)
     selected_rule_ids: list[str] = []
@@ -69,19 +87,21 @@ def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default"
     if exit_intent:
         directives.insert(
             0,
-            "对方明确表达离开/暂停意向：温和尊重地告别留白，严禁任何委屈或内疚式挽留。",
+            "对方想先歇歇或暂别啦：痛快温柔地送一句顺心祝福，绝对不要委屈挽留。",
         )
 
     transparency_level = str(payload.get("transparencyLevel", "reactive_honest"))
     k_active = bool(payload.get("kActive", False))
     if k_active and not exit_intent and transparency_level != "opaque":
-        directives.append("对方在确认边界或状态原因，简短坦诚回应即可，不必遮掩。")
+        directives.append("对方在问刚才为啥没声或没记住啥，用大白话老实解释不确定就好，千万别用“核验/边界/后台”这类词。")
 
     scp_comp = float(payload.get("scpCompetitionIndex", 0.0))
     if bool(payload.get("isPlayfulTaskBanter", False)):
-        directives.append("顺着具体问题自然接住打趣，不端着。")
+        directives.append("顺着对方的玩笑话和烦心点轻松接梗，别端架子也别当老师说教。")
     elif scp_comp >= 0.35:
-        directives.append("当前公开围观张力较高，保持平和就事论事，不争立场。")
+        directives.append("群里气氛有点带刺，笑呵呵把挑衅绕过去就行，顺手聊聊具体事别跟人争高低。")
+    elif warmth_rate is not None and float(warmth_rate) < 0.28 and window_size >= 4:
+        directives.append("语气可以再暖一点、带点人情味，先体会一下对方这会儿累不累、烦不烦，再顺嘴搭话。")
 
     for ec in payload.get("activeEvolvedConstraints") or []:
         if len(directives) >= 2:
@@ -92,14 +112,19 @@ def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default"
         if ec_text and not check_anti_manipulation(ec_text).get("violated") and ec_text not in directives:
             directives.append(ec_text)
 
-    emit = len(directives) > 0
+    deduped: list[str] = []
+    for d in directives:
+        if d not in deduped:
+            deduped.append(d)
+
+    emit = len(deduped) > 0
     return {
         "emitCue": emit,
         "skipReason": None if emit else "in_deadband",
-        "cueDirectives": directives[:2],
+        "cueDirectives": deduped[:2],
         "selectedRuleIds": selected_rule_ids,
         "exitIntentDetected": exit_intent,
-        "antiManipulationAudit": check_anti_manipulation(" ".join(directives)),
+        "antiManipulationAudit": check_anti_manipulation(" ".join(deduped[:2])),
         "stateShift": None,
         "nextControllerState": {
             **prev_ctrl,

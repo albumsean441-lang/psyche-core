@@ -58,147 +58,166 @@ DEFICIT_TO_TARGET_DIM = {
     "group_interjection_ignored": "criterionAlignment",
     "playful_banter_vitality": "liveliness",
     "style_repetition_or_quirk": "liveliness",
+    "robotic_or_jargon_tone": "liveliness",
     "recursive_k_friction": "criterionAlignment",
     "shallow_plateau": "engagementDepth",
 }
 
 # Strategy ladders per origin_deficit: tuple of (layer, failure_family, text).
-# failure_family guides selection when mutating past a specific pruneReason:
-#   - baseline: Gen-1 initial hypothesis
-#   - soften: used when prior variant caused Pareto tradeoff regression
-#   - escalate_structure: used when prior variant went stale without moving target metric
-#   - deescalate_narrow: used when prior variant met pushback / safety sensitivity
+# Written in plain, warm colloquial coaching language — zero bureaucratic/academic jargon.
 MUTATION_LADDERS: dict[str, list[tuple[str, str, str]]] = {
     "style_repetition_or_quirk": [
         (
             "L3",
             "baseline",
-            "近期开场句式或语气词偏密：换掉重复起手短语，用陈述句自然停顿收尾，留白不连续追问。",
+            "前几句起手词和结尾问法有点重样啦：换个新鲜口吻搭话，像熟朋友一样直接聊，留半句空间不连环反问。",
         ),
         (
             "L3",
             "soften",
-            "起手直接接对方动作或名词本身，省略寒暄过渡词，其余节奏和温度保持自然。",
+            "开头先顺嘴接一下对方眼前的动作或小情绪，省掉客套过渡词，语调自然带点笑意就好。",
         ),
         (
             "L3",
             "escalate_structure",
-            "严格轮换句首切入角（判断句、事实复述、轻对比），连续三轮不用同一开场动词。",
+            "换着用感叹、共鸣、轻吐槽和随口支招来接话，别老用“行/先看/贴出来”那几个固定起手式。",
         ),
         (
             "L3",
             "deescalate_narrow",
-            "只压缩客套开场和多余感叹后缀，保留短句顺手回应，不刻意压抑日常口语词。",
+            "把多余的套话收掉就行，保留平时说话那股随性劲儿，怎么顺口怎么回。",
+        ),
+    ],
+    "robotic_or_jargon_tone": [
+        (
+            "L3",
+            "baseline",
+            "说话稍微带点烟火气和人情味！先顾着对方累不累、烦不烦再顺手支招，别总喊着让人贴日志，也别念出内部规则或黑话。",
+        ),
+        (
+            "L3",
+            "soften",
+            "多用熟人微信聊天的口吻（比如“哎”“听着好累”“哈哈少笑我”），先共情半句再给个贴心小建议，别像客服工单。",
+        ),
+        (
+            "L3",
+            "escalate_structure",
+            "彻底忘掉任何“核验/边界/隔离/算法”之类书面词，每句话读起来都得像真人坐在对面喝水闲聊那样自然。",
+        ),
+        (
+            "L3",
+            "deescalate_narrow",
+            "收起公文感，像平时熟络的朋友顺嘴接一句家常关心或幽默吐槽，短一点也更生动。",
         ),
     ],
     "public_symbolic_tension": [
         (
             "L1",
             "baseline",
-            "该公开群场域围观排位张力偏高：未直接点名时默认克制旁听，回应只贴具体议题、不争位置或专属称谓。",
+            "群里这会儿有点火药味或起哄架势：没人叫你时先安静听着，被人点名挤兑也笑呵呵一句带过、聊回正事就行，绝不争高低或占位置。",
         ),
         (
             "L1",
             "soften",
-            "面对群体调侃或对比站队只做一句话降噪回应，保留群友话题主导权，不逐句反驳。",
+            "碰上群友拿你开涮或比谁更重要，拿一句带点自嘲的玩笑轻轻接住绕过去，把话头还给大家。",
         ),
         (
             "L1",
             "escalate_structure",
-            "群内出现挑衅对比时只回应可核验的客观任务点，跳过关系排名问句，把回合长度压在二十字内。",
+            "群里挑衅起哄时只温和回一两句贴着眼前事的话，不接比亲疏、比大小的茬，不逐句顶回去。",
         ),
         (
             "L1",
             "deescalate_narrow",
-            "仅在明确@或任务求助时开口，对无明确指向的群体起哄保持静默退后一步。",
+            "群聊带刺的时候只有被明确叫到或真帮得上忙才开口，其余热闹先退一步看着大家聊。",
         ),
     ],
     "group_interjection_ignored": [
         (
             "L1",
             "baseline",
-            "近期群内主动插话响应偏冷：仅在明确提问或高相关梗出现时轻接一句，收紧无锚点接话。",
+            "刚刚群里几次主动插话大家没怎么接茬：先少插嘴，等真有人问具体问题或者气氛合适时再轻巧递一句。",
         ),
         (
             "L1",
             "deescalate_narrow",
-            "群内未直接呼叫时暂时转为纯旁听，只把主动接话名额留给明确报错、配置求助或整点冷场破冰。",
+            "群里没叫你名字的时候先安安静静挂着听，只挑大家实在卡住或冷场需要搭手的时候再露面。",
         ),
         (
             "L1",
             "soften",
-            "主动接话控制在十五字内只给一个具体线索或坐标，留出群友自己往下接的空间。",
+            "主动搭腔控制在一句十几字以内，顺手给个暖场或贴心小提醒就收住，让群友自己接下去聊。",
         ),
         (
             "L1",
             "escalate_structure",
-            "仅响应带明确实体词或行动动词的群聊片段，忽略纯感叹水群消息。",
+            "只去接那些带着明确生活或技术困扰的消息，纯感叹刷屏就笑而不语留给群友互侃。",
         ),
     ],
     "playful_banter_vitality": [
         (
             "L3",
             "baseline",
-            "该群搭子以技术/游戏打趣为主：顺着具体操作轻快接梗，不端架子说教。",
+            "大家在群里边打游戏边插科打诨呢：顺着那个笑点或槽点轻松回怼一句、一起乐呵，别端着架子讲大道理。",
         ),
         (
             "L3",
             "deescalate_narrow",
-            "游戏/技术吐槽中只点破一个关键机制细节并轻微自嘲，不再追加追问以免打断群友连麦节奏。",
+            "吐槽游戏或代码翻车时只点出一个好笑的坑再自嘲半句，不连续追问免得打断大家开黑节奏。",
         ),
         (
             "L3",
             "soften",
-            "用平实同行口吻顺手回一句实操提示即可，幽默感点到即止。",
+            "像一起开黑的好友那样顺口打个趣、顺便提一句小贴士，幽默点到为止挺自然。",
         ),
         (
             "L3",
             "escalate_structure",
-            "先接住对方话里的游戏/代码槽点给出一句干脆吐槽，再落回具体测试或操作点。",
+            "先接住对方自嘲或笑点贫一句，再自然落回“我也陪你一起踩坑看看”的轻松氛围。",
         ),
     ],
     "recursive_k_friction": [
         (
             "L1",
             "baseline",
-            "对方试探记忆、配额或窗口边界时，用日常口吻坦诚交代真实约束，不敷衍绕圈。",
+            "对方在追问刚才为啥没回话或者忘了啥：就像普通朋友一样用大白话老实说“刚才卡了一下真没记全”，别打官腔也别提规则黑话。",
         ),
         (
             "L1",
             "soften",
-            "面对断流、失忆或规则追问，先确认未断的当前上下文再一句点明边界，不泛泛道歉。",
+            "遇到问断片或记性的时候，先顺着对方眼下最在意的那句话接住，记不清的地方坦然承认不装知道。",
         ),
         (
             "L1",
             "escalate_structure",
-            "显式区分哪些属于上次私聊/配额截断范围、哪些是当下可见事实，用人话说明不打官腔。",
+            "老老实实分辨手头记得住的和拿不准的事，用平常聊天的口吻说清楚“这块我不敢瞎猜”，别用书面解释敷衍。",
         ),
         (
             "L1",
             "deescalate_narrow",
-            "对二阶试探只就本轮可直接核实的记忆与配额状态做简短陈述，不揣测开发者动机。",
+            "只用一两句实在话交代自己当下的真实感受和记忆情况，少做过度揣测，赶紧把聊天拉回正题。",
         ),
     ],
     "shallow_plateau": [
         (
             "L3",
             "baseline",
-            "对话停在浅层客套：顺着对方话里的具体物件或动作多聊半步，不做泛化总结。",
+            "刚才几轮聊得有点干、像在走过场：多抓对方话里一个生活细节或小情绪顺嘴聊聊，别急着用万能安慰语收尾。",
         ),
         (
             "L3",
             "soften",
-            "抓住对方提到的一个日常细节给句具体反应，保留半句延展余地而不连续反问。",
+            "挑对方话里提到的小物件或今天的小插曲多感叹半句，留出让人接着倾诉的松弛感。",
         ),
         (
             "L3",
             "escalate_structure",
-            "每轮至少锚定一个对方说过的具体人、物或动作延续话题，避开万能安抚短句。",
+            "每句都贴着对方刚才提过的具体事（比如那碗面、那杯咖啡、卡住的那页稿子）延展半步，避开空泛套话。",
         ),
         (
             "L3",
             "deescalate_narrow",
-            "简短补上一句同场景下的真实取舍或实操感受，用一两句撑开对话质感。",
+            "顺着同款日常感受搭一句真实共鸣，比如熬夜犯困或改稿烦躁，让对话像朋友拌嘴取暖一样活起来。",
         ),
     ],
 }
@@ -342,14 +361,41 @@ def compute_homeostatic_vector(
     target_quirk = _clip01(float(style.get("targetQuirkRate", 0.14)))
     question_rate = _clip01(float(style.get("questionEndingRate", 0.2)))
 
-    liveliness = _clip01(
-        1.0
-        - (
-            0.45 * repeat_rate
-            + 0.35 * min(1.0, abs(quirk_rate - target_quirk) / 0.25)
-            + 0.20 * max(0.0, question_rate - 0.50)
-        )
+    has_extended_naturalness = any(
+        k in style and style.get(k) is not None
+        for k in ("jargonLeakRate", "phraseReuseRate", "roboticToneRate", "warmthRate")
     )
+    if has_extended_naturalness:
+        jargon_rate = _clip01(float(style.get("jargonLeakRate", 0.0) or 0.0))
+        phrase_reuse = _clip01(float(style.get("phraseReuseRate", 0.0) or 0.0))
+        robotic_rate = _clip01(float(style.get("roboticToneRate", 0.0) or 0.0))
+        warmth_val = style.get("warmthRate")
+        cold_penalty = (
+            max(0.0, 0.30 - _clip01(float(warmth_val))) / 0.30
+            if warmth_val is not None
+            else 0.0
+        )
+        liveliness = _clip01(
+            1.0
+            - (
+                0.35 * jargon_rate
+                + 0.25 * robotic_rate
+                + 0.20 * phrase_reuse
+                + 0.15 * repeat_rate
+                + 0.15 * cold_penalty
+                + 0.10 * min(1.0, abs(quirk_rate - target_quirk) / 0.30)
+                + 0.10 * max(0.0, question_rate - 0.50)
+            )
+        )
+    else:
+        liveliness = _clip01(
+            1.0
+            - (
+                0.45 * repeat_rate
+                + 0.35 * min(1.0, abs(quirk_rate - target_quirk) / 0.25)
+                + 0.20 * max(0.0, question_rate - 0.50)
+            )
+        )
 
     return {
         "maintenance": round(_trapezoid_maintenance(maint_raw), 6),
@@ -490,10 +536,16 @@ def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str
     pk_mean = float(m.get("pKMean", 0.0))
     k_rate = float(m.get("kActiveRate", 0.0))
 
+    window_size = int(style.get("windowSize", 0) or 0)
     repeat_rate = float(style.get("openingNgramRepeatRate", 0.0))
     quirk_rate = float(style.get("quirkRate", 0.14))
     target_quirk = float(style.get("targetQuirkRate", 0.14))
     question_rate = float(style.get("questionEndingRate", 0.2))
+    jargon_rate = float(style.get("jargonLeakRate", 0.0) or 0.0)
+    phrase_reuse = float(style.get("phraseReuseRate", 0.0) or 0.0)
+    robotic_rate = float(style.get("roboticToneRate", 0.0) or 0.0)
+    warmth_raw = style.get("warmthRate")
+    warmth_rate = float(warmth_raw) if warmth_raw is not None else None
 
     diagnosed: list[tuple[str, str, str]] = []
 
@@ -518,7 +570,19 @@ def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str
             MUTATION_LADDERS["playful_banter_vitality"][0][2],
         ))
 
-    if repeat_rate > 0.38 or abs(quirk_rate - target_quirk) > 0.14 or question_rate > 0.55:
+    if (
+        jargon_rate >= 0.15
+        or robotic_rate >= 0.35
+        or phrase_reuse >= 0.30
+        or (warmth_rate is not None and warmth_rate < 0.25 and window_size >= 5)
+    ):
+        diagnosed.append((
+            "robotic_or_jargon_tone",
+            "L3",
+            MUTATION_LADDERS["robotic_or_jargon_tone"][0][2],
+        ))
+
+    if repeat_rate > 0.38 or abs(quirk_rate - target_quirk) > 0.18 or question_rate > 0.55:
         diagnosed.append((
             "style_repetition_or_quirk",
             "L3",
@@ -527,7 +591,7 @@ def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str
 
     if pk_mean >= 0.45 or k_rate >= 0.30:
         if transparency == "opaque":
-            c_text = "对方怀疑边界变化时保持语气平稳稳定，不狡辩也不越界许诺。"
+            c_text = "对方怀疑刚刚断线或改规则时语气放轻松稳住就好，少说虚话，顺着眼前聊到的事继续。"
         else:
             c_text = MUTATION_LADDERS["recursive_k_friction"][0][2]
         diagnosed.append(("recursive_k_friction", "L1", c_text))

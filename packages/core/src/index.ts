@@ -1,4 +1,31 @@
-export { defaultCompanionLabConfig, type CompanionLabConfig } from './config.ts';
+export {
+  Config,
+  buildCompanionConfigSchema,
+  defaultCompanionLabConfig,
+  resolveCompanionLabConfig,
+  volatileField,
+  type AutoBindScopeConfig,
+  type CompanionLabConfig,
+  type SchemasteryLike,
+} from './config.ts';
+export {
+  estimateTokens,
+  formatContextBudgetReport,
+  inspectSessionEvents,
+  inspectSessionJsonlFile,
+  type BucketSummary,
+  type CompactionRecordView,
+  type ContextBucketKey,
+  type ContextBudgetReport,
+  type InspectContextOptions,
+} from './context-inspector.ts';
+export {
+  createDshLlmBridge,
+  type DshLlmBridgeOptions,
+  type DshLlmRoute,
+  type DshNativeLlmServiceLike,
+  type DshStreamChunkLike,
+} from './dsh-llm-bridge.ts';
 export { IdentityBindingResolver, type EnvelopeSpeakerHint } from './identity-resolver.ts';
 export {
   DEFAULT_DEBOUNCE_POLICY,
@@ -27,7 +54,10 @@ export {
 export {
   CompanionLabRuntime,
   apply,
+  getCompanionRuntime,
   inject,
+  mountCompanionLab,
   name,
+  type DshAgentLike,
   type DshContextLike,
 } from './plugin.ts';

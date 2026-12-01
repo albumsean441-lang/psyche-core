@@ -190,9 +190,58 @@ export class SidecarProcessManager {
 
   stop(): void {
     if (this.child !== null) {
-      this.child.kill();
+      const proc = this.child;
       this.child = null;
       this.boundUrl = '';
+      try {
+        proc.stdout?.destroy();
+        proc.stderr?.destroy();
+        proc.kill();
+        proc.unref?.();
+      } catch {
+        // ignore if already exited
+      }
     }
+  }
+
+  async stopGracefully(timeoutMs = 1500): Promise<void> {
+    if (this.child === null) {
+      this.boundUrl = '';
+      return;
+    }
+    const proc = this.child;
+    this.child = null;
+    this.boundUrl = '';
+
+    if (proc.exitCode !== null || proc.killed) {
+      try {
+        proc.stdout?.destroy();
+        proc.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      proc.once('close', done);
+      proc.once('exit', done);
+      try {
+        proc.stdout?.destroy();
+        proc.stderr?.destroy();
+        proc.kill();
+      } catch {
+        done();
+      }
+    });
   }
 }

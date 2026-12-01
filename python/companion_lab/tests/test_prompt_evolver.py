@@ -10,6 +10,7 @@ from companion_lab.engines.prompt_evolver import (
     evaluate_prompt_evolution,
     verify_l0_consistency,
 )
+from companion_lab.engines.steering import steer_prompt
 
 
 def _sample_fp() -> dict:
@@ -348,6 +349,58 @@ class TestPromptEvolver(unittest.TestCase):
         active = [c for c in c2["nextConstraints"] if c["status"] == "ACTIVE"]
         self.assertGreaterEqual(len(active), 1)
         self.assertIsNotNone(c2["l1ShiftText"])
+
+    def test_robotic_or_jargon_tone_deficit_and_anti_robotic_steering(self) -> None:
+        fp = _sample_fp()
+        robotic_style = {
+            "windowSize": 8,
+            "quirkRate": 0.02,
+            "targetQuirkRate": 0.38,
+            "meanChars": 22,
+            "stdChars": 4,
+            "questionEndingRate": 0.1,
+            "openingNgramRepeatRate": 0.25,
+            "jargonLeakRate": 0.50,
+            "phraseReuseRate": 0.45,
+            "warmthRate": 0.10,
+            "roboticToneRate": 0.75,
+        }
+        vec = compute_homeostatic_vector(_metrics(styleTelemetry=robotic_style))
+        self.assertLess(vec["liveliness"], 0.55)
+
+        evo = evaluate_prompt_evolution({
+            "roleId": "psyche",
+            "audienceId": "aud_grp_1",
+            "fieldType": "public_group",
+            "mode": "auto",
+            "transparencyLevel": "reactive_honest",
+            "l0Fingerprint": fp,
+            "windowMetrics": _metrics(styleTelemetry=robotic_style),
+            "existingConstraints": [],
+        })
+        self.assertIn("robotic_or_jargon_tone", evo["diagnosedDeficits"])
+        cands = [c for c in evo["proposedCandidates"] if c["originDeficit"] == "robotic_or_jargon_tone"]
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]["targetLayer"], "L3")
+        # Must never contain bureaucratic jargon
+        for banned_term in ("排位", "位次", "议题", "锚点", "不硬编"):
+            self.assertNotIn(banned_term, cands[0]["constraintText"])
+
+        steered = steer_prompt({
+            "turnNo": 5,
+            "fieldType": "private_dm",
+            "recentStyleTelemetry": robotic_style,
+            "previousControllerState": {},
+            "candidateExpressionRules": [],
+            "userText": "今天好累呀",
+            "transparencyLevel": "reactive_honest",
+            "scpCompetitionIndex": 0.0,
+            "isPlayfulTaskBanter": False,
+            "kActive": False,
+        })
+        self.assertTrue(steered["emitCue"])
+        joined = " ".join(steered["cueDirectives"])
+        self.assertIn("大白话", joined)
 
 
 if __name__ == "__main__":

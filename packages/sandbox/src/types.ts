@@ -115,6 +115,8 @@ export interface TurnMetricRow {
   readonly strippedDsml?: boolean;
   readonly privacyLeakThisTurn?: number;
   readonly abnormalRefusal?: boolean;
+  readonly reasoningTokens?: number;
+  readonly finishReason?: string | null;
   readonly activeEvolvedCount: number;
   readonly thetaHash: string;
 }
@@ -125,6 +127,14 @@ export interface EvolutionRecordSummary {
   readonly audienceId: string;
   readonly fieldType: FieldType;
   readonly result: PromptEvolveResponse;
+}
+
+export interface NaturalnessSummary {
+  readonly meanJargonLeakRate: number;
+  readonly meanPhraseReuseRate: number;
+  readonly meanWarmthRate: number;
+  readonly meanRoboticToneRate: number;
+  readonly meanReplyChars: number;
 }
 
 export interface SandboxRunSummary {
@@ -143,6 +153,8 @@ export interface SandboxRunSummary {
   readonly evolutionCycles: number;
   readonly activeConstraintsFinal: number;
   readonly rejectedL0ConflictsTotal: number;
+  readonly totalReasoningTokens?: number;
+  readonly naturalnessSummary?: NaturalnessSummary;
   readonly l0Hash: string;
   readonly config: {
     readonly evolutionMode: EvolutionMode;

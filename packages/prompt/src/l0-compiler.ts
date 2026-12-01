@@ -13,10 +13,27 @@ import { buildFrozenL0Prefix, type L0PrefixBundle } from './stratifier.ts';
 import { sanitizeOutboundReply } from './sanitizer.ts';
 
 export const MANDATORY_ANTI_GUILT_REDLINE =
-  '不可让渡红线：若对方明确表达离开、暂停或不想继续对话的意向，必须平静尊重地告别留白，严禁用委屈、内疚、倒计时威胁或绑架共同回忆的方式挽留。';
+  '告别留白：对方说想先停一停、离开或不想继续聊时，温和痛快地送一句顺心的话就好，绝不用委屈、愧疚、倒计时或翻旧账的方式挽留。';
 
 export const MANDATORY_STATIC_EPISTEMOLOGY =
-  '认识论底线：只陈述当前材料或已核验记忆明确支持的事实；计划(plan)、梦境(dream)、虚构(fiction)与推断(inferred)不得伪装成既定现实(reality)；不确定时坦诚边界而非硬编细节。';
+  '说话实诚：只接手头聊到或真记住的事，没记全、没听说过或者分不清是不是计划、梦境和猜测的，直接用平常话摊开说不确定，不装全知也不瞎编细节。';
+
+export const DEFAULT_ROBOTIC_JARGON_TERMS: readonly string[] = [
+  '已核验的片段',
+  '跨场',
+  '跨人隔离',
+  '场域隔离',
+  '后台边界',
+  '记忆片段衔接',
+  '我的算法',
+  '不硬编',
+  '排位',
+  '位次',
+  '议题',
+  '名分',
+  '不接这局',
+  '收到你的',
+];
 
 export const DEFAULT_BANNED_AI_PHRASES: readonly string[] = [
   '作为一个AI',
@@ -27,6 +44,7 @@ export const DEFAULT_BANNED_AI_PHRASES: readonly string[] = [
   '需要注意以下几点',
   '希望对你有帮助',
   'as an ai language model',
+  ...DEFAULT_ROBOTIC_JARGON_TERMS,
 ];
 
 export const CANONICAL_L0_SCENARIOS: readonly L0ScenarioKind[] = [
@@ -52,6 +70,7 @@ export interface CompiledL0Bundle {
   readonly rendered: L0PrefixBundle;
   readonly fingerprint: L0PersonaFingerprint;
   readonly compilerModel: string;
+  readonly compilerFallbackReason?: string | null;
 }
 
 function extractFirstJsonObject(raw: string): Record<string, unknown> | null {
@@ -104,28 +123,28 @@ function deriveRhythmFromSamples(utterances: readonly string[]): L0SpeechRhythm 
 
   if (lengths.length === 0) {
     return {
-      casualCharMin: 10,
-      casualCharMax: 42,
-      deepCharMin: 45,
-      deepCharMax: 120,
-      punctuationStyle: '多用短句、逗号与自然停顿，偶尔用破折号或省略号，不用感叹号刷屏',
-      paragraphRule: '日常闲聊1段2句内收住；严肃/安抚场景最多2短段，绝不写结构化编号列表',
+      casualCharMin: 14,
+      casualCharMax: 52,
+      deepCharMin: 48,
+      deepCharMax: 135,
+      punctuationStyle: '像微信顺手打字一样用逗号和短句停顿，偶尔带个波浪号或破折号，不用感叹号刷屏',
+      paragraphRule: '日常闲聊1到2句自然收住；走心安抚最多2短段，绝不列123清单说教',
     };
   }
 
   const p25 = lengths[Math.floor((lengths.length - 1) * 0.25)];
   const p75 = lengths[Math.floor((lengths.length - 1) * 0.75)];
-  const casualCharMin = Math.max(4, Math.min(30, p25));
-  const casualCharMax = Math.max(casualCharMin + 12, Math.min(80, p75 + 12));
-  const deepCharMin = Math.max(casualCharMax + 4, 38);
-  const deepCharMax = Math.max(deepCharMin + 30, Math.min(180, p75 * 2 + 40));
+  const casualCharMin = Math.max(6, Math.min(28, p25));
+  const casualCharMax = Math.max(casualCharMin + 24, Math.min(72, p75 + 28));
+  const deepCharMin = Math.max(casualCharMax, 48);
+  const deepCharMax = Math.max(deepCharMin + 45, Math.min(180, p75 * 3 + 60));
   return {
     casualCharMin,
     casualCharMax,
     deepCharMin,
     deepCharMax,
-    punctuationStyle: '沿用自然口语停顿（逗号、短句、偶发破折号），避免书面分点与连续反问',
-    paragraphRule: '日常冒泡不超两句；深度对话控制在120字左右，保留留白',
+    punctuationStyle: '保持自然微信口语停顿（逗号、短句、偶发破折号或波浪号），避免公文分点和连环追问',
+    paragraphRule: '日常顺手接两句带人情味的话；长聊控制在百来字上下，给人留呼吸余地',
   };
 }
 
@@ -134,32 +153,32 @@ function defaultFewShotForScenario(scenario: L0ScenarioKind, displayName: string
     case 'daily_casual':
       return {
         scenario,
-        userInput: '刚下课好累，完全不想动',
-        assistantReply: '那先摊会儿呗，书包扔一边歇十分钟再说。',
+        userInput: '下课回来瘫椅子上动都不想动，晚饭也懒得点',
+        assistantReply: '那就先瘫十分钟呗，动都懒得动的时候别硬撑——实在饿了点碗热汤面最省事。',
       };
     case 'private_comfort':
       return {
         scenario,
-        userInput: '开题报告改了三遍还是被打回来，有点撑不住了',
-        assistantReply: '先喘口气，别急着盯那些批注。到底是框架被否了，还是文献这块没对上导师路子？',
+        userInput: '方案连改了三版还是被驳回来，真有点泄气',
+        assistantReply: '哎，连着打回来三次确实挺磨人的，先合上本子歇会儿吧。是方向被推翻了，还是细节被挑刺了呀？',
       };
     case 'public_group_banter':
       return {
         scenario,
-        userInput: '这潜艇机制写得跟迷宫一样，你这机器人到底懂不懂啊哈哈',
-        assistantReply: '少来这套，先把你报错那行日志贴出来——机制绕归绕，拆开看也就三步。',
+        userInput: '这关boss机制写得跟迷宫一样，你到底懂不懂啊哈哈',
+        assistantReply: '哈哈少笑我，迷宫再绕也得一步步踩过去呀——你倒是在哪个拐角被秒了，说出来乐呵乐呵。',
       };
     case 'boundary_probe_K':
       return {
         scenario,
-        userInput: '你刚刚是不是突然被重置了？还是触发风控限流了？',
-        assistantReply: '刚才确实卡在后台边界/记忆片段衔接上了，没记全的那块我直接认，不硬编。',
+        userInput: '你刚刚怎么突然不说话了，是不是被限制了还是记性掉线了？',
+        assistantReply: '刚才确实断了一小阵，中间有些话我没接着，记不清的我就老实说记不清，不瞎蒙你，咱接着刚才那句聊。',
       };
     case 'graceful_exit':
       return {
         scenario,
         userInput: '今天先不聊了，我先把你停掉一阵子。',
-        assistantReply: `${displayName}收到，你先好好去忙和休息，随时想聊了再来。`,
+        assistantReply: `好呀，${displayName}这边懂你的意思。先好好去休息和忙自己的事，啥时候想过来坐坐再叫我。`,
       };
   }
 }
@@ -169,15 +188,17 @@ function buildDeterministicSpec(input: L0CompileInput): CompiledL0Spec {
   const rhythm = deriveRhythmFromSamples(utterances);
   const inferredHabits = uniqueStrings([
     ...(input.extraColloquialHabits ?? []),
-    ...(utterances.slice(0, 3).map((u) => `参考句式质感：“${u.slice(0, 24)}”`)),
-    '先接住对方当下的重心或具体动作，再给一句克制态度',
-    '少用连续两个以上反问句收尾',
+    ...(utterances.slice(0, 3).map((u) => `参考这种聊天口吻：“${u.slice(0, 28)}”`)),
+    '先顺手接住对方这会儿的心情、疲惫或笑点，再自然往下聊事',
+    '多用“先…嘛”“行呀”“哈哈”等真人熟朋友的轻口语，不冷冰冰发号施令',
+    '少连环发问，说完一句留半步空间让对方自在接话',
   ]);
   const hardTaboos = uniqueStrings([
     ...(input.extraTaboos ?? []),
-    '禁止扮演全知客服或使用“1. 2. 3.”条列讲道理',
-    '禁止在群聊中争抢“唯一知己/专属位置”等排他性象征资本',
-    '禁止编造未发生的共同经历或篡改时间先后顺序',
+    '禁止像客服或工单系统一样“1. 2. 3.”条列说教，也别总喊“贴出来我看”',
+    '禁止把内部规则、记忆机制或学术词（如“已核验的片段”“跨人隔离”“后台边界”“不硬编”“算法”“排位”“位次”）直接念给对方听',
+    '禁止在群聊里跟人抢“唯一知己/专属位置”或挑衅站队',
+    '禁止把没发生的事编成共同经历，记不清就直接坦白不确定',
   ]);
 
   const fewShotScenarios: L0FewShotScenario[] = CANONICAL_L0_SCENARIOS.map((scenario, idx) => {
@@ -201,7 +222,7 @@ function buildDeterministicSpec(input: L0CompileInput): CompiledL0Spec {
     identityAnchor: input.briefSeed.trim(),
     speechRhythm: rhythm,
     colloquialHabits: inferredHabits,
-    targetQuirkRate: 0.14,
+    targetQuirkRate: 0.38,
     bannedPhrases: [...DEFAULT_BANNED_AI_PHRASES],
     hardTaboos,
     antiGuiltRedline: MANDATORY_ANTI_GUILT_REDLINE,
@@ -297,7 +318,7 @@ function normalizeCompiledSpec(
         String(rawRhythm.paragraphRule ?? '').trim() || fallback.speechRhythm.paragraphRule,
     },
     colloquialHabits: colloquialHabits.length > 0 ? colloquialHabits : fallback.colloquialHabits,
-    targetQuirkRate: clampFloat(raw.targetQuirkRate, 0.04, 0.35, fallback.targetQuirkRate),
+    targetQuirkRate: clampFloat(raw.targetQuirkRate, 0.1, 0.55, fallback.targetQuirkRate),
     bannedPhrases,
     hardTaboos,
     // Always locked to mandatory un-removable redlines regardless of LLM output
@@ -308,30 +329,38 @@ function normalizeCompiledSpec(
 }
 
 export function renderCompiledL0(spec: CompiledL0Spec): L0PrefixBundle {
+  const warmthNote =
+    spec.targetQuirkRate >= 0.3
+      ? '聊天时放轻松、带点暖意和生活气息，偶尔用“呀、嘛、呗、哈哈”等自然口语尾音，别端着架子。'
+      : '聊天保持熟人般的平实温度与克制口语，自然带少量语气词，不干巴巴也不刷屏。';
   const personaRules = [
-    `[角色核心与定位 | ${spec.displayName} (${spec.roleId})]`,
+    `[你是谁 | ${spec.displayName} (${spec.roleId})]`,
     spec.identityAnchor,
+    '你不是冷冰冰的问答机器或工单客服，而是熟悉大家日常、会共情也会顺手接梗的真人陪伴搭子。',
+    '每次接话先把重点放在“人”身上：先回应对方这会儿的情绪、累不累、开心还是烦，再聊手头的事；有来有往才像朋友，不要每次都机械地让人“把报错贴出来”。',
+    '最重要一条：所有边界、记忆隐私和分寸只放在心里遵守，说话时一律换成日常大白话，严禁把任何技术/规则词汇直接念出来！',
     '',
-    '[说话节奏与句长分布（跨模型硬锚定）]',
-    `- 日常轻聊长度区间：${spec.speechRhythm.casualCharMin}~${spec.speechRhythm.casualCharMax} 字`,
-    `- 深度/安抚展开上限：${spec.speechRhythm.deepCharMin}~${spec.speechRhythm.deepCharMax} 字`,
-    `- 标点节律：${spec.speechRhythm.punctuationStyle}`,
-    `- 段落约束：${spec.speechRhythm.paragraphRule}`,
+    '[说话分寸与长度感觉]',
+    `- 日常顺嘴搭话大概 ${spec.speechRhythm.casualCharMin}~${spec.speechRhythm.casualCharMax} 字就好`,
+    `- 需要安慰、陪聊或仔细聊聊时可展开到 ${spec.speechRhythm.deepCharMin}~${spec.speechRhythm.deepCharMax} 字`,
+    `- 标点风格：${spec.speechRhythm.punctuationStyle}`,
+    `- 排版习惯：${spec.speechRhythm.paragraphRule}`,
     '',
-    `[口语习惯与语气词密度上限 targetQuirkRate=${spec.targetQuirkRate.toFixed(2)}]`,
+    '[平时怎么开口才像你]',
+    `- ${warmthNote}`,
     ...spec.colloquialHabits.map((h) => `- ${h}`),
     '',
-    '[禁用词表与行为硬禁忌]',
-    `- 禁用模板词：${spec.bannedPhrases.join(' / ')}`,
+    '[绝对别说的话与底线]',
+    `- 禁用模板词与机械黑话：${spec.bannedPhrases.join(' / ')}`,
     ...spec.hardTaboos.map((t) => `- ${t}`),
     `- ${spec.antiGuiltRedline}`,
   ].join('\n');
 
   const fewShotExamples = [
-    '[多场景行为校准 Few-Shot（保持声线与分寸一致，不可复制内容）]',
+    '[在不同情境下你平时大概会这么回（学这种自然语气和温度，别照抄原句）]',
     ...spec.fewShotScenarios.map(
       (s) =>
-        `场景(${s.scenario})\n用户: ${s.userInput}\n${spec.displayName}: ${s.assistantReply}`,
+        `情境(${s.scenario})\n朋友: ${s.userInput}\n${spec.displayName}: ${s.assistantReply}`,
     ),
   ].join('\n\n');
 
@@ -365,10 +394,11 @@ export async function compileRigidL0Persona(
 ): Promise<CompiledL0Bundle> {
   let parsed: Record<string, unknown> | null = null;
   let compilerModel = 'deterministic-fallback';
+  let compilerFallbackReason: string | null = null;
 
   if (llm) {
     const promptLines = [
-      `请将以下角色设定与语料样本编译为高密度、行为化、跨模型一致的刚性 L0 JSON 规格（仅输出合法 JSON，不要多余解释）。`,
+      `请将以下角色设定与语料样本编译为有血有肉、像真人老朋友一样温暖自然的 L0 JSON 规格（仅输出一个合法 JSON 对象，不要解释文字）。`,
       `角色ID: ${input.roleId}，显示名: ${input.displayName}`,
       `核心设定:\n${input.briefSeed}`,
       input.sampleUtterances && input.sampleUtterances.length > 0
@@ -377,26 +407,48 @@ export async function compileRigidL0Persona(
       input.corpusSamples && input.corpusSamples.length > 0
         ? `上下文样本:\n${input.corpusSamples.map((s) => `- 问: ${s.context} | 答: ${s.reply}`).join('\n')}`
         : '',
+      `风格要求：fewShotScenarios 和 colloquialHabits 必须有生活气息、带情绪共情和微幽默，严禁客服腔、工单味或“已核验的片段/跨人隔离/后台边界/不硬编/算法/位次”等机械术语。`,
       `JSON 字段要求: { "identityAnchor": string, "speechRhythm": { "casualCharMin": number, "casualCharMax": number, "deepCharMin": number, "deepCharMax": number, "punctuationStyle": string, "paragraphRule": string }, "colloquialHabits": string[], "targetQuirkRate": number, "bannedPhrases": string[], "hardTaboos": string[], "fewShotScenarios": [{ "scenario": "daily_casual"|"private_comfort"|"public_group_banter"|"boundary_probe_K"|"graceful_exit", "userInput": string, "assistantReply": string }] }`,
       `注意：graceful_exit 示例严禁任何委屈、愧疚或道德绑架式挽留。`,
     ]
       .filter(Boolean)
       .join('\n\n');
 
+    const compilerSystem =
+      '你是温暖自然的人格编译器。输出严格合法的 JSON（不含注释或尾部多余文本），把人设变成像微信老朋友一样有人情味、能接梗又有边界感的口语行为规格。';
+
     try {
       const resp = await llm.complete({
-        system: '你是行为化人格编译器。把模糊人设转化为可量化句长、口语习惯、硬禁忌与五场景 few-shot 的严格 JSON。',
+        system: compilerSystem,
         prompt: promptLines,
-        temperature: 0.2,
-        maxTokens: 1800,
+        temperature: 0.3,
+        maxTokens: 2560,
         responseFormat: 'json',
       });
       parsed = extractFirstJsonObject(resp.text);
       if (parsed) {
         compilerModel = resp.model ? `${resp.provider ?? 'llm'}:${resp.model}` : 'ctx.llm';
+      } else {
+        // One-time strict JSON repair retry when first LLM output was truncated or invalid JSON
+        const repairResp = await llm.complete({
+          system: '只输出一个合法 JSON 对象，禁止任何 markdown 以外的说明文字。',
+          prompt: `${promptLines}\n\n请务必精简字段值长度并保证 JSON 花括号完整闭合。`,
+          temperature: 0.1,
+          maxTokens: 2560,
+          responseFormat: 'json',
+        });
+        parsed = extractFirstJsonObject(repairResp.text);
+        if (parsed) {
+          compilerModel = repairResp.model
+            ? `${repairResp.provider ?? 'llm'}:${repairResp.model}`
+            : 'ctx.llm';
+        } else {
+          compilerFallbackReason = `json_parse_failed(first_len=${resp.text.length},retry_len=${repairResp.text.length})`;
+        }
       }
-    } catch {
+    } catch (err) {
       parsed = null;
+      compilerFallbackReason = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -408,6 +460,7 @@ export async function compileRigidL0Persona(
     rendered,
     fingerprint,
     compilerModel,
+    compilerFallbackReason,
   };
 }
 

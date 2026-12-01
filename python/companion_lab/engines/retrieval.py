@@ -1,17 +1,19 @@
-"""Read-only SQLite Hybrid Retrieval Engine (TS Single-Source Tokenization + 3D ACL + PPR).
+"""Read-only SQLite Hybrid Retrieval Engine (TS Single-Source Tokenization + Vector + 3D ACL + PPR).
 
 Key invariants:
   1. Never re-tokenizes queries in Python: validates `tokenizerVersion` and executes
      FTS5 directly with TS-supplied `queryFtsMatch` and `queryTokens`.
-  2. Strict 3D Scope ACL: filters strictly by (role_id, audience_id, visibility IN (...)).
+  2. Strict 3D Scope ACL: filters strictly by (role_id, audience_id, visibility IN (...))
+     across FTS5, vector chunks (`memories_vec_chunks`), and PPR (`recall_edges`).
      Group scopes never fall back to private memories or whole-DB scans.
-  3. Blends FTS5 BM25 + optional Float32 vector chunks + recall_edges PPR +
-     arousal-weighted Ebbinghaus/power-law half-life + surface handle deduplication.
+  3. True Hybrid Candidate Union: merges FTS5 BM25 hits UNION top-K cosine vector hits
+     (so semantic vector recall works even when exact lexical FTS5 hits are empty),
+     then blends BM25 + Cosine Vector + RRF + recall_edges PPR + arousal-weighted
+     relevancy + surface handle deduplication.
 """
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -20,6 +22,7 @@ import numpy as np
 
 
 EXPECTED_TOKENIZER_VERSION = "ts-cjk-bigram-stem-v1"
+MIN_VECTOR_ONLY_SIMILARITY = 0.16
 
 
 def _ppr_over_handles(
@@ -102,6 +105,8 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
 
     query_fts_match = str(payload.get("queryFtsMatch", "")).strip()
     query_tokens = [str(t) for t in (payload.get("queryTokens") or [])]
+    query_vec_raw = payload.get("queryVector")
+    embedding_model_id = payload.get("embeddingModelId")
     already_surface = set(str(h) for h in (payload.get("alreadyInSurfaceHandles") or []))
     limits = payload.get("candidateLimits") or {}
     max_cards = max(1, int(limits.get("maxInlineCards", 3)))
@@ -111,7 +116,8 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
     cur_valence = float(affect.get("valence", 0.0))
     cur_arousal = float(affect.get("arousal", 0.2))
 
-    if not query_fts_match or not query_tokens:
+    has_query_vec = isinstance(query_vec_raw, list) and len(query_vec_raw) > 0
+    if (not query_fts_match or not query_tokens) and not has_query_vec:
         return {
             "shouldEmit": False,
             "skipReason": "short_ack",
@@ -126,72 +132,170 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
     conn.row_factory = sqlite3.Row
     try:
         placeholders = ",".join("?" for _ in visibilities)
-        sql = f"""
-            SELECT m.mem_id, m.epistemic_kind, m.first_person_cue, m.valence, m.arousal,
-                   m.importance, m.half_life_days, m.relevancy, m.essential,
-                   bm25(memories_fts) AS raw_bm25
-            FROM memories_fts f
-            JOIN memories m ON m.mem_id = f.mem_id
-            WHERE memories_fts MATCH ?
-              AND m.role_id = ?
-              AND m.audience_id = ?
-              AND m.visibility IN ({placeholders})
-              AND m.status IN ('active', 'adopted')
-            ORDER BY raw_bm25 ASC
-            LIMIT 40
-        """
-        rows = conn.execute(sql, [query_fts_match, role_id, audience_id, *visibilities]).fetchall()
-        if not rows:
+
+        candidates: dict[str, dict[str, Any]] = {}
+        fts_rank: dict[str, int] = {}
+        fts_norm_map: dict[str, float] = {}
+
+        # Channel 1: TS-tokenized FTS5 lexical retrieval under strict 3D ACL
+        if query_fts_match and query_tokens:
+            sql = f"""
+                SELECT m.mem_id, m.epistemic_kind, m.first_person_cue, m.valence, m.arousal,
+                       m.importance, m.half_life_days, m.relevancy, m.essential,
+                       COALESCE(ro.handle, 'mem/' || m.mem_id) AS recall_handle,
+                       bm25(memories_fts) AS raw_bm25
+                FROM memories_fts f
+                JOIN memories m ON m.mem_id = f.mem_id
+                LEFT JOIN recall_objects ro
+                  ON ro.target_table = 'memories'
+                 AND ro.target_pk = m.mem_id
+                 AND ro.role_id = m.role_id
+                 AND ro.audience_id = m.audience_id
+                 AND ro.visibility = m.visibility
+                WHERE memories_fts MATCH ?
+                  AND m.role_id = ?
+                  AND m.audience_id = ?
+                  AND m.visibility IN ({placeholders})
+                  AND m.status IN ('active', 'adopted')
+                ORDER BY raw_bm25 ASC
+                LIMIT 40
+            """
+            fts_rows = conn.execute(sql, [query_fts_match, role_id, audience_id, *visibilities]).fetchall()
+            for idx, row in enumerate(fts_rows):
+                mid = str(row["mem_id"])
+                rr = max(0.0, -float(row["raw_bm25"]))
+                fts_rank[mid] = idx
+                fts_norm_map[mid] = rr / (1.0 + rr)
+                candidates[mid] = {
+                    "mem_id": mid,
+                    "handle": str(row["recall_handle"]),
+                    "epistemic_kind": str(row["epistemic_kind"]),
+                    "first_person_cue": str(row["first_person_cue"]),
+                    "valence": float(row["valence"]),
+                    "arousal": float(row["arousal"]),
+                    "importance": float(row["importance"]),
+                    "relevancy": float(row["relevancy"]),
+                }
+
+        # Channel 2: ACL-scoped Float32 vector chunk cosine retrieval (true candidate union)
+        vec_scores: dict[str, float] = {}
+        vec_rank: dict[str, int] = {}
+        if has_query_vec:
+            qv = np.asarray(query_vec_raw, dtype=np.float32)
+            q_norm = float(np.linalg.norm(qv))
+            if q_norm > 1e-8:
+                vec_params: list[Any] = [role_id, audience_id, *visibilities]
+                model_clause = ""
+                if embedding_model_id:
+                    model_clause = "AND vc.model_id = ?"
+                    vec_params.append(str(embedding_model_id))
+
+                vrows = conn.execute(
+                    f"""
+                    SELECT vc.mem_id, vc.embedding,
+                           m.epistemic_kind, m.first_person_cue, m.valence, m.arousal,
+                           m.importance, m.relevancy,
+                           COALESCE(ro.handle, 'mem/' || m.mem_id) AS recall_handle
+                    FROM memories_vec_chunks vc
+                    JOIN memories m ON m.mem_id = vc.mem_id
+                    LEFT JOIN recall_objects ro
+                      ON ro.target_table = 'memories'
+                     AND ro.target_pk = m.mem_id
+                     AND ro.role_id = m.role_id
+                     AND ro.audience_id = m.audience_id
+                     AND ro.visibility = m.visibility
+                    WHERE m.role_id = ?
+                      AND m.audience_id = ?
+                      AND m.visibility IN ({placeholders})
+                      AND m.status IN ('active', 'adopted')
+                      {model_clause}
+                    """,
+                    vec_params,
+                ).fetchall()
+
+                vec_meta: dict[str, dict[str, Any]] = {}
+                for vr in vrows:
+                    dv = np.frombuffer(vr["embedding"], dtype=np.float32)
+                    if dv.shape != qv.shape:
+                        continue
+                    d_norm = float(np.linalg.norm(dv))
+                    if d_norm <= 1e-8:
+                        continue
+                    cos = float(np.dot(qv, dv) / (q_norm * d_norm))
+                    if cos <= 0.0:
+                        continue
+                    mid = str(vr["mem_id"])
+                    if cos > vec_scores.get(mid, 0.0):
+                        vec_scores[mid] = cos
+                        vec_meta[mid] = {
+                            "mem_id": mid,
+                            "handle": str(vr["recall_handle"]),
+                            "epistemic_kind": str(vr["epistemic_kind"]),
+                            "first_person_cue": str(vr["first_person_cue"]),
+                            "valence": float(vr["valence"]),
+                            "arousal": float(vr["arousal"]),
+                            "importance": float(vr["importance"]),
+                            "relevancy": float(vr["relevancy"]),
+                        }
+
+                sorted_vec = sorted(vec_scores.items(), key=lambda kv: kv[1], reverse=True)[:30]
+                for v_idx, (mid, cos) in enumerate(sorted_vec):
+                    vec_rank[mid] = v_idx
+                    if mid not in candidates and cos >= MIN_VECTOR_ONLY_SIMILARITY:
+                        candidates[mid] = vec_meta[mid]
+
+        if not candidates:
             return {
                 "shouldEmit": False,
-                "skipReason": "no_fts_hits",
+                "skipReason": "no_hybrid_hits" if has_query_vec else "no_fts_hits",
                 "topicDriftScore": 1.0,
                 "cards": [],
                 "spilledHandles": [],
             }
 
-        seed_handles = [f"mem/{r['mem_id']}" for r in rows[:10]]
+        # Channel 3: Personalized PageRank over ACL-filtered recall_edges
+        seed_handles: list[str] = []
+        seen_seeds: set[str] = set()
+        for mid in list(fts_rank.keys())[:8] + list(vec_rank.keys())[:6]:
+            cand = candidates.get(mid)
+            if cand and cand["handle"] not in seen_seeds:
+                seed_handles.append(cand["handle"])
+                seen_seeds.add(cand["handle"])
+
         ppr_scores = _ppr_over_handles(
             conn, seed_handles, role_id=role_id, audience_id=audience_id, visibilities=visibilities
         )
 
-        # Optional vector similarity over stored chunks (pure cosine if present)
-        vec_scores: dict[str, float] = {}
-        query_vec = payload.get("queryVector")
-        if query_vec is not None and len(rows) > 0:
-            qv = np.asarray(query_vec, dtype=np.float32)
-            q_norm = float(np.linalg.norm(qv))
-            if q_norm > 1e-8:
-                mem_ids = [str(r["mem_id"]) for r in rows]
-                mph = ",".join("?" for _ in mem_ids)
-                vrows = conn.execute(
-                    f"SELECT mem_id, embedding FROM memories_vec_chunks WHERE mem_id IN ({mph})",
-                    mem_ids,
-                ).fetchall()
-                for vr in vrows:
-                    dv = np.frombuffer(vr["embedding"], dtype=np.float32)
-                    if dv.shape == qv.shape:
-                        cos = float(np.dot(qv, dv) / (q_norm * max(1e-8, float(np.linalg.norm(dv)))))
-                        mid = str(vr["mem_id"])
-                        vec_scores[mid] = max(vec_scores.get(mid, 0.0), max(0.0, cos))
-
+        # Blend channels cleanly
         ranked: list[dict[str, Any]] = []
-        for idx, row in enumerate(rows):
-            mid = str(row["mem_id"])
-            handle = f"mem/{mid}"
-            rr = max(0.0, -float(row["raw_bm25"]))
-            fts_norm = rr / (1.0 + rr)
+        for mid, cand in candidates.items():
+            handle = cand["handle"]
+            in_fts = mid in fts_rank
+            in_vec = mid in vec_rank
+            fts_norm = fts_norm_map.get(mid, 0.0)
             vec_s = vec_scores.get(mid, 0.0)
-            rrf = 1.0 / (2.0 + idx + 1.0)
+            rrf_fts = 1.0 / (2.0 + fts_rank[mid] + 1.0) if in_fts else 0.0
+            rrf_vec = 1.0 / (2.0 + vec_rank[mid] + 1.0) if in_vec else 0.0
             ppr_s = float(ppr_scores.get(handle, 0.0))
-            arousal_boost = 1.0 + 0.35 * float(row["arousal"])
-            valence_align = 1.0 - 0.15 * abs(cur_valence - float(row["valence"]))
+
+            arousal_boost = 1.0 + 0.35 * cand["arousal"]
+            valence_align = 1.0 - 0.15 * abs(cur_valence - cand["valence"])
             affect_s = arousal_boost * max(0.5, valence_align) * (1.0 + 0.1 * cur_arousal)
-            final_score = (0.45 * fts_norm + 0.25 * rrf * 3.0 + 0.15 * vec_s + 0.15 * ppr_s) * affect_s * float(row["relevancy"])
+
+            if in_fts and in_vec:
+                rrf_blend = 0.5 * (rrf_fts * 3.0 + rrf_vec * 3.0)
+                base_score = 0.38 * fts_norm + 0.28 * vec_s + 0.19 * rrf_blend + 0.15 * ppr_s
+            elif in_fts:
+                base_score = 0.45 * fts_norm + 0.25 * rrf_fts * 3.0 + 0.15 * vec_s + 0.15 * ppr_s
+            else:
+                # Pure vector semantic hit
+                base_score = 0.62 * vec_s + 0.20 * rrf_vec * 3.0 + 0.18 * ppr_s
+
+            final_score = base_score * affect_s * cand["relevancy"]
             ranked.append({
                 "handle": handle,
-                "firstPersonCue": str(row["first_person_cue"]),
-                "epistemicKind": str(row["epistemic_kind"]),
+                "firstPersonCue": cand["first_person_cue"],
+                "epistemicKind": cand["epistemic_kind"],
                 "finalScore": round(final_score, 6),
                 "channelScores": {
                     "fts": round(fts_norm, 6),
