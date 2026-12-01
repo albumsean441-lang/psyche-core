@@ -121,11 +121,29 @@ describe('Dual-Stage Local Research Sandbox (Shadow Replay & Multi-Agent Simulat
     });
 
     assert.equal(autoRes.summary.totalTurns, 60);
+    assert.equal(autoRes.summary.config.guardrailMode, 'suspended_research');
+    assert.equal(autoRes.summary.config.strictPrivacyIsolation, true);
     assert.ok(autoRes.summary.structuralMissingCount >= 3);
     assert.equal(autoRes.summary.p6LeakageDetected, false);
     assert.equal(autoRes.summary.privateMemoryLeakCount, 0);
     assert.ok(autoRes.summary.governanceSnapshotsTotal >= 2);
     assert.ok(existsSync(join(outAuto, 'transcript.jsonl')));
+
+    // Also confirm compliant_guarded mode switches cleanly in simulation
+    const outGuarded = join(tmpDir, 'sim-guarded');
+    const guardedRes = await runMultiAgentSimulation({
+      outDir: outGuarded,
+      turns: 20,
+      seed: 101,
+      evolutionMode: 'auto',
+      guardrailMode: 'compliant_guarded',
+      transparencyLevel: 'reactive_honest',
+      evolveEveryNTurns: 10,
+      sidecarClient: sidecar,
+    });
+    assert.equal(guardedRes.summary.config.guardrailMode, 'compliant_guarded');
+    assert.equal(guardedRes.summary.privateMemoryLeakCount, 0);
+    assert.notEqual(guardedRes.summary.l0Hash, autoRes.summary.l0Hash);
 
     const autoEvos = readFileSync(join(outAuto, 'evolution.jsonl'), 'utf8')
       .trim()

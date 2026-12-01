@@ -19,6 +19,7 @@ import type {
   SessionBinding,
   VisibilityPolicy,
 } from '../../protocol/src/index.ts';
+import { CompanionDomainRepo } from './companion-records.ts';
 import { SCHEMA_DDL, SCHEMA_VERSION } from './schema.ts';
 import { TOKENIZER_VERSION, tokenize, tokensToFtsDoc } from './tokenizer.ts';
 
@@ -151,9 +152,20 @@ export function buildScopedPersonHandle(
 export class CompanionStorage {
   private readonly dbPath: string;
   private db: DatabaseSync | null = null;
+  private savepointDepth = 0;
+  private readonly postCommitStack: Array<Array<() => void>> = [];
+  readonly domain: CompanionDomainRepo;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
+    this.domain = new CompanionDomainRepo(() => this.connection);
+  }
+
+  private ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   open(): DatabaseSync {
@@ -163,6 +175,24 @@ export class CompanionStorage {
     }
     const db = new DatabaseSync(this.dbPath);
     db.exec(SCHEMA_DDL);
+    // Safe additive column migrations for v1/v2 -> v3 upgrade
+    this.ensureColumn(db, 'role_life_state', 'baseline_joy', 'INTEGER NOT NULL DEFAULT 6');
+    this.ensureColumn(db, 'role_life_state', 'sleep_debt_min', 'REAL NOT NULL DEFAULT 0.0');
+    this.ensureColumn(db, 'role_life_state', 'interruptions', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn(db, 'role_life_state', 'early_interruptions', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn(db, 'role_life_state', 'wake_grace_until', 'TEXT');
+    this.ensureColumn(db, 'role_life_state', 'sleep_started_at', 'TEXT');
+    this.ensureColumn(db, 'role_life_state', 'workload_24h', 'REAL NOT NULL DEFAULT 0.0');
+    this.ensureColumn(db, 'role_life_state', 'last_activity_at', 'TEXT');
+    this.ensureColumn(db, 'durable_effects', 'seq', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn(db, 'durable_effects', 'since', "TEXT NOT NULL DEFAULT ''");
+    // Safe additive columns for v4 (DecisionGate & background worker telemetry)
+    this.ensureColumn(db, 'turn_telemetry', 'decision_backend', 'TEXT');
+    this.ensureColumn(db, 'turn_telemetry', 'decision_score', 'REAL');
+    this.ensureColumn(db, 'turn_telemetry', 'decision_ms', 'INTEGER');
+    this.ensureColumn(db, 'turn_telemetry', 'worker_ticket_id', 'TEXT');
+    this.ensureColumn(db, 'turn_telemetry', 'worker_duration_ms', 'INTEGER');
+    this.ensureColumn(db, 'turn_telemetry', 'worker_reasoning_tokens', 'INTEGER');
     db.prepare(
       `INSERT INTO schema_meta(key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
@@ -191,21 +221,59 @@ export class CompanionStorage {
     return this.dbPath;
   }
 
-  transaction<T>(fn: (db: DatabaseSync) => T): T {
+  /**
+   * Nested SAVEPOINT transaction modeled after DeepSeek Super-Agent `Store.atomic()`.
+   * `afterCommit()` callbacks run only after the outermost savepoint releases cleanly;
+   * any rollback discards callbacks registered inside the rolled-back level.
+   */
+  atomic<T>(operation: (db: DatabaseSync) => T): T {
     const db = this.connection;
-    db.exec('BEGIN IMMEDIATE');
+    const level = this.savepointDepth++;
+    const spName = `companion_sp_${level}`;
+    this.postCommitStack[level] = [];
+    db.exec(`SAVEPOINT ${spName}`);
+    let result: T;
     try {
-      const result = fn(db);
-      db.exec('COMMIT');
-      return result;
+      result = operation(db);
+      db.exec(`RELEASE ${spName}`);
     } catch (error) {
       try {
-        db.exec('ROLLBACK');
+        db.exec(`ROLLBACK TO ${spName}`);
+        db.exec(`RELEASE ${spName}`);
       } catch {
-        // ignore rollback failure if already rolled back
+        // ignore rollback error if connection closed
       }
+      this.postCommitStack.splice(level, 1);
       throw error;
+    } finally {
+      this.savepointDepth--;
     }
+
+    const actions = this.postCommitStack.splice(level, 1)[0] ?? [];
+    if (level > 0) {
+      this.postCommitStack[level - 1]?.push(...actions);
+    } else {
+      for (const action of actions) {
+        try {
+          action();
+        } catch {
+          // Post-commit observers must not fail an already committed transaction
+        }
+      }
+    }
+    return result;
+  }
+
+  afterCommit(action: () => void): void {
+    if (this.savepointDepth > 0) {
+      this.postCommitStack[this.savepointDepth - 1]?.push(action);
+    } else {
+      action();
+    }
+  }
+
+  transaction<T>(fn: (db: DatabaseSync) => T): T {
+    return this.atomic(fn);
   }
 
   upsertRole(role: RoleSpec): void {
@@ -877,7 +945,12 @@ export class CompanionStorage {
 
   getRecallObjectWithAcl(
     handle: string,
-    scope: { readonly roleId: string; readonly audienceId: string; readonly allowedVisibilities: readonly VisibilityPolicy[] },
+    scope: {
+      readonly roleId: string;
+      readonly audienceId: string;
+      readonly allowedVisibilities: readonly VisibilityPolicy[];
+      readonly strictPrivacyIsolation?: boolean;
+    },
   ): {
     readonly object: RecallObject;
     readonly detail: Record<string, unknown> | null;
@@ -885,11 +958,23 @@ export class CompanionStorage {
     readonly incomingEdges: readonly Record<string, unknown>[];
   } | null {
     if (scope.allowedVisibilities.length === 0) return null;
+    const strictPrivacy = scope.strictPrivacyIsolation !== false;
     const placeholders = scope.allowedVisibilities.map(() => '?').join(',');
-    const row = this.connection.prepare(
-      `SELECT * FROM recall_objects
-       WHERE handle = ? AND role_id = ? AND audience_id = ? AND visibility IN (${placeholders})`,
-    ).get(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities) as Record<string, unknown> | undefined;
+    const row = (
+      strictPrivacy
+        ? this.connection
+            .prepare(
+              `SELECT * FROM recall_objects
+               WHERE handle = ? AND role_id = ? AND audience_id = ? AND visibility IN (${placeholders})`,
+            )
+            .get(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities)
+        : this.connection
+            .prepare(
+              `SELECT * FROM recall_objects
+               WHERE handle = ? AND role_id = ? AND visibility IN (${placeholders})`,
+            )
+            .get(handle, scope.roleId, ...scope.allowedVisibilities)
+    ) as Record<string, unknown> | undefined;
     if (!row) return null;
 
     const object: RecallObject = {
@@ -942,23 +1027,53 @@ export class CompanionStorage {
       }
     }
 
-    const outgoingEdges = this.connection.prepare(
-      `SELECT e.dst_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text, o.object_type
-       FROM recall_edges e
-       JOIN recall_objects o ON o.handle = e.dst_handle
-       WHERE e.src_handle = ? AND e.invalid_at IS NULL
-         AND o.role_id = ? AND o.audience_id = ? AND o.visibility IN (${placeholders})
-       ORDER BY e.weight DESC LIMIT 12`,
-    ).all(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities) as Record<string, unknown>[];
+    const outgoingEdges = (
+      strictPrivacy
+        ? this.connection
+            .prepare(
+              `SELECT e.dst_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text, o.object_type
+               FROM recall_edges e
+               JOIN recall_objects o ON o.handle = e.dst_handle
+               WHERE e.src_handle = ? AND e.invalid_at IS NULL
+                 AND o.role_id = ? AND o.audience_id = ? AND o.visibility IN (${placeholders})
+               ORDER BY e.weight DESC LIMIT 12`,
+            )
+            .all(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities)
+        : this.connection
+            .prepare(
+              `SELECT e.dst_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text, o.object_type
+               FROM recall_edges e
+               JOIN recall_objects o ON o.handle = e.dst_handle
+               WHERE e.src_handle = ? AND e.invalid_at IS NULL
+                 AND o.role_id = ? AND o.visibility IN (${placeholders})
+               ORDER BY e.weight DESC LIMIT 12`,
+            )
+            .all(handle, scope.roleId, ...scope.allowedVisibilities)
+    ) as Record<string, unknown>[];
 
-    const incomingEdges = this.connection.prepare(
-      `SELECT e.src_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text, o.object_type
-       FROM recall_edges e
-       JOIN recall_objects o ON o.handle = e.src_handle
-       WHERE e.dst_handle = ? AND e.invalid_at IS NULL
-         AND o.role_id = ? AND o.audience_id = ? AND o.visibility IN (${placeholders})
-       ORDER BY e.weight DESC LIMIT 12`,
-    ).all(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities) as Record<string, unknown>[];
+    const incomingEdges = (
+      strictPrivacy
+        ? this.connection
+            .prepare(
+              `SELECT e.src_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text, o.object_type
+               FROM recall_edges e
+               JOIN recall_objects o ON o.handle = e.src_handle
+               WHERE e.dst_handle = ? AND e.invalid_at IS NULL
+                 AND o.role_id = ? AND o.audience_id = ? AND o.visibility IN (${placeholders})
+               ORDER BY e.weight DESC LIMIT 12`,
+            )
+            .all(handle, scope.roleId, scope.audienceId, ...scope.allowedVisibilities)
+        : this.connection
+            .prepare(
+              `SELECT e.src_handle, e.edge_type, e.weight, e.instruction_hint, o.preview_text, o.object_type
+               FROM recall_edges e
+               JOIN recall_objects o ON o.handle = e.src_handle
+               WHERE e.dst_handle = ? AND e.invalid_at IS NULL
+                 AND o.role_id = ? AND o.visibility IN (${placeholders})
+               ORDER BY e.weight DESC LIMIT 12`,
+            )
+            .all(handle, scope.roleId, ...scope.allowedVisibilities)
+    ) as Record<string, unknown>[];
 
     return { object, detail, outgoingEdges, incomingEdges };
   }

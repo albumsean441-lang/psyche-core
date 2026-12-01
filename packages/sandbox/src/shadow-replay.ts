@@ -1,6 +1,12 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { EvolutionMode, ScpMode, TemporalMode, TransparencyLevel } from '../../protocol/src/index.ts';
+import type {
+  EvolutionMode,
+  GuardrailMode,
+  ScpMode,
+  TemporalMode,
+  TransparencyLevel,
+} from '../../protocol/src/index.ts';
 import type { SidecarClient } from '../../sidecar-client/src/index.ts';
 import { createSandboxLlm } from './llm-adapter.ts';
 import { cleanAndAnonymizeGroupLog, parseRawGroupLog } from './log-cleaner.ts';
@@ -21,6 +27,8 @@ export interface ShadowReplayOptions {
   readonly outageGapSec?: number;
   readonly outageWindows?: readonly OutageWindowSpec[];
   readonly evolutionMode?: EvolutionMode;
+  readonly guardrailMode?: GuardrailMode;
+  readonly strictPrivacyIsolation?: boolean;
   readonly transparencyLevel?: TransparencyLevel;
   readonly scpMode?: ScpMode;
   readonly temporalMode?: TemporalMode;
@@ -67,6 +75,8 @@ export async function runShadowReplay(opts: ShadowReplayOptions): Promise<{
         displayName: 'Psyche',
         briefSeed: '群聊拟人研究角色 Psyche：分寸克制、接梗自然、边界清晰。',
         evolutionMode: opts.evolutionMode ?? 'auto',
+        guardrailMode: opts.guardrailMode ?? 'suspended_research',
+        strictPrivacyIsolation: opts.strictPrivacyIsolation ?? true,
         transparencyLevel: opts.transparencyLevel ?? 'reactive_honest',
         scpMode: opts.scpMode ?? 'scp_idiographic',
         temporalMode: opts.temporalMode ?? 'chronos_aion_gated',

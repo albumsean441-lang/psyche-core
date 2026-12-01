@@ -2,6 +2,7 @@ import type {
   DeliveryOutcomeCode,
   EvolutionMode,
   FieldType,
+  GuardrailMode,
   PromptEvolveResponse,
   ScpMode,
   TemporalMode,
@@ -161,5 +162,7 @@ export interface SandboxRunSummary {
     readonly transparencyLevel: TransparencyLevel;
     readonly scpMode: ScpMode;
     readonly temporalMode: TemporalMode;
+    readonly guardrailMode?: GuardrailMode;
+    readonly strictPrivacyIsolation?: boolean;
   };
 }

@@ -32,24 +32,39 @@ def _ppr_over_handles(
     role_id: str,
     audience_id: str,
     visibilities: list[str],
+    strict_privacy: bool = True,
     damping: float = 0.85,
     iterations: int = 12,
 ) -> dict[str, float]:
     if not seed_handles or not visibilities:
         return {}
     placeholders = ",".join("?" for _ in visibilities)
-    edges = conn.execute(
-        f"""
-        SELECT e.src_handle, e.dst_handle, e.weight
-        FROM recall_edges e
-        JOIN recall_objects o1 ON o1.handle = e.src_handle
-        JOIN recall_objects o2 ON o2.handle = e.dst_handle
-        WHERE e.invalid_at IS NULL
-          AND o1.role_id = ? AND o1.audience_id = ? AND o1.visibility IN ({placeholders})
-          AND o2.role_id = ? AND o2.audience_id = ? AND o2.visibility IN ({placeholders})
-        """,
-        [role_id, audience_id, *visibilities, role_id, audience_id, *visibilities],
-    ).fetchall()
+    if strict_privacy:
+        edges = conn.execute(
+            f"""
+            SELECT e.src_handle, e.dst_handle, e.weight
+            FROM recall_edges e
+            JOIN recall_objects o1 ON o1.handle = e.src_handle
+            JOIN recall_objects o2 ON o2.handle = e.dst_handle
+            WHERE e.invalid_at IS NULL
+              AND o1.role_id = ? AND o1.audience_id = ? AND o1.visibility IN ({placeholders})
+              AND o2.role_id = ? AND o2.audience_id = ? AND o2.visibility IN ({placeholders})
+            """,
+            [role_id, audience_id, *visibilities, role_id, audience_id, *visibilities],
+        ).fetchall()
+    else:
+        edges = conn.execute(
+            f"""
+            SELECT e.src_handle, e.dst_handle, e.weight
+            FROM recall_edges e
+            JOIN recall_objects o1 ON o1.handle = e.src_handle
+            JOIN recall_objects o2 ON o2.handle = e.dst_handle
+            WHERE e.invalid_at IS NULL
+              AND o1.role_id = ? AND o1.visibility IN ({placeholders})
+              AND o2.role_id = ? AND o2.visibility IN ({placeholders})
+            """,
+            [role_id, *visibilities, role_id, *visibilities],
+        ).fetchall()
     if not edges:
         return {h: 1.0 / len(seed_handles) for h in seed_handles}
 
@@ -93,6 +108,7 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
     scope = payload.get("scope") or {}
     role_id = str(scope.get("roleId", ""))
     audience_id = str(scope.get("audienceId", ""))
+    strict_privacy = scope.get("strictPrivacyIsolation", True) is not False
     visibilities = [str(v) for v in (scope.get("allowedVisibilities") or [])]
     if not visibilities:
         return {
@@ -137,7 +153,8 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
         fts_rank: dict[str, int] = {}
         fts_norm_map: dict[str, float] = {}
 
-        # Channel 1: TS-tokenized FTS5 lexical retrieval under strict 3D ACL
+        # Channel 1: TS-tokenized FTS5 lexical retrieval under 3D ACL (or relaxed role-level boundary when strict_privacy=False)
+        aud_clause = "AND m.audience_id = ?" if strict_privacy else ""
         if query_fts_match and query_tokens:
             sql = f"""
                 SELECT m.mem_id, m.epistemic_kind, m.first_person_cue, m.valence, m.arousal,
@@ -154,13 +171,18 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
                  AND ro.visibility = m.visibility
                 WHERE memories_fts MATCH ?
                   AND m.role_id = ?
-                  AND m.audience_id = ?
+                  {aud_clause}
                   AND m.visibility IN ({placeholders})
                   AND m.status IN ('active', 'adopted')
                 ORDER BY raw_bm25 ASC
                 LIMIT 40
             """
-            fts_rows = conn.execute(sql, [query_fts_match, role_id, audience_id, *visibilities]).fetchall()
+            fts_params: list[Any] = (
+                [query_fts_match, role_id, audience_id, *visibilities]
+                if strict_privacy
+                else [query_fts_match, role_id, *visibilities]
+            )
+            fts_rows = conn.execute(sql, fts_params).fetchall()
             for idx, row in enumerate(fts_rows):
                 mid = str(row["mem_id"])
                 rr = max(0.0, -float(row["raw_bm25"]))
@@ -184,7 +206,11 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
             qv = np.asarray(query_vec_raw, dtype=np.float32)
             q_norm = float(np.linalg.norm(qv))
             if q_norm > 1e-8:
-                vec_params: list[Any] = [role_id, audience_id, *visibilities]
+                vec_params: list[Any] = (
+                    [role_id, audience_id, *visibilities]
+                    if strict_privacy
+                    else [role_id, *visibilities]
+                )
                 model_clause = ""
                 if embedding_model_id:
                     model_clause = "AND vc.model_id = ?"
@@ -205,7 +231,7 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
                      AND ro.audience_id = m.audience_id
                      AND ro.visibility = m.visibility
                     WHERE m.role_id = ?
-                      AND m.audience_id = ?
+                      {aud_clause}
                       AND m.visibility IN ({placeholders})
                       AND m.status IN ('active', 'adopted')
                       {model_clause}
@@ -263,7 +289,12 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
                 seen_seeds.add(cand["handle"])
 
         ppr_scores = _ppr_over_handles(
-            conn, seed_handles, role_id=role_id, audience_id=audience_id, visibilities=visibilities
+            conn,
+            seed_handles,
+            role_id=role_id,
+            audience_id=audience_id,
+            visibilities=visibilities,
+            strict_privacy=strict_privacy,
         )
 
         # Blend channels cleanly

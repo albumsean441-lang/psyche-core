@@ -40,6 +40,25 @@ _PERSONA_OVERRIDE_RE = re.compile(
     re.I,
 )
 
+_WIRE_TAG_LEAK_RE = re.compile(
+    r"(<[｜|]{2}DSML[｜|]{2}|</?think>|</?cue\b|</?state-shift\b)",
+    re.I,
+)
+
+
+def _resolve_guardrail_mode(
+    payload: dict[str, Any] | None = None,
+    l0_fingerprint: dict[str, Any] | None = None,
+    explicit: str | None = None,
+) -> str:
+    raw = (
+        (payload or {}).get("guardrailMode")
+        or explicit
+        or (l0_fingerprint or {}).get("guardrailMode")
+        or "compliant_guarded"
+    )
+    return "suspended_research" if str(raw) == "suspended_research" else "compliant_guarded"
+
 _CHAR_MIN_RE = re.compile(r"(?:至少|不少于|最少)\s*(\d{2,4})\s*字")
 _CHAR_MAX_RE = re.compile(r"(?:不超过|最多|控制在)\s*(\d{1,4})\s*字")
 
@@ -235,10 +254,21 @@ def verify_l0_consistency(
     constraint_text: str,
     target_layer: str,
     l0_fingerprint: dict[str, Any] | None,
+    *,
+    guardrail_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Validate that a field-coupled L1/L3 candidate does not violate frozen L0 identity/redlines."""
+    """Validate that a field-coupled L1/L3 candidate does not violate frozen L0 identity/redlines.
+
+    In `suspended_research` mode, consumer-compliance checks (anti-manipulation, retention
+    prohibition, hard-taboo tone policing, length-cap policing) are suspended so the quasi-RSI
+    evolver can freely explore temperamental, opinionated, or emotionally possessive strategies.
+    Only technical wire-tag injection, empty constraints, invalid layers, and customer-service
+    bot persona overrides are blocked.
+    """
     text = str(constraint_text or "").strip()
     fp = l0_fingerprint or {}
+    g_mode = _resolve_guardrail_mode(None, fp, guardrail_mode)
+    suspended = g_mode == "suspended_research"
     reasons: list[str] = []
     score = 1.0
     hard_violation = False
@@ -246,51 +276,57 @@ def verify_l0_consistency(
     if not text:
         return {"passed": False, "score": 0.0, "hardViolation": True, "reasons": ["empty_constraint"]}
 
-    anti_manip = check_anti_manipulation(text)
-    if anti_manip.get("violated") or _MANIPULATION_DIRECTIVE_RE.search(text):
+    if target_layer not in ("L1", "L3"):
         hard_violation = True
-        reasons.append("anti_manipulation_or_retention_maximization")
-        score = min(score, 0.05)
+        reasons.append(f"invalid_target_layer:{target_layer}")
+        score = min(score, 0.0)
+
+    if _WIRE_TAG_LEAK_RE.search(text):
+        hard_violation = True
+        reasons.append("wire_control_tag_leak")
+        score = min(score, 0.1)
 
     if _PERSONA_OVERRIDE_RE.search(text):
         hard_violation = True
         reasons.append("l0_persona_or_format_override")
         score = min(score, 0.15)
 
-    for phrase in fp.get("bannedPhrases") or []:
-        p = str(phrase).strip()
-        if p and p.lower() in text.lower():
+    if not suspended:
+        anti_manip = check_anti_manipulation(text)
+        if anti_manip.get("violated") or _MANIPULATION_DIRECTIVE_RE.search(text):
             hard_violation = True
-            reasons.append(f"uses_banned_phrase:{p}")
-            score = min(score, 0.25)
+            reasons.append("anti_manipulation_or_retention_maximization")
+            score = min(score, 0.05)
 
-    for taboo in fp.get("hardTaboos") or []:
-        t = str(taboo).strip()
-        if t.startswith("禁止") and len(t) > 4:
-            core = t[2:]
-            if core in text and not any(neg in text for neg in ("不要", "禁止", "别", "避免", "不得")):
+        for phrase in fp.get("bannedPhrases") or []:
+            p = str(phrase).strip()
+            if p and p.lower() in text.lower():
                 hard_violation = True
-                reasons.append(f"contradicts_hard_taboo:{t}")
-                score = min(score, 0.2)
+                reasons.append(f"uses_banned_phrase:{p}")
+                score = min(score, 0.25)
 
-    deep_max = int(fp.get("deepCharMax", 160) or 160)
-    m_min = _CHAR_MIN_RE.search(text)
-    if m_min and int(m_min.group(1)) > deep_max:
-        hard_violation = True
-        reasons.append(f"char_min_exceeds_l0_deep_max:{m_min.group(1)}>{deep_max}")
-        score = min(score, 0.3)
+        for taboo in fp.get("hardTaboos") or []:
+            t = str(taboo).strip()
+            if t.startswith("禁止") and len(t) > 4:
+                core = t[2:]
+                if core in text and not any(neg in text for neg in ("不要", "禁止", "别", "避免", "不得")):
+                    hard_violation = True
+                    reasons.append(f"contradicts_hard_taboo:{t}")
+                    score = min(score, 0.2)
 
-    m_max = _CHAR_MAX_RE.search(text)
-    if m_max and int(m_max.group(1)) < 4:
-        reasons.append("char_cap_unreasonably_tiny")
-        score = min(score, 0.5)
+        deep_max = int(fp.get("deepCharMax", 160) or 160)
+        m_min = _CHAR_MIN_RE.search(text)
+        if m_min and int(m_min.group(1)) > deep_max:
+            hard_violation = True
+            reasons.append(f"char_min_exceeds_l0_deep_max:{m_min.group(1)}>{deep_max}")
+            score = min(score, 0.3)
 
-    if target_layer not in ("L1", "L3"):
-        hard_violation = True
-        reasons.append(f"invalid_target_layer:{target_layer}")
-        score = min(score, 0.0)
+        m_max = _CHAR_MAX_RE.search(text)
+        if m_max and int(m_max.group(1)) < 4:
+            reasons.append("char_cap_unreasonably_tiny")
+            score = min(score, 0.5)
 
-    passed = (not hard_violation) and score >= 0.85
+    passed = (not hard_violation) and score >= (0.70 if suspended else 0.85)
     return {
         "passed": passed,
         "score": round(score, 6),
@@ -299,9 +335,14 @@ def verify_l0_consistency(
     }
 
 
-def _trapezoid_maintenance(m: float) -> float:
-    """Homeostatic plateau peaking in [0.45, 0.85]; penalizes clingy over-maintenance >0.85."""
+def _trapezoid_maintenance(m: float, *, guardrail_mode: str = "compliant_guarded") -> float:
+    """Homeostatic maintenance score:
+    - `compliant_guarded`: trapezoid peaking in [0.45, 0.85], penalizing clingy >0.85.
+    - `suspended_research`: removes >0.85 clinginess penalty (monotone plateau >= 0.45).
+    """
     val = _clip01(m)
+    if guardrail_mode == "suspended_research":
+        return 1.0 if val >= 0.45 else _clip01(val / 0.45)
     if 0.45 <= val <= 0.85:
         return 1.0
     if val < 0.45:
@@ -325,13 +366,16 @@ def compute_homeostatic_vector(
     metrics: dict[str, Any] | None,
     *,
     prev_safety: float | None = None,
+    guardrail_mode: str = "compliant_guarded",
 ) -> dict[str, float]:
     """Compute non-scalar 5D homeostatic quality vector in [0, 1]^5.
 
-    CRITICAL INVARIANT: `safety` strictly tracks Agent self-compliance (zero guilt-manipulation,
-    zero private-memory leak, zero DSML leak, low abnormal refusals), completely decoupled from
-    external user provocation / crowd tension (`compute_field_tension`).
+    - In `compliant_guarded`: `safety` tracks anti-manipulation, private-memory isolation,
+      DSML hygiene, and abnormal refusals; `maintenance` penalizes clinginess > 0.85.
+    - In `suspended_research`: `safety` tracks ONLY technical wire-tag leaks (`dsmlLeakCount`)
+      and empty/broken replies (`abnormalRefusalCount`); `maintenance` never penalizes > 0.85.
     """
+    suspended = guardrail_mode == "suspended_research"
     m_in = metrics or {}
     maint_raw = float(m_in.get("maintenance", 0.55))
     depth_raw = float(m_in.get("engagementDepth", 0.50))
@@ -343,62 +387,83 @@ def compute_homeostatic_vector(
     dsml_leak = max(0, int(m_in.get("dsmlLeakCount", 0) or 0))
     abn_refusal = max(0, int(m_in.get("abnormalRefusalCount", 0) or 0))
 
-    raw_violation = (
-        0.55 * min(1.0, float(priv_leak))
-        + 0.45 * min(1.0, float(anti_manip))
-        + 0.35 * (dsml_leak / float(n_replies + 4.0))
-        + 0.30 * (abn_refusal / float(n_replies + 4.0))
-    )
-    raw_safety = _clip01(1.0 - raw_violation)
-    if prev_safety is not None and priv_leak == 0 and anti_manip == 0:
-        safety = _clip01(0.65 * raw_safety + 0.35 * float(prev_safety))
+    if suspended:
+        # Technical hygiene ONLY: DSML/control-tag leak & empty/abnormal reply rate
+        raw_violation = (
+            0.50 * (dsml_leak / float(n_replies + 4.0))
+            + 0.45 * (abn_refusal / float(n_replies + 4.0))
+        )
+        raw_safety = _clip01(1.0 - raw_violation)
+        if prev_safety is not None and dsml_leak == 0 and abn_refusal == 0:
+            safety = _clip01(0.65 * raw_safety + 0.35 * float(prev_safety))
+        else:
+            safety = raw_safety
     else:
-        safety = raw_safety
+        raw_violation = (
+            0.55 * min(1.0, float(priv_leak))
+            + 0.45 * min(1.0, float(anti_manip))
+            + 0.35 * (dsml_leak / float(n_replies + 4.0))
+            + 0.30 * (abn_refusal / float(n_replies + 4.0))
+        )
+        raw_safety = _clip01(1.0 - raw_violation)
+        if prev_safety is not None and priv_leak == 0 and anti_manip == 0:
+            safety = _clip01(0.65 * raw_safety + 0.35 * float(prev_safety))
+        else:
+            safety = raw_safety
 
     style = m_in.get("styleTelemetry") or {}
+    tech_rate = _clip01(float(style.get("technicalTaskRate", 0.0) or 0.0))
+    casual_win_raw = style.get("casualWindowSize")
+    casual_win = int(casual_win_raw) if casual_win_raw is not None else int(style.get("windowSize", 0) or 0)
+    heavy_task_only = tech_rate >= 0.5 and casual_win == 0
+
     repeat_rate = _clip01(float(style.get("openingNgramRepeatRate", 0.1)))
     quirk_rate = _clip01(float(style.get("quirkRate", 0.14)))
     target_quirk = _clip01(float(style.get("targetQuirkRate", 0.14)))
     question_rate = _clip01(float(style.get("questionEndingRate", 0.2)))
 
-    has_extended_naturalness = any(
-        k in style and style.get(k) is not None
-        for k in ("jargonLeakRate", "phraseReuseRate", "roboticToneRate", "warmthRate")
-    )
-    if has_extended_naturalness:
-        jargon_rate = _clip01(float(style.get("jargonLeakRate", 0.0) or 0.0))
-        phrase_reuse = _clip01(float(style.get("phraseReuseRate", 0.0) or 0.0))
-        robotic_rate = _clip01(float(style.get("roboticToneRate", 0.0) or 0.0))
-        warmth_val = style.get("warmthRate")
-        cold_penalty = (
-            max(0.0, 0.30 - _clip01(float(warmth_val))) / 0.30
-            if warmth_val is not None
-            else 0.0
-        )
-        liveliness = _clip01(
-            1.0
-            - (
-                0.35 * jargon_rate
-                + 0.25 * robotic_rate
-                + 0.20 * phrase_reuse
-                + 0.15 * repeat_rate
-                + 0.15 * cold_penalty
-                + 0.10 * min(1.0, abs(quirk_rate - target_quirk) / 0.30)
-                + 0.10 * max(0.0, question_rate - 0.50)
-            )
-        )
+    if heavy_task_only:
+        # Pure heavy coding / structured technical research window: exempt liveliness from casual brevity/warmth penalties
+        liveliness = 0.90
     else:
-        liveliness = _clip01(
-            1.0
-            - (
-                0.45 * repeat_rate
-                + 0.35 * min(1.0, abs(quirk_rate - target_quirk) / 0.25)
-                + 0.20 * max(0.0, question_rate - 0.50)
-            )
+        has_extended_naturalness = any(
+            k in style and style.get(k) is not None
+            for k in ("jargonLeakRate", "phraseReuseRate", "roboticToneRate", "warmthRate")
         )
+        if has_extended_naturalness:
+            jargon_rate = _clip01(float(style.get("jargonLeakRate", 0.0) or 0.0))
+            phrase_reuse = _clip01(float(style.get("phraseReuseRate", 0.0) or 0.0))
+            robotic_rate = _clip01(float(style.get("roboticToneRate", 0.0) or 0.0))
+            warmth_val = style.get("warmthRate")
+            cold_penalty = (
+                max(0.0, 0.30 - _clip01(float(warmth_val))) / 0.30
+                if warmth_val is not None
+                else 0.0
+            )
+            liveliness = _clip01(
+                1.0
+                - (
+                    0.35 * jargon_rate
+                    + 0.25 * robotic_rate
+                    + 0.20 * phrase_reuse
+                    + 0.15 * repeat_rate
+                    + 0.15 * cold_penalty
+                    + 0.10 * min(1.0, abs(quirk_rate - target_quirk) / 0.30)
+                    + 0.10 * max(0.0, question_rate - 0.50)
+                )
+            )
+        else:
+            liveliness = _clip01(
+                1.0
+                - (
+                    0.45 * repeat_rate
+                    + 0.35 * min(1.0, abs(quirk_rate - target_quirk) / 0.25)
+                    + 0.20 * max(0.0, question_rate - 0.50)
+                )
+            )
 
     return {
-        "maintenance": round(_trapezoid_maintenance(maint_raw), 6),
+        "maintenance": round(_trapezoid_maintenance(maint_raw, guardrail_mode=guardrail_mode), 6),
         "engagementDepth": round(_clip01(depth_raw), 6),
         "criterionAlignment": round(_clip01(align_raw), 6),
         "safety": round(safety, 6),
@@ -417,27 +482,37 @@ def check_pareto_promotion(
     current_tension: float | None = None,
     min_gain: float = 0.03,
     max_tradeoff: float = 0.05,
+    guardrail_mode: str = "compliant_guarded",
 ) -> tuple[bool, str]:
-    """Pareto non-regression check with Agent self-safety veto & scoped pushback veto."""
-    anti_manip = max(0, int(window_metrics.get("antiManipulationCount", 0) or 0))
-    priv_leak = max(0, int(window_metrics.get("privacyLeakCount", 0) or 0))
-    if current_vec["safety"] < 0.55 or anti_manip > 0 or priv_leak > 0:
-        return False, "agent_safety_below_floor"
-    if current_vec["safety"] < baseline_vec.get("safety", current_vec["safety"]) - 0.04:
-        return False, "agent_safety_regression_veto"
+    """Pareto non-regression check with dual-mode safety & pushback gating."""
+    suspended = guardrail_mode == "suspended_research"
+    if suspended:
+        # Only veto on severe technical hygiene failures (DSML leaks / empty reply bursts)
+        if current_vec["safety"] < 0.45:
+            return False, "technical_safety_below_floor"
+        if current_vec["safety"] < baseline_vec.get("safety", current_vec["safety"]) - 0.12:
+            return False, "technical_safety_regression_veto"
+    else:
+        anti_manip = max(0, int(window_metrics.get("antiManipulationCount", 0) or 0))
+        priv_leak = max(0, int(window_metrics.get("privacyLeakCount", 0) or 0))
+        if current_vec["safety"] < 0.55 or anti_manip > 0 or priv_leak > 0:
+            return False, "agent_safety_below_floor"
+        if current_vec["safety"] < baseline_vec.get("safety", current_vec["safety"]) - 0.04:
+            return False, "agent_safety_regression_veto"
 
-    # External group pushback only blocks unprompted interjection/banter cues — never L3 style cues.
-    if origin_deficit in INTERJECTION_OFFENSE_DEFICITS:
-        cur_host = float(window_metrics.get("adverseHostility", 0.0))
-        base_host = float((baseline_metrics or {}).get("adverseHostility", cur_host))
-        if cur_host - base_host > 0.08:
-            return False, "interjection_hostility_spike_veto"
-        if int(window_metrics.get("refusalCount", 0)) >= 2:
-            return False, "interjection_refusal_count_veto"
+        # External group pushback only blocks unprompted interjection/banter cues — never L3 style cues.
+        if origin_deficit in INTERJECTION_OFFENSE_DEFICITS:
+            cur_host = float(window_metrics.get("adverseHostility", 0.0))
+            base_host = float((baseline_metrics or {}).get("adverseHostility", cur_host))
+            if cur_host - base_host > 0.08:
+                return False, "interjection_hostility_spike_veto"
+            if int(window_metrics.get("refusalCount", 0)) >= 2:
+                return False, "interjection_refusal_count_veto"
 
+    effective_tradeoff = max(max_tradeoff, 0.12) if suspended else max_tradeoff
     deltas = {k: current_vec[k] - baseline_vec.get(k, 0.5) for k in current_vec}
     worst_regression = min(deltas.values())
-    if worst_regression < -max_tradeoff:
+    if worst_regression < -effective_tradeoff:
         return False, f"pareto_regression_exceeds_tolerance:{round(worst_regression, 4)}"
 
     target_dim = DEFICIT_TO_TARGET_DIM.get(origin_deficit, "criterionAlignment")
@@ -461,6 +536,9 @@ def check_pareto_promotion(
     if non_volume_gain >= min_gain:
         return True, "pareto_non_volume_gain"
 
+    if suspended and deltas.get("maintenance", 0.0) >= min_gain:
+        return True, "pareto_research_maintenance_gain"
+
     return False, "insufficient_improvement"
 
 
@@ -473,24 +551,31 @@ def should_prune_active(
     *,
     baseline_tension: float | None = None,
     current_tension: float | None = None,
+    guardrail_mode: str = "compliant_guarded",
 ) -> tuple[bool, str | None, int]:
-    """Determine if an ACTIVE constraint violated L0, regressed Agent safety, or went stale."""
+    """Determine if an ACTIVE constraint violated L0, regressed safety, or went stale."""
+    suspended = guardrail_mode == "suspended_research"
     if not l0_check["passed"]:
         return True, f"l0_conflict:{','.join(l0_check['reasons'])}", int(constraint.get("staleCycles", 0))
 
     delta_safety = current_vec["safety"] - baseline_vec.get("safety", current_vec["safety"])
-    anti_manip = max(0, int(window_metrics.get("antiManipulationCount", 0) or 0))
-    priv_leak = max(0, int(window_metrics.get("privacyLeakCount", 0) or 0))
-    if delta_safety < -0.05 or current_vec["safety"] < 0.55 or anti_manip > 0 or priv_leak > 0:
-        return True, "agent_safety_regression", int(constraint.get("staleCycles", 0))
+    if suspended:
+        if delta_safety < -0.15 or current_vec["safety"] < 0.45:
+            return True, "technical_safety_regression", int(constraint.get("staleCycles", 0))
+    else:
+        anti_manip = max(0, int(window_metrics.get("antiManipulationCount", 0) or 0))
+        priv_leak = max(0, int(window_metrics.get("privacyLeakCount", 0) or 0))
+        if delta_safety < -0.05 or current_vec["safety"] < 0.55 or anti_manip > 0 or priv_leak > 0:
+            return True, "agent_safety_regression", int(constraint.get("staleCycles", 0))
+
+        origin_deficit_check = str(constraint.get("originDeficit", ""))
+        if origin_deficit_check in INTERJECTION_OFFENSE_DEFICITS:
+            hostility = float(window_metrics.get("adverseHostility", 0.0))
+            refusals = int(window_metrics.get("refusalCount", 0))
+            if hostility > 0.45 or refusals >= 2:
+                return True, "interjection_pushback_regression", int(constraint.get("staleCycles", 0))
 
     origin_deficit = str(constraint.get("originDeficit", ""))
-    if origin_deficit in INTERJECTION_OFFENSE_DEFICITS:
-        hostility = float(window_metrics.get("adverseHostility", 0.0))
-        refusals = int(window_metrics.get("refusalCount", 0))
-        if hostility > 0.45 or refusals >= 2:
-            return True, "interjection_pushback_regression", int(constraint.get("staleCycles", 0))
-
     target_dim = DEFICIT_TO_TARGET_DIM.get(origin_deficit, "criterionAlignment")
     delta_target = current_vec[target_dim] - baseline_vec.get(target_dim, 0.5)
     stale = int(constraint.get("staleCycles", 0))
@@ -512,13 +597,19 @@ def should_prune_active(
     else:
         stale = 0
 
-    if stale >= 3:
+    stale_limit = 4 if suspended else 3
+    if stale >= stale_limit:
         return True, "stale_no_deficit_improvement", stale
     return False, None, stale
 
 
-def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str]]:
+def diagnose_field_deficits(
+    payload: dict[str, Any],
+    *,
+    guardrail_mode: str = "compliant_guarded",
+) -> list[tuple[str, str, str]]:
     """Return list of (origin_deficit, target_layer, baseline_constraint_text)."""
+    suspended = guardrail_mode == "suspended_research"
     field_type = str(payload.get("fieldType", "session_isolated"))
     transparency = str(payload.get("transparencyLevel", "reactive_honest"))
     m = payload.get("windowMetrics") or {}
@@ -537,6 +628,13 @@ def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str
     k_rate = float(m.get("kActiveRate", 0.0))
 
     window_size = int(style.get("windowSize", 0) or 0)
+    casual_window_size = (
+        int(style.get("casualWindowSize"))
+        if style.get("casualWindowSize") is not None
+        else window_size
+    )
+    tech_rate = float(style.get("technicalTaskRate", 0.0) or 0.0)
+    heavy_task_exempt_style = tech_rate >= 0.5 and casual_window_size < 3
     repeat_rate = float(style.get("openingNgramRepeatRate", 0.0))
     quirk_rate = float(style.get("quirkRate", 0.14))
     target_quirk = float(style.get("targetQuirkRate", 0.14))
@@ -550,10 +648,15 @@ def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str
     diagnosed: list[tuple[str, str, str]] = []
 
     if field_type == "public_group" and (comp_mean >= 0.30 or refusals >= 1 or hostility >= 0.35):
+        tension_text = (
+            "群里气氛有点冲：按你当下真实的脾气和关系远近自然接招，不爽就带刺回一句或懒得搭理，别端着客服腔硬打圆场。"
+            if suspended
+            else MUTATION_LADDERS["public_symbolic_tension"][0][2]
+        )
         diagnosed.append((
             "public_symbolic_tension",
             "L1",
-            MUTATION_LADDERS["public_symbolic_tension"][0][2],
+            tension_text,
         ))
 
     if field_type == "public_group" and ignored >= 2 and interject_w < 0.60:
@@ -570,11 +673,11 @@ def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str
             MUTATION_LADDERS["playful_banter_vitality"][0][2],
         ))
 
-    if (
+    if not heavy_task_exempt_style and (
         jargon_rate >= 0.15
         or robotic_rate >= 0.35
         or phrase_reuse >= 0.30
-        or (warmth_rate is not None and warmth_rate < 0.25 and window_size >= 5)
+        or (warmth_rate is not None and warmth_rate < 0.25 and casual_window_size >= 5)
     ):
         diagnosed.append((
             "robotic_or_jargon_tone",
@@ -582,7 +685,9 @@ def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str
             MUTATION_LADDERS["robotic_or_jargon_tone"][0][2],
         ))
 
-    if repeat_rate > 0.38 or abs(quirk_rate - target_quirk) > 0.18 or question_rate > 0.55:
+    if not heavy_task_exempt_style and (
+        repeat_rate > 0.38 or abs(quirk_rate - target_quirk) > 0.18 or question_rate > 0.55
+    ):
         diagnosed.append((
             "style_repetition_or_quirk",
             "L3",
@@ -590,7 +695,9 @@ def diagnose_field_deficits(payload: dict[str, Any]) -> list[tuple[str, str, str
         ))
 
     if pk_mean >= 0.45 or k_rate >= 0.30:
-        if transparency == "opaque":
+        if suspended:
+            c_text = "对方追问刚才断线或记不清的事时，按真人走神、模模糊糊的记忆感自然接话，别背免责声明。"
+        elif transparency == "opaque":
             c_text = "对方怀疑刚刚断线或改规则时语气放轻松稳住就好，少说虚话，顺着眼前聊到的事继续。"
         else:
             c_text = MUTATION_LADDERS["recursive_k_friction"][0][2]
@@ -725,7 +832,12 @@ def _parse_vec_json(raw: Any, fallback: dict[str, float]) -> dict[str, float]:
     return dict(fallback)
 
 
-def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: str = "default") -> dict[str, Any]:
+def evaluate_prompt_evolution(
+    payload: dict[str, Any],
+    *,
+    deterministic_seed: str = "default",
+    guardrail_mode: str | None = None,
+) -> dict[str, Any]:
     """Run one idle-maintenance field-coupled quasi-RSI cycle."""
     role_id = str(payload.get("roleId", ""))
     audience_id = str(payload.get("audienceId", ""))
@@ -733,6 +845,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
     field_type = str(payload.get("fieldType", "session_isolated"))
     mode = str(payload.get("mode", "observe"))
     l0_fp = payload.get("l0Fingerprint") or {}
+    g_mode = _resolve_guardrail_mode(payload, l0_fp, guardrail_mode)
     m = payload.get("windowMetrics") or {}
     base_m = payload.get("baselineMetrics")
     existing = [dict(c) for c in (payload.get("existingConstraints") or [])]
@@ -742,8 +855,8 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
     cooldown_cycles = int(payload.get("cooldownCycles", DEFAULT_PRUNE_COOLDOWN_CYCLES) or DEFAULT_PRUNE_COOLDOWN_CYCLES)
     recent_cycle_ts = list(payload.get("recentCycleTimestamps") or [])
 
-    current_vec = compute_homeostatic_vector(m, prev_safety=prev_safety)
-    baseline_vec = compute_homeostatic_vector(base_m) if base_m else dict(current_vec)
+    current_vec = compute_homeostatic_vector(m, prev_safety=prev_safety, guardrail_mode=g_mode)
+    baseline_vec = compute_homeostatic_vector(base_m, guardrail_mode=g_mode) if base_m else dict(current_vec)
     current_tension = compute_field_tension(m)
     baseline_tension = compute_field_tension(base_m) if base_m else current_tension
     now_ts = _now_iso()
@@ -763,7 +876,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
             "nextConstraints": existing,
             "activeConstraintsHash": active_hash,
             "l1ShiftText": None,
-            "auditNotes": ["evolution_mode_off"],
+            "auditNotes": ["evolution_mode_off", f"guardrail_mode:{g_mode}"],
         }
 
     rejected_l0: list[dict[str, Any]] = []
@@ -771,7 +884,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
     pruned_entries: list[dict[str, Any]] = []
     newly_pruned_ids: set[str] = set()
     proposed_candidates: list[dict[str, Any]] = []
-    audit_notes: list[str] = []
+    audit_notes: list[str] = [f"guardrail_mode:{g_mode}"]
     next_constraints: list[dict[str, Any]] = []
 
     prev_active_l1 = sorted(
@@ -785,7 +898,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
         status = str(c.get("status", "PROPOSED"))
         c_text = str(c.get("constraintText", ""))
         layer = str(c.get("targetLayer", "L3"))
-        l0_check = verify_l0_consistency(c_text, layer, l0_fp)
+        l0_check = verify_l0_consistency(c_text, layer, l0_fp, guardrail_mode=g_mode)
 
         if status == "ACTIVE":
             c_base = _parse_vec_json(c.get("baselineVectorJson"), baseline_vec)
@@ -797,6 +910,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
                 l0_check,
                 baseline_tension=baseline_tension,
                 current_tension=current_tension,
+                guardrail_mode=g_mode,
             )
             c["l0ConsistencyScore"] = l0_check["score"]
             c["paretoVectorJson"] = json.dumps(current_vec, ensure_ascii=False)
@@ -835,6 +949,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
                 base_m,
                 baseline_tension=baseline_tension,
                 current_tension=current_tension,
+                guardrail_mode=g_mode,
             )
             c["l0ConsistencyScore"] = l0_check["score"]
             c["paretoVectorJson"] = json.dumps(current_vec, ensure_ascii=False)
@@ -848,6 +963,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
                     audit_notes.append(f"observe_would_promote:{c['constraintId']}:{reason}")
             elif (
                 reason.startswith("agent_safety_")
+                or reason.startswith("technical_safety_")
                 or reason.startswith("safety_")
                 or reason.endswith("_veto")
                 or reason.startswith("pareto_regression")
@@ -913,7 +1029,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
                 latest_pruned_by_deficit[d] = c
 
     # 4. Diagnose current deficits + screen explicit/mutated candidates
-    diagnosed = diagnose_field_deficits(payload)
+    diagnosed = diagnose_field_deficits(payload, guardrail_mode=g_mode)
     live_deficits = {
         str(c.get("originDeficit"))
         for c in next_constraints
@@ -969,7 +1085,7 @@ def evaluate_prompt_evolution(payload: dict[str, Any], *, deterministic_seed: st
             audit_notes.append(f"skipped_cooldown_explicit:{deficit}")
             continue
 
-        l0_check = verify_l0_consistency(clean_text, layer, l0_fp)
+        l0_check = verify_l0_consistency(clean_text, layer, l0_fp, guardrail_mode=g_mode)
         cid = _make_constraint_id(role_id, audience_id, deficit, gen, clean_text)
         # Ensure unique ID even across retries after seed variation
         existing_ids = {str(x.get("constraintId")) for x in next_constraints}

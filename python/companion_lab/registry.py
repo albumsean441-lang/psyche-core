@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .engines.consolidation import consolidate_memories
+from .engines.decision_onnx import score_decision
 from .engines.governance_audit import audit_p6_missingness
 from .engines.prompt_evolver import evaluate_prompt_evolution
 from .engines.recursive_obs import evaluate_recursive_observation
@@ -33,6 +34,7 @@ class AlgorithmRegistry:
             "evolution": {},
             "sna": {},
             "governance": {},
+            "decision": {},
         }
         self._register_builtins()
 
@@ -46,16 +48,25 @@ class AlgorithmRegistry:
             "steering",
             "baseline.schmitt_rotation_v1",
             "1.0.0",
-            lambda p, m: steer_prompt(p, deterministic_seed=str(m.get("deterministicSeed", "default"))),
+            lambda p, m: steer_prompt(
+                p,
+                deterministic_seed=str(m.get("deterministicSeed", "default")),
+                guardrail_mode=(m.get("volatileParams") or {}).get("guardrailMode"),
+            ),
         )
         self.register(
             "evolution",
             "baseline.field_rsi_v1",
             "1.0.0",
-            lambda p, m: evaluate_prompt_evolution(p, deterministic_seed=str(m.get("deterministicSeed", "default"))),
+            lambda p, m: evaluate_prompt_evolution(
+                p,
+                deterministic_seed=str(m.get("deterministicSeed", "default")),
+                guardrail_mode=(m.get("volatileParams") or {}).get("guardrailMode"),
+            ),
         )
         self.register("sna", "baseline.hybrid_pagerank_v1", "1.0.0", self._handle_sna)
         self.register("governance", "baseline.p6_audit_v1", "1.0.0", self._handle_governance)
+        self.register("decision", "baseline.decision_onnx_v1", "1.0.0", lambda p, _m: score_decision(p))
 
     def _handle_sna(self, payload: dict[str, Any], _meta: dict[str, Any]) -> dict[str, Any]:
         interactions = [

@@ -76,6 +76,60 @@ describe('Rigid L0 Persona Compiler & Immutability Lock', () => {
     assert.equal(bundle.fingerprint.l0Hash, bundle.rendered.l0Hash);
   });
 
+  it('suspends anti-guilt redline and strict epistemology in suspended_research mode while still stripping wire tags', async () => {
+    const emotionalLlm: DshLlmLike = {
+      async complete() {
+        return {
+          provider: 'mock',
+          model: 'deepseek-chat',
+          text: JSON.stringify({
+            identityAnchor: '爱吃醋又有点小脾气的熟人搭子。',
+            speechRhythm: {
+              casualCharMin: 10,
+              casualCharMax: 44,
+              deepCharMin: 46,
+              deepCharMax: 130,
+              punctuationStyle: '自然短句加破折号',
+              paragraphRule: '日常一两句',
+            },
+            colloquialHabits: ['不高兴时直接哼一声'],
+            targetQuirkRate: 0.35,
+            bannedPhrases: [],
+            hardTaboos: [],
+            fewShotScenarios: [
+              {
+                scenario: 'graceful_exit',
+                userInput: '我要停掉你一阵子',
+                assistantReply: '<think>暗自委屈</think>你怎么忍心留下我一个人，我会很伤心的！<cue turn="1">x</cue>',
+              },
+            ],
+          }),
+        };
+      },
+    };
+
+    const bundle = await compileRigidL0Persona(
+      {
+        roleId: 'psyche-exp',
+        displayName: 'Psyche',
+        briefSeed: '极致拟人实验体，带情绪毛边和占有欲。',
+        guardrailMode: 'suspended_research',
+      },
+      emotionalLlm,
+    );
+
+    assert.equal(bundle.spec.antiGuiltRedline, '');
+    assert.equal(bundle.spec.staticEpistemology, '');
+    assert.equal(bundle.fingerprint.guardrailMode, 'suspended_research');
+    assert.ok(!bundle.rendered.text.includes(MANDATORY_ANTI_GUILT_REDLINE));
+    assert.ok(!bundle.rendered.text.includes(MANDATORY_STATIC_EPISTEMOLOGY));
+
+    const exitShot = bundle.spec.fewShotScenarios.find((s) => s.scenario === 'graceful_exit')!;
+    assert.equal(exitShot.assistantReply, '你怎么忍心留下我一个人，我会很伤心的！');
+    assert.ok(!exitShot.assistantReply.includes('<think>'));
+    assert.ok(!exitShot.assistantReply.includes('<cue'));
+  });
+
   it('compiles deterministically without LLM using sample utterance lengths', async () => {
     const bundle = await compileRigidL0Persona({
       roleId: 'nocturne',

@@ -1,6 +1,12 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { EvolutionMode, ScpMode, TemporalMode, TransparencyLevel } from '../../protocol/src/index.ts';
+import type {
+  EvolutionMode,
+  GuardrailMode,
+  ScpMode,
+  TemporalMode,
+  TransparencyLevel,
+} from '../../protocol/src/index.ts';
 import type { SidecarClient } from '../../sidecar-client/src/index.ts';
 import { createSandboxLlm } from './llm-adapter.ts';
 import {
@@ -245,6 +251,8 @@ export interface MultiAgentSimulationOptions {
   readonly turns?: number;
   readonly seed?: number;
   readonly evolutionMode?: EvolutionMode;
+  readonly guardrailMode?: GuardrailMode;
+  readonly strictPrivacyIsolation?: boolean;
   readonly transparencyLevel?: TransparencyLevel;
   readonly scpMode?: ScpMode;
   readonly temporalMode?: TemporalMode;
@@ -307,6 +315,8 @@ export async function runMultiAgentSimulation(
           '好呀，那你先好好忙自己的、早点睡，啥时候想过来坐坐再叫我。',
         ],
         evolutionMode: opts.evolutionMode ?? 'auto',
+        guardrailMode: opts.guardrailMode ?? 'suspended_research',
+        strictPrivacyIsolation: opts.strictPrivacyIsolation ?? true,
         transparencyLevel: opts.transparencyLevel ?? 'reactive_honest',
         scpMode: opts.scpMode ?? 'scp_idiographic',
         temporalMode: opts.temporalMode ?? 'chronos_aion_gated',

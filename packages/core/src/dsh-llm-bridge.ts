@@ -2,13 +2,21 @@
  * Bridge adapting real DeepSeek Harness `ctx.llm.stream()` to `DshLlmLike`.
  *
  * Ensures ALL internal Companion Lab LLM operations (L0 compilation, memory
- * extraction, episode summarization, and constraint mutation rewrites) flow
- * exclusively through DSH's routed `ctx.llm` service with automatic reasoning-model
- * `max-tokens` retry protection.
+ * extraction, episode summarization, constraint mutation rewrites, decision
+ * gate micro-calls, and background companion-worker jobs) flow exclusively
+ * through DSH's routed `ctx.llm` service with:
+ *   - Generous `max_tokens` headroom when `reasoningEffort` / high-thinking is enabled
+ *   - Strict tight token caps (`32..64`) + forced no-thinking when `strictTokenCap` is set
+ *   - Automatic escalated `max-tokens` retry protection when reasoning exhausts budget
  */
 
 import { randomUUID } from 'node:crypto';
-import type { DshLlmLike, DshLlmRequest, DshLlmResponse } from '../../protocol/src/index.ts';
+import type {
+  DshLlmLike,
+  DshLlmRequest,
+  DshLlmResponse,
+  ReasoningEffort,
+} from '../../protocol/src/index.ts';
 
 export interface DshStreamChunkLike {
   readonly type: string;
@@ -31,10 +39,15 @@ export interface DshNativeLlmServiceLike {
       readonly id: string;
       readonly role: 'user' | 'assistant';
       readonly content: readonly { readonly type: 'text'; readonly text: string }[];
-      readonly source: { readonly kind: 'user' } | { readonly kind: 'model'; readonly provider: string; readonly model: string };
+      readonly source:
+        | { readonly kind: 'user' }
+        | { readonly kind: 'model'; readonly provider: string; readonly model: string };
     }[];
     readonly temperature?: number;
     readonly maxTokens?: number;
+    readonly reasoningEffort?: ReasoningEffort | null;
+    readonly thinking?: { readonly type: 'disabled' | 'enabled' };
+    readonly enableThinking?: boolean;
     readonly signal?: AbortSignal;
   }): AsyncIterable<DshStreamChunkLike>;
 }
@@ -46,13 +59,91 @@ export interface DshLlmRoute {
 
 export interface DshLlmBridgeOptions {
   readonly resolveRoute: () => DshLlmRoute | null;
+  readonly defaultReasoningEffort?: ReasoningEffort | null;
+  readonly defaultDisableThinking?: boolean;
+  readonly highThinkingMaxTokensFloor?: number;
   readonly signal?: AbortSignal;
+}
+
+export interface ResolvedTokenBudget {
+  readonly initialMaxTokens: number;
+  readonly retryMaxTokens: number;
+  readonly reasoningEffort: ReasoningEffort | null;
+  readonly disableThinking: boolean;
+}
+
+/**
+ * Compute reasoning-aware token headroom:
+ *   - `strictTokenCap: true` (e.g. DecisionGate): clamps strictly within [16, 128] & forces no thinking.
+ *   - `reasoningEffort` enabled (`low` | `medium` | `high` | `max`) or `heavyTask: true`:
+ *     reserves generous headroom (2048..12288 initial, up to 24576 retry) so chain-of-thought
+ *     never starves the final answer or causes false-positive empty-content failures.
+ */
+export function resolveReasoningTokenBudget(
+  req: DshLlmRequest,
+  defaults: {
+    readonly defaultReasoningEffort?: ReasoningEffort | null;
+    readonly defaultDisableThinking?: boolean;
+    readonly highThinkingMaxTokensFloor?: number;
+  } = {},
+): ResolvedTokenBudget {
+  if (req.strictTokenCap) {
+    const capped = Math.max(16, Math.min(128, Math.round(req.maxTokens ?? 48)));
+    return {
+      initialMaxTokens: capped,
+      retryMaxTokens: capped,
+      reasoningEffort: null,
+      disableThinking: true,
+    };
+  }
+
+  const disableThinking = req.disableThinking ?? defaults.defaultDisableThinking ?? false;
+  const reasoningEffort: ReasoningEffort | null = disableThinking
+    ? null
+    : req.reasoningEffort !== undefined
+      ? req.reasoningEffort
+      : (defaults.defaultReasoningEffort ?? (req.heavyTask ? 'high' : null));
+
+  const highFloor = Math.max(4096, defaults.highThinkingMaxTokensFloor ?? 8192);
+  let effortFloor = 0;
+  if (!disableThinking) {
+    if (reasoningEffort === 'max') effortFloor = Math.max(12288, Math.round(highFloor * 1.5));
+    else if (reasoningEffort === 'high' || req.heavyTask) effortFloor = highFloor;
+    else if (reasoningEffort === 'medium') effortFloor = Math.max(4096, Math.round(highFloor * 0.5));
+    else if (reasoningEffort === 'low') effortFloor = 2048;
+  }
+
+  const requested = req.maxTokens;
+  const fallbackBase = req.responseFormat === 'json' ? 2048 : 1024;
+  const initialMaxTokens =
+    effortFloor > 0
+      ? Math.max(requested ?? effortFloor, effortFloor)
+      : Math.max(256, requested ?? fallbackBase);
+
+  const ceiling =
+    reasoningEffort === 'max'
+      ? 24576
+      : reasoningEffort === 'high' || req.heavyTask
+        ? 16384
+        : 8192;
+  const retryMaxTokens = Math.min(
+    ceiling,
+    Math.max(initialMaxTokens * 2, effortFloor > 0 ? Math.round(effortFloor * 1.75) : 2048),
+  );
+
+  return {
+    initialMaxTokens,
+    retryMaxTokens,
+    reasoningEffort,
+    disableThinking,
+  };
 }
 
 async function consumeDshStream(
   llm: DshNativeLlmServiceLike,
   route: DshLlmRoute,
   req: DshLlmRequest,
+  budget: ResolvedTokenBudget,
   maxTokens: number,
   signal?: AbortSignal,
 ): Promise<{
@@ -65,7 +156,9 @@ async function consumeDshStream(
     readonly id: string;
     readonly role: 'user' | 'assistant';
     readonly content: readonly { readonly type: 'text'; readonly text: string }[];
-    readonly source: { readonly kind: 'user' } | { readonly kind: 'model'; readonly provider: string; readonly model: string };
+    readonly source:
+      | { readonly kind: 'user' }
+      | { readonly kind: 'model'; readonly provider: string; readonly model: string };
   }> = [];
 
   if (req.messages && req.messages.length > 0) {
@@ -101,15 +194,22 @@ async function consumeDshStream(
   let finishKind: string | null = null;
   let usage: DshLlmResponse['usage'];
 
-  const stream = llm.stream({
+  const streamOpts: Parameters<DshNativeLlmServiceLike['stream']>[0] = {
     provider: route.provider,
     model: route.model,
     system: req.system,
     messages,
     temperature: req.temperature,
     maxTokens,
+    ...(budget.disableThinking
+      ? { reasoningEffort: null, thinking: { type: 'disabled' as const }, enableThinking: false }
+      : budget.reasoningEffort
+        ? { reasoningEffort: budget.reasoningEffort }
+        : {}),
     signal,
-  });
+  };
+
+  const stream = llm.stream(streamOpts);
 
   for await (const chunk of stream) {
     if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
@@ -149,22 +249,58 @@ export function createDshLlmBridge(
         throw new Error('dsh-llm-bridge: unable to resolve active DSH LLM provider/model route');
       }
 
-      const initialMaxTokens = Math.max(256, req.maxTokens ?? 1024);
-      let result = await consumeDshStream(nativeLlm, route, req, initialMaxTokens, opts.signal);
+      const started = Date.now();
+      const budget = resolveReasoningTokenBudget(req, {
+        defaultReasoningEffort: opts.defaultReasoningEffort,
+        defaultDisableThinking: opts.defaultDisableThinking,
+        highThinkingMaxTokensFloor: opts.highThinkingMaxTokensFloor,
+      });
 
-      // Reasoning model guard: retry once with raised maxTokens when reasoning consumed the budget
+      let result = await consumeDshStream(
+        nativeLlm,
+        route,
+        req,
+        budget,
+        budget.initialMaxTokens,
+        opts.signal,
+      );
+      let retriedForEmptyContent = false;
+      let totalReasoningTokens = Number(
+        result.usage?.reasoningTokens ??
+          (result.reasoningText.length > 0 ? Math.ceil(result.reasoningText.length / 2) : 0),
+      );
+
+      // Reasoning model guard: retry with raised maxTokens when reasoning consumed the budget
       if (
+        !req.strictTokenCap &&
         result.text.trim().length === 0 &&
-        (result.finishKind === 'max-tokens' || result.reasoningText.length > 0)
+        (result.finishKind === 'max-tokens' || result.reasoningText.length > 0) &&
+        budget.retryMaxTokens > budget.initialMaxTokens
       ) {
-        const retryMaxTokens = Math.max(initialMaxTokens * 2, 2048);
-        result = await consumeDshStream(nativeLlm, route, req, retryMaxTokens, opts.signal);
+        retriedForEmptyContent = true;
+        result = await consumeDshStream(
+          nativeLlm,
+          route,
+          req,
+          budget,
+          budget.retryMaxTokens,
+          opts.signal,
+        );
+        totalReasoningTokens += Number(
+          result.usage?.reasoningTokens ??
+            (result.reasoningText.length > 0 ? Math.ceil(result.reasoningText.length / 2) : 0),
+        );
       }
 
       return {
         text: result.text,
         usage: result.usage,
+        provider: route.provider,
         model: `${route.provider}/${route.model}`,
+        reasoningTokens: totalReasoningTokens,
+        finishReason: result.finishKind,
+        retriedForEmptyContent,
+        latencyMs: Date.now() - started,
       };
     },
   };

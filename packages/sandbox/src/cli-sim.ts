@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
-import type { EvolutionMode, ScpMode, TemporalMode, TransparencyLevel } from '../../protocol/src/index.ts';
+import type {
+  EvolutionMode,
+  GuardrailMode,
+  ScpMode,
+  TemporalMode,
+  TransparencyLevel,
+} from '../../protocol/src/index.ts';
 import { runMultiAgentSimulation } from './simulator.ts';
 import type { ExogenousEvent } from './types.ts';
 
@@ -12,6 +18,8 @@ async function main(): Promise<void> {
       seed: { type: 'string', default: '42' },
       out: { type: 'string', default: 'runs/sim-group' },
       'evolution-mode': { type: 'string', default: 'auto' },
+      'guardrail-mode': { type: 'string', default: 'suspended_research' },
+      'strict-privacy': { type: 'string', default: 'true' },
       transparency: { type: 'string', default: 'reactive_honest' },
       'scp-mode': { type: 'string', default: 'scp_idiographic' },
       'temporal-mode': { type: 'string', default: 'chronos_aion_gated' },
@@ -38,6 +46,10 @@ async function main(): Promise<void> {
     turns: Number(values.turns),
     seed: Number(values.seed),
     evolutionMode: String(values['evolution-mode']) as EvolutionMode,
+    guardrailMode: (String(values['guardrail-mode']) === 'compliant_guarded'
+      ? 'compliant_guarded'
+      : 'suspended_research') as GuardrailMode,
+    strictPrivacyIsolation: String(values['strict-privacy']).toLowerCase() !== 'false',
     transparencyLevel: String(values.transparency) as TransparencyLevel,
     scpMode: String(values['scp-mode']) as ScpMode,
     temporalMode: String(values['temporal-mode']) as TemporalMode,

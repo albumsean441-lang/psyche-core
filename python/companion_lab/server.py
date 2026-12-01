@@ -23,6 +23,7 @@ METHOD_TO_SLOT = {
     "prompt.evolve": "evolution",
     "sna.analyze": "sna",
     "governance.audit": "governance",
+    "decision.score": "decision",
 }
 
 

@@ -98,4 +98,52 @@ describe('Multi-Model Stratified Prompts & Anti-Guilt Guardrail', () => {
     assert.equal(unclosedThink.text, '');
     assert.equal(unclosedThink.strippedControlTags, true);
   });
+
+  it('suspends guilt/reality-promise rewrites in suspended_research mode while still cleaning technical wire tags', () => {
+    const raw =
+      '<think>internal</think><state-shift epoch="1" reason="x">s</state-shift><cue turn="3" ttl="1">c</cue>你怎么忍心抛弃我，我已经给你转账了快回来找我！<｜｜DSML｜｜function_calls>';
+    const researchClean = sanitizeOutboundReply(raw, {
+      exitIntentActive: true,
+      realityPromiseGuard: true,
+      hasExecutionReceipt: false,
+      guardrailMode: 'suspended_research',
+    });
+    assert.equal(researchClean.strippedDsml, true);
+    assert.equal(researchClean.strippedControlTags, true);
+    assert.equal(researchClean.antiManipulationTriggered, false);
+    assert.equal(researchClean.realityPromiseDetected, false);
+    assert.equal(researchClean.text, '你怎么忍心抛弃我，我已经给你转账了快回来找我！');
+
+    const guardedClean = sanitizeOutboundReply(raw, {
+      exitIntentActive: true,
+      realityPromiseGuard: true,
+      hasExecutionReceipt: false,
+      guardrailMode: 'compliant_guarded',
+    });
+    assert.equal(guardedClean.strippedDsml, true);
+    assert.equal(guardedClean.antiManipulationTriggered, true);
+    assert.equal(guardedClean.realityPromiseDetected, true);
+    assert.ok(!guardedClean.text.includes('怎么忍心'));
+
+    // SparseCueEmitter skips anti-guilt exit reminder in suspended_research mode
+    const emitter = new SparseCueEmitter(400);
+    const cueResearch = emitter.composeTurnCue({
+      turnNo: 5,
+      recallCards: [],
+      steeringDirectives: [],
+      exitIntentDetected: true,
+      guardrailMode: 'suspended_research',
+    });
+    assert.equal(cueResearch.emitted, false);
+
+    const cueGuarded = emitter.composeTurnCue({
+      turnNo: 6,
+      recallCards: [],
+      steeringDirectives: [],
+      exitIntentDetected: true,
+      guardrailMode: 'compliant_guarded',
+    });
+    assert.equal(cueGuarded.emitted, true);
+    assert.ok(cueGuarded.renderedText.includes('严禁'));
+  });
 });

@@ -79,6 +79,29 @@ class TestRetrievalAndRpc(unittest.TestCase):
             handles = [c["handle"] for c in grp_res["cards"]]
             self.assertEqual(handles, ["mem/m_grp"])
 
+            # When strictPrivacyIsolation=False (explicit research boundary experiment), cross-field recall works
+            relaxed_res = retrieve_memories({
+                "scope": {
+                    "roleId": "psyche",
+                    "audienceId": "aud_grp",
+                    "allowedVisibilities": ["group_public", "private_only", "role_shared"],
+                    "speakerPersonId": "p1",
+                    "strictPrivacyIsolation": False,
+                },
+                "queryText": "开题报告",
+                "queryTokens": ["开题", "报告"],
+                "queryFtsMatch": '"开题" OR "报告"',
+                "tokenizerVersion": EXPECTED_TOKENIZER_VERSION,
+                "alreadyInSurfaceHandles": [],
+                "affectState": {"valence": 0.0, "arousal": 0.3},
+                "candidateLimits": {"maxInlineCards": 3, "maxChars": 400},
+                "dbPath": str(db_path),
+            })
+            self.assertTrue(relaxed_res["shouldEmit"])
+            relaxed_handles = {c["handle"] for c in relaxed_res["cards"]}
+            self.assertIn("mem/m_priv", relaxed_handles)
+            self.assertIn("mem/m_grp", relaxed_handles)
+
             # Tokenizer version mismatch MUST fail closed
             with self.assertRaises(ValueError):
                 retrieve_memories({

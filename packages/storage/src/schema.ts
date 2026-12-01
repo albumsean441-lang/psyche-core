@@ -6,7 +6,7 @@
  * - Datable Governance Ledger & P6 Structural Missingness views
  */
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 
 export const SCHEMA_DDL = `
 PRAGMA journal_mode = WAL;
@@ -520,4 +520,239 @@ CREATE TABLE IF NOT EXISTS group_interjection_ledger (
   updated_at                   TEXT NOT NULL,
   PRIMARY KEY (role_id, audience_id)
 );
+
+-- =========================================================================
+-- 8. Super-Agent Cross-Session Bus, Multi-Role Config, Life, Proactive & Social Governance
+-- =========================================================================
+CREATE TABLE IF NOT EXISTS config_layer_overrides (
+  layer_kind        TEXT NOT NULL CHECK (layer_kind IN ('installation', 'role', 'field', 'audience', 'session')),
+  scope_key         TEXT NOT NULL,
+  block_name        TEXT NOT NULL DEFAULT 'default',
+  revision          INTEGER NOT NULL DEFAULT 1,
+  config_json       TEXT NOT NULL DEFAULT '{}',
+  updated_at        TEXT NOT NULL,
+  PRIMARY KEY (layer_kind, scope_key, block_name)
+);
+
+CREATE TABLE IF NOT EXISTS cross_window_notices (
+  notice_id           TEXT PRIMARY KEY,
+  role_id             TEXT NOT NULL,
+  target_audience_id  TEXT,
+  target_session_id   TEXT,
+  coalesce_key        TEXT NOT NULL,
+  kind                TEXT NOT NULL,
+  summary             TEXT NOT NULL,
+  payload_json        TEXT NOT NULL DEFAULT '{}',
+  created_at          TEXT NOT NULL,
+  consumed_at         TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_cw_notices_pending
+  ON cross_window_notices(role_id, target_audience_id, target_session_id) WHERE consumed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cw_notices_coalesce_open
+  ON cross_window_notices(role_id, COALESCE(target_audience_id, ''), COALESCE(target_session_id, ''), coalesce_key)
+  WHERE consumed_at IS NULL;
+
+-- Unidirectional Group -> Private DM continuity table.
+-- CHECK constraint enforces at the DB layer that private DM secrets can NEVER enter this table.
+CREATE TABLE IF NOT EXISTS cross_window_observations (
+  obs_id              TEXT PRIMARY KEY,
+  role_id             TEXT NOT NULL,
+  person_id           TEXT NOT NULL,
+  source_audience_id  TEXT NOT NULL,
+  source_field_type   TEXT NOT NULL CHECK (source_field_type = 'public_group'),
+  topic_summary       TEXT NOT NULL,
+  assistant_summary   TEXT NOT NULL DEFAULT '',
+  occurred_at         TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cw_obs_role_person_time
+  ON cross_window_observations(role_id, person_id, occurred_at);
+
+CREATE TABLE IF NOT EXISTS proactive_outbox (
+  message_id          TEXT PRIMARY KEY,
+  role_id             TEXT NOT NULL,
+  audience_id         TEXT NOT NULL,
+  target_session_id   TEXT,
+  producer_kind       TEXT NOT NULL,
+  text                TEXT NOT NULL,
+  metadata_json       TEXT NOT NULL DEFAULT '{}',
+  status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN (
+                        'pending', 'sent', 'cancelled', 'channel_ignored', 'channel_gone', 'expired'
+                      )),
+  attempts            INTEGER NOT NULL DEFAULT 0,
+  created_at          TEXT NOT NULL,
+  delivered_at        TEXT,
+  expires_at          TEXT,
+  followup_due_at     TEXT,
+  followup_status     TEXT NOT NULL DEFAULT 'none' CHECK (followup_status IN (
+                        'none', 'awaiting_reply', 'followup_review', 'resolved', 'expired'
+                      )),
+  followup_topic      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_outbox_pending
+  ON proactive_outbox(role_id, audience_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_proactive_outbox_followup
+  ON proactive_outbox(role_id, audience_id, followup_status);
+
+CREATE TABLE IF NOT EXISTS role_calendar (
+  item_id             TEXT PRIMARY KEY,
+  role_id             TEXT NOT NULL,
+  title               TEXT NOT NULL,
+  start_at            TEXT NOT NULL,
+  end_at              TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'accepted' CHECK (status IN (
+                        'planned', 'accepted', 'active', 'completed', 'cancelled'
+                      )),
+  kind                TEXT NOT NULL DEFAULT 'routine',
+  notes_json          TEXT NOT NULL DEFAULT '{}',
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_role_calendar_window
+  ON role_calendar(role_id, status, start_at, end_at);
+
+CREATE TABLE IF NOT EXISTS role_journals (
+  journal_id            TEXT PRIMARY KEY,
+  role_id               TEXT NOT NULL,
+  kind                  TEXT NOT NULL CHECK (kind IN ('diary', 'dream', 'self_review')),
+  day_key               TEXT NOT NULL,
+  title                 TEXT NOT NULL,
+  body                  TEXT NOT NULL,
+  mood_snapshot_json    TEXT NOT NULL DEFAULT '{}',
+  pushed_memory_handle  TEXT,
+  created_at            TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_role_journals_role_day
+  ON role_journals(role_id, kind, day_key);
+
+CREATE TABLE IF NOT EXISTS interaction_anniversaries (
+  anniversary_id      TEXT PRIMARY KEY,
+  role_id             TEXT NOT NULL,
+  audience_id         TEXT NOT NULL,
+  person_id           TEXT,
+  title               TEXT NOT NULL,
+  event_date          TEXT NOT NULL,
+  source_quote        TEXT NOT NULL DEFAULT '',
+  source_mem_id       TEXT,
+  auto_extracted      INTEGER NOT NULL DEFAULT 0 CHECK (auto_extracted IN (0, 1)),
+  created_at          TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_anniv_dedup
+  ON interaction_anniversaries(role_id, audience_id, title, event_date);
+
+CREATE TABLE IF NOT EXISTS relationship_ledger (
+  entry_id            TEXT PRIMARY KEY,
+  role_id             TEXT NOT NULL,
+  audience_id         TEXT NOT NULL,
+  person_id           TEXT,
+  field_kind          TEXT NOT NULL CHECK (field_kind IN (
+                        'preferred_address', 'role_relation', 'boundary', 'interaction_note'
+                      )),
+  value_text          TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'PROPOSED' CHECK (status IN (
+                        'PROPOSED', 'REVIEWED', 'ADOPTED', 'RETRACTED'
+                      )),
+  revision            INTEGER NOT NULL DEFAULT 1,
+  provenance_quote    TEXT NOT NULL DEFAULT '',
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rel_ledger_scope
+  ON relationship_ledger(role_id, audience_id, field_kind, status);
+
+CREATE TABLE IF NOT EXISTS expression_patterns (
+  pattern_id           TEXT PRIMARY KEY,
+  role_id              TEXT NOT NULL,
+  audience_id          TEXT,
+  field_type           TEXT NOT NULL CHECK (field_type IN ('public_group', 'private_dm', 'session_isolated')),
+  category             TEXT NOT NULL CHECK (category IN ('style', 'grammar', 'situational')),
+  pattern_text         TEXT NOT NULL,
+  usage_guide          TEXT NOT NULL DEFAULT '',
+  avoid_when           TEXT NOT NULL DEFAULT '',
+  evidence_quote       TEXT NOT NULL DEFAULT '',
+  status               TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'ADOPTED', 'REJECTED')),
+  confidence           REAL NOT NULL DEFAULT 0.75,
+  injection_count      INTEGER NOT NULL DEFAULT 0,
+  last_injected_at     TEXT,
+  rotation_decay_hours REAL NOT NULL DEFAULT 336.0,
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_expr_patterns_scope
+  ON expression_patterns(role_id, field_type, status);
+
+CREATE TABLE IF NOT EXISTS group_habits (
+  habit_id              TEXT PRIMARY KEY,
+  role_id               TEXT NOT NULL,
+  audience_id           TEXT NOT NULL,
+  label                 TEXT NOT NULL,
+  situation             TEXT NOT NULL,
+  action                TEXT NOT NULL,
+  boundaries            TEXT NOT NULL DEFAULT '',
+  cues_json             TEXT NOT NULL DEFAULT '[]',
+  evidence_handles_json TEXT NOT NULL DEFAULT '[]',
+  member_handle         TEXT,
+  positive_receipts     INTEGER NOT NULL DEFAULT 0,
+  neutral_receipts      INTEGER NOT NULL DEFAULT 0,
+  negative_receipts     INTEGER NOT NULL DEFAULT 0,
+  status                TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PAUSED', 'RETIRED')),
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_habits_scope
+  ON group_habits(role_id, audience_id, status);
+
+CREATE TABLE IF NOT EXISTS harassment_strikes (
+  role_id             TEXT NOT NULL,
+  audience_id         TEXT NOT NULL,
+  person_id           TEXT NOT NULL,
+  strike_points       REAL NOT NULL DEFAULT 0.0,
+  strike_count        INTEGER NOT NULL DEFAULT 0,
+  cooldown_until      TEXT,
+  blocked_until       TEXT,
+  last_reason         TEXT,
+  last_strike_at      TEXT,
+  PRIMARY KEY (role_id, audience_id, person_id)
+);
+
+-- =========================================================================
+-- 9. Lightweight Engineering Tickets (Super-Agent Background Worker Dispatch)
+-- =========================================================================
+CREATE TABLE IF NOT EXISTS engineering_tickets (
+  ticket_id               TEXT PRIMARY KEY,
+  role_id                 TEXT NOT NULL,
+  audience_id             TEXT NOT NULL,
+  session_id              TEXT NOT NULL,
+  title                   TEXT NOT NULL,
+  brief                   TEXT NOT NULL,
+  task_kind               TEXT NOT NULL CHECK (task_kind IN ('coding', 'research', 'retrieval', 'analysis')),
+  status                  TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED')),
+  worker_profile          TEXT NOT NULL DEFAULT 'companion-worker',
+  reasoning_effort        TEXT NOT NULL DEFAULT 'high',
+  attach_billion_context  INTEGER NOT NULL DEFAULT 1 CHECK (attach_billion_context IN (0, 1)),
+  notify_proactively      INTEGER NOT NULL DEFAULT 0 CHECK (notify_proactively IN (0, 1)),
+  progress_pct            INTEGER NOT NULL DEFAULT 0,
+  progress_summary        TEXT NOT NULL DEFAULT '',
+  result_summary          TEXT,
+  result_artifact_ref     TEXT,
+  error_text              TEXT,
+  worker_duration_ms      INTEGER,
+  worker_reasoning_tokens INTEGER,
+  worker_output_tokens    INTEGER,
+  created_at              TEXT NOT NULL,
+  started_at              TEXT,
+  updated_at              TEXT NOT NULL,
+  completed_at            TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_eng_tickets_scope
+  ON engineering_tickets(role_id, audience_id, status, created_at);
 `;

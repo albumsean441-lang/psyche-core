@@ -9,6 +9,9 @@ export type ScpMode = 'scp_idiographic' | 'ergodic_pooled' | 'dyadic_field_blind
 export type TemporalMode = 'chronos_aion_gated' | 'chronos_only' | 'ungated_linear_longing';
 export type TransparencyLevel = 'opaque' | 'reactive_honest' | 'proactive_transparent';
 export type EvolutionMode = 'off' | 'observe' | 'auto';
+export type GuardrailMode = 'suspended_research' | 'compliant_guarded';
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max';
+export type DecisionBackendKind = 'dsh_llm' | 'http_classifier' | 'local_onnx' | 'rule_only';
 
 export interface LlmChatMessage {
   readonly role: 'system' | 'user' | 'assistant';
@@ -22,16 +25,32 @@ export interface LlmTextRequest {
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly responseFormat?: 'json' | 'text';
+  readonly reasoningEffort?: ReasoningEffort | null;
+  readonly disableThinking?: boolean;
+  readonly heavyTask?: boolean;
+  readonly strictTokenCap?: boolean;
+}
+
+export interface LlmUsageStats {
+  readonly promptTokens?: number;
+  readonly completionTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly reasoningTokens?: number;
 }
 
 export interface LlmTextResponse {
   readonly text: string;
   readonly model?: string;
   readonly provider?: string;
+  readonly usage?: LlmUsageStats;
   readonly reasoningTokens?: number;
   readonly finishReason?: string | null;
   readonly retriedForEmptyContent?: boolean;
+  readonly latencyMs?: number;
 }
+
+export type DshLlmRequest = LlmTextRequest;
+export type DshLlmResponse = LlmTextResponse;
 
 export interface DshLlmLike {
   complete(req: LlmTextRequest): Promise<LlmTextResponse>;
@@ -83,6 +102,7 @@ export interface L0PersonaFingerprint {
   readonly bannedPhrases: readonly string[];
   readonly hardTaboos: readonly string[];
   readonly antiGuiltRedline: string;
+  readonly guardrailMode?: GuardrailMode;
 }
 
 export type EvolvedConstraintStatus = 'PROPOSED' | 'ACTIVE' | 'PRUNED' | 'REJECTED_L0_CONFLICT';
@@ -112,6 +132,9 @@ export interface EvolvedConstraintRecord {
 
 export interface StyleTelemetry {
   readonly windowSize: number;
+  readonly casualWindowSize?: number;
+  readonly exemptedHeavyCount?: number;
+  readonly technicalTaskRate?: number;
   readonly quirkRate: number;
   readonly targetQuirkRate: number;
   readonly meanChars: number;
@@ -151,4 +174,13 @@ export interface VolatileExperimentConfig {
   readonly idleFoldMinutes: number;
   readonly sidecarBudgetMs: number;
   readonly evolutionMode?: EvolutionMode;
+  readonly guardrailMode?: GuardrailMode;
+  readonly strictPrivacyIsolation?: boolean;
+  readonly reasoningEffort?: ReasoningEffort | null;
+  readonly highThinkingMaxTokensFloor?: number;
+  readonly decisionBackend?: DecisionBackendKind;
+  readonly decisionGroupThreshold?: number;
+  readonly decisionDebounceThreshold?: number;
+  readonly decisionMaxTokens?: number;
+  readonly decisionEndpointUrl?: string;
 }

@@ -36,6 +36,7 @@ export function executeRecallRead(
     readonly roleId: string;
     readonly audienceId: string;
     readonly allowedVisibilities: readonly VisibilityPolicy[];
+    readonly strictPrivacyIsolation?: boolean;
   },
   req: RecallReadRequest,
   nowIso?: string,

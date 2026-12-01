@@ -56,6 +56,12 @@ function visibleChars(text: string): number {
   return Math.max(1, text.replace(/\s+/g, '').length);
 }
 
+export interface SemanticCompletenessResult {
+  readonly isComplete: boolean;
+  readonly score: number;
+  readonly recommendedExtraWaitMs: number;
+}
+
 export function computeQuietWindowMs(text: string, policy: DebouncePolicy): number {
   if (!policy.enabled) return 0;
   const minMs = Math.max(10, policy.minMs);
@@ -73,6 +79,23 @@ export function computeQuietWindowMs(text: string, policy: DebouncePolicy): numb
     quiet += 200;
   }
   return Math.round(Math.min(maxMs, Math.max(minMs, quiet)));
+}
+
+/**
+ * Combine heuristic quiet-window timing with a semantic completeness score from DecisionGate.
+ * Complete sentences seal faster (approaching `minMs`); incomplete fragments wait longer up to `maxMs`.
+ */
+export function computeSemanticQuietWindowMs(
+  text: string,
+  policy: DebouncePolicy,
+  semantic: SemanticCompletenessResult | null,
+): number {
+  const base = computeQuietWindowMs(text, policy);
+  if (!policy.enabled || !semantic) return base;
+  if (semantic.isComplete) {
+    return Math.round(Math.max(policy.minMs, Math.min(base, policy.minMs + 350)));
+  }
+  return Math.round(Math.min(policy.maxMs, Math.max(base, semantic.recommendedExtraWaitMs)));
 }
 
 interface PendingBucket {

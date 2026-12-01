@@ -23,7 +23,12 @@ export class IdentityBindingResolver {
     this.storage = storage;
   }
 
-  resolve(sessionId: string, hint?: EnvelopeSpeakerHint): ResolvedIdentity {
+  resolve(
+    sessionId: string,
+    hint?: EnvelopeSpeakerHint,
+    opts?: { readonly strictPrivacyIsolation?: boolean },
+  ): ResolvedIdentity {
+    const strictPrivacy = opts?.strictPrivacyIsolation !== false;
     const binding = this.storage.getSessionBinding(sessionId);
     if (binding !== null) {
       const aud = this.storage.connection.prepare(
@@ -51,8 +56,11 @@ export class IdentityBindingResolver {
         }
       }
 
-      const allowedVisibilities: VisibilityPolicy[] =
-        audKind === 'group'
+      const allowedVisibilities: VisibilityPolicy[] = !strictPrivacy
+        ? audKind === 'group' || audKind === 'private'
+          ? ['private_only', 'group_public', 'role_shared']
+          : [vis, 'private_only', 'group_public', 'role_shared']
+        : audKind === 'group'
           ? ['group_public']
           : audKind === 'private'
             ? ['private_only', 'role_shared']

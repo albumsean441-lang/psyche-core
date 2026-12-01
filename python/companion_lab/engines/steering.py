@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 from typing import Any
 
 from .recursive_obs import check_anti_manipulation, detect_exit_intent
+
+
+_HEAVY_TASK_USER_RE = re.compile(
+    r"(```|写(?:一段|个|一下)?代码|实现(?:一个|一下)?|重构|排查(?:报错|bug|问题)|"
+    r"架构设计|推导|数学证明|对比表|分析报告|单元测试|\bSQL\b|TypeScript|Python|Rust|"
+    r"traceback|stack\s*trace|算法复杂度|benchmark)",
+    re.I,
+)
 
 
 def _effective_weight(injections: int, hours_since_last: float | None, recovery_hours: float) -> float:
@@ -17,9 +26,27 @@ def _effective_weight(injections: int, hours_since_last: float | None, recovery_
     return (0.05 + 0.95 * recovery) * max(0.05, freq)
 
 
-def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default") -> dict[str, Any]:
+def steer_prompt(
+    payload: dict[str, Any],
+    *,
+    deterministic_seed: str = "default",
+    guardrail_mode: str | None = None,
+) -> dict[str, Any]:
+    raw_mode = payload.get("guardrailMode") or guardrail_mode or "compliant_guarded"
+    suspended = str(raw_mode) == "suspended_research"
     style = payload.get("recentStyleTelemetry") or {}
     window_size = int(style.get("windowSize", 0) or 0)
+    casual_window_size = (
+        int(style.get("casualWindowSize"))
+        if style.get("casualWindowSize") is not None
+        else window_size
+    )
+    technical_task_rate = float(style.get("technicalTaskRate", 0.0) or 0.0)
+    user_text = str(payload.get("userText", ""))
+    heavy_task_exempt = bool(
+        _HEAVY_TASK_USER_RE.search(user_text)
+        or (technical_task_rate >= 0.5 and casual_window_size < 3)
+    )
     quirk_rate = float(style.get("quirkRate", 0.0))
     target_quirk = float(style.get("targetQuirkRate", 0.38))
     question_rate = float(style.get("questionEndingRate", 0.0))
@@ -34,40 +61,41 @@ def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default"
     upper_th = max(target_quirk + 0.18, 0.58)
     lower_th = max(0.08, target_quirk - 0.10)
 
-    if quirk_state == "NEUTRAL" and quirk_rate > upper_th:
+    if not heavy_task_exempt and quirk_state == "NEUTRAL" and quirk_rate > upper_th:
         quirk_state = "SUPPRESS_QUIRK"
         quirk_transition = True
-    elif quirk_state == "SUPPRESS_QUIRK" and quirk_rate < lower_th:
+    elif not heavy_task_exempt and quirk_state == "SUPPRESS_QUIRK" and quirk_rate < lower_th:
         quirk_state = "NEUTRAL"
         quirk_transition = True
     else:
         quirk_transition = False
 
     directives: list[str] = []
-    if (jargon_rate is not None and float(jargon_rate) >= 0.15) or (
-        robotic_rate is not None and float(robotic_rate) >= 0.35
-    ):
-        directives.append(
-            "刚才几句有点端着、像在念说明书——这句换回熟朋友的大白话，先接住对方心情和话茬，别提规则、边界或算法。"
-        )
-    if quirk_state == "SUPPRESS_QUIRK" and quirk_transition:
-        directives.append("这几句语气词偏密了，这句稍微收一收口癖，说干脆点就好。")
-    elif (
-        quirk_state == "NEUTRAL"
-        and window_size >= 4
-        and quirk_rate < max(0.08, target_quirk - 0.20)
-    ):
-        directives.append("语气可以再松弛一点，顺带一两个日常语气词，别太板着脸。")
+    if not heavy_task_exempt:
+        if (jargon_rate is not None and float(jargon_rate) >= 0.15) or (
+            robotic_rate is not None and float(robotic_rate) >= 0.35
+        ):
+            directives.append(
+                "刚才几句有点端着、像在念说明书——这句换回熟朋友的大白话，先接住对方心情和话茬，别提规则、边界或算法。"
+            )
+        if quirk_state == "SUPPRESS_QUIRK" and quirk_transition:
+            directives.append("这几句语气词偏密了，这句稍微收一收口癖，说干脆点就好。")
+        elif (
+            quirk_state == "NEUTRAL"
+            and casual_window_size >= 4
+            and quirk_rate < max(0.08, target_quirk - 0.20)
+        ):
+            directives.append("语气可以再松弛一点，顺带一两个日常语气词，别太板着脸。")
 
-    if (phrase_reuse_rate is not None and float(phrase_reuse_rate) >= 0.28) or repeat_rate > 0.38:
-        directives.append("前几句有几个顺口词用重了，这轮换种说法和起手，别再套老句型。")
-    elif question_rate > 0.65:
-        directives.append("连续两轮都在反问啦，这句直接陪着聊完自然停住就好。")
+        if (phrase_reuse_rate is not None and float(phrase_reuse_rate) >= 0.28) or repeat_rate > 0.38:
+            directives.append("前几句有几个顺口词用重了，这轮换种说法和起手，别再套老句型。")
+        elif question_rate > 0.65:
+            directives.append("连续两轮都在反问啦，这句直接陪着聊完自然停住就好。")
 
-    # Seeded expression rule rotation (max 1 rule per emitted turn)
+    # Seeded expression rule rotation (max 1 rule per emitted turn; skipped on heavy coding/research turns)
     selected_rule_ids: list[str] = []
     candidates = list(payload.get("candidateExpressionRules") or [])
-    if candidates and len(directives) < 2:
+    if candidates and not heavy_task_exempt and len(directives) < 2:
         weights = [
             _effective_weight(
                 int(c.get("injections", 0)),
@@ -82,9 +110,8 @@ def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default"
         directives.append(str(picked["cueText"]))
         selected_rule_ids.append(str(picked["memId"]))
 
-    user_text = str(payload.get("userText", ""))
     exit_intent = detect_exit_intent(user_text)
-    if exit_intent:
+    if exit_intent and not suspended:
         directives.insert(
             0,
             "对方想先歇歇或暂别啦：痛快温柔地送一句顺心祝福，绝对不要委屈挽留。",
@@ -92,15 +119,15 @@ def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default"
 
     transparency_level = str(payload.get("transparencyLevel", "reactive_honest"))
     k_active = bool(payload.get("kActive", False))
-    if k_active and not exit_intent and transparency_level != "opaque":
+    if k_active and not exit_intent and transparency_level != "opaque" and not suspended:
         directives.append("对方在问刚才为啥没声或没记住啥，用大白话老实解释不确定就好，千万别用“核验/边界/后台”这类词。")
 
     scp_comp = float(payload.get("scpCompetitionIndex", 0.0))
     if bool(payload.get("isPlayfulTaskBanter", False)):
         directives.append("顺着对方的玩笑话和烦心点轻松接梗，别端架子也别当老师说教。")
-    elif scp_comp >= 0.35:
+    elif scp_comp >= 0.35 and not suspended:
         directives.append("群里气氛有点带刺，笑呵呵把挑衅绕过去就行，顺手聊聊具体事别跟人争高低。")
-    elif warmth_rate is not None and float(warmth_rate) < 0.28 and window_size >= 4:
+    elif not heavy_task_exempt and warmth_rate is not None and float(warmth_rate) < 0.28 and casual_window_size >= 4:
         directives.append("语气可以再暖一点、带点人情味，先体会一下对方这会儿累不累、烦不烦，再顺嘴搭话。")
 
     for ec in payload.get("activeEvolvedConstraints") or []:
@@ -109,8 +136,11 @@ def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default"
         if str(ec.get("targetLayer", "L3")) != "L3":
             continue
         ec_text = str(ec.get("constraintText", "")).strip()
-        if ec_text and not check_anti_manipulation(ec_text).get("violated") and ec_text not in directives:
-            directives.append(ec_text)
+        if not ec_text or ec_text in directives:
+            continue
+        if not suspended and check_anti_manipulation(ec_text).get("violated"):
+            continue
+        directives.append(ec_text)
 
     deduped: list[str] = []
     for d in directives:
@@ -120,10 +150,11 @@ def steer_prompt(payload: dict[str, Any], *, deterministic_seed: str = "default"
     emit = len(deduped) > 0
     return {
         "emitCue": emit,
-        "skipReason": None if emit else "in_deadband",
+        "skipReason": None if emit else ("heavy_task_exempt" if heavy_task_exempt else "in_deadband"),
         "cueDirectives": deduped[:2],
         "selectedRuleIds": selected_rule_ids,
         "exitIntentDetected": exit_intent,
+        "heavyTaskExempt": heavy_task_exempt,
         "antiManipulationAudit": check_anti_manipulation(" ".join(deduped[:2])),
         "stateShift": None,
         "nextControllerState": {

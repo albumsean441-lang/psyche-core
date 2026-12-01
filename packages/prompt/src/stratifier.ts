@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
-import type { CuePayload, L1TransportMode, RecallCard, StateShiftPayload } from '../../protocol/src/index.ts';
+import type {
+  CuePayload,
+  GuardrailMode,
+  L1TransportMode,
+  RecallCard,
+  StateShiftPayload,
+} from '../../protocol/src/index.ts';
 
 export interface L0Config {
   readonly personaRules: string;
@@ -74,6 +80,7 @@ export class SparseCueEmitter {
     readonly recallCards: readonly RecallCard[];
     readonly steeringDirectives: readonly string[];
     readonly exitIntentDetected: boolean;
+    readonly guardrailMode?: GuardrailMode;
   }): CuePayload {
     const newCards = params.recallCards.filter((card) => !this.surfaceHandles.has(card.handle));
     const recallLines: string[] = [];
@@ -83,6 +90,7 @@ export class SparseCueEmitter {
 
     const steeringLines = [...params.steeringDirectives];
     if (
+      params.guardrailMode !== 'suspended_research' &&
       params.exitIntentDetected &&
       !steeringLines.some((line) => line.includes('严禁') && line.includes('挽留'))
     ) {

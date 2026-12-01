@@ -1,8 +1,16 @@
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { FieldType, VisibilityPolicy, VolatileExperimentConfig } from '../../protocol/src/index.ts';
+import type {
+  DecisionBackendKind,
+  FieldType,
+  GuardrailMode,
+  ReasoningEffort,
+  VisibilityPolicy,
+  VolatileExperimentConfig,
+} from '../../protocol/src/index.ts';
 import { DEFAULT_DEBOUNCE_POLICY, type DebouncePolicy } from './debounce.ts';
+import { DEFAULT_DECISION_GATE_CONFIG, type DecisionGateConfig } from './decision-gate.ts';
 import { DEFAULT_FAST_GATE_CONFIG, type FastGateConfig } from './fast-gate.ts';
 
 export interface AutoBindScopeConfig {
@@ -46,6 +54,7 @@ export interface CompanionLabConfig {
     readonly autoCompileViaLlm?: boolean;
   };
   readonly experiment: VolatileExperimentConfig;
+  readonly decision?: Partial<DecisionGateConfig>;
   readonly debounce?: Partial<DebouncePolicy>;
   readonly fastGate?: Partial<FastGateConfig>;
 }
@@ -73,7 +82,17 @@ export function defaultCompanionLabConfig(dbPath: string): CompanionLabConfig {
       idleFoldMinutes: 15,
       sidecarBudgetMs: 250,
       evolutionMode: 'observe',
+      guardrailMode: 'suspended_research',
+      strictPrivacyIsolation: true,
+      reasoningEffort: 'high',
+      highThinkingMaxTokensFloor: 8192,
+      decisionBackend: 'dsh_llm',
+      decisionGroupThreshold: 0.55,
+      decisionDebounceThreshold: 0.65,
+      decisionMaxTokens: 48,
+      decisionEndpointUrl: '',
     },
+    decision: { ...DEFAULT_DECISION_GATE_CONFIG },
     debounce: { ...DEFAULT_DEBOUNCE_POLICY },
     fastGate: { ...DEFAULT_FAST_GATE_CONFIG },
   };
@@ -101,6 +120,7 @@ export function resolveCompanionLabConfig(raw: Record<string, unknown> | Compani
   const rawEmb = (input.embeddings && typeof input.embeddings === 'object' ? input.embeddings : {}) as Record<string, unknown>;
   const rawLlmRoute = (input.llmRoute && typeof input.llmRoute === 'object' ? input.llmRoute : {}) as Record<string, unknown>;
   const rawL0 = (input.l0Persona && typeof input.l0Persona === 'object' ? input.l0Persona : {}) as Record<string, unknown>;
+  const rawDecision = (input.decision && typeof input.decision === 'object' ? input.decision : {}) as Record<string, unknown>;
   const rawAutoBind =
     input.autoBindDefaultScope && typeof input.autoBindDefaultScope === 'object'
       ? (input.autoBindDefaultScope as Record<string, unknown>)
@@ -203,6 +223,96 @@ export function resolveCompanionLabConfig(raw: Record<string, unknown> | Compani
         input.evolutionMode ??
         rawEvolution.mode ??
         base.experiment.evolutionMode) as VolatileExperimentConfig['evolutionMode'],
+      guardrailMode: ((rawExp.guardrailMode ?? input.guardrailMode) === 'compliant_guarded'
+        ? 'compliant_guarded'
+        : (rawExp.guardrailMode ?? input.guardrailMode) === 'suspended_research'
+          ? 'suspended_research'
+          : base.experiment.guardrailMode) as GuardrailMode,
+      strictPrivacyIsolation:
+        rawExp.strictPrivacyIsolation !== undefined
+          ? Boolean(rawExp.strictPrivacyIsolation)
+          : input.strictPrivacyIsolation !== undefined
+            ? Boolean(input.strictPrivacyIsolation)
+            : Boolean(base.experiment.strictPrivacyIsolation ?? true),
+      reasoningEffort: (() => {
+        const rawEff = rawExp.reasoningEffort ?? input.reasoningEffort;
+        if (rawEff === null || rawEff === 'off' || rawEff === 'none') return null;
+        if (rawEff === 'low' || rawEff === 'medium' || rawEff === 'high' || rawEff === 'max') {
+          return rawEff as ReasoningEffort;
+        }
+        return base.experiment.reasoningEffort ?? 'high';
+      })(),
+      highThinkingMaxTokensFloor: Math.max(
+        1024,
+        Number(
+          rawExp.highThinkingMaxTokensFloor ??
+            input.highThinkingMaxTokensFloor ??
+            base.experiment.highThinkingMaxTokensFloor ??
+            8192,
+        ),
+      ),
+      decisionBackend: (() => {
+        const rawB = rawExp.decisionBackend ?? input.decisionBackend ?? rawDecision.backend;
+        if (
+          rawB === 'dsh_llm' ||
+          rawB === 'http_classifier' ||
+          rawB === 'local_onnx' ||
+          rawB === 'rule_only'
+        ) {
+          return rawB as DecisionBackendKind;
+        }
+        return base.experiment.decisionBackend ?? 'dsh_llm';
+      })(),
+      decisionGroupThreshold: Number(
+        rawExp.decisionGroupThreshold ??
+          input.decisionGroupThreshold ??
+          rawDecision.groupReplyThreshold ??
+          base.experiment.decisionGroupThreshold ??
+          0.55,
+      ),
+      decisionDebounceThreshold: Number(
+        rawExp.decisionDebounceThreshold ??
+          input.decisionDebounceThreshold ??
+          rawDecision.debounceCompleteThreshold ??
+          base.experiment.decisionDebounceThreshold ??
+          0.65,
+      ),
+      decisionMaxTokens: Math.max(
+        32,
+        Math.min(
+          64,
+          Number(
+            rawExp.decisionMaxTokens ??
+              input.decisionMaxTokens ??
+              rawDecision.maxTokens ??
+              base.experiment.decisionMaxTokens ??
+              48,
+          ),
+        ),
+      ),
+      decisionEndpointUrl: String(
+        rawExp.decisionEndpointUrl ??
+          input.decisionEndpointUrl ??
+          rawDecision.endpointUrl ??
+          base.experiment.decisionEndpointUrl ??
+          '',
+      ),
+    },
+    decision: {
+      ...DEFAULT_DECISION_GATE_CONFIG,
+      ...(input.decision && typeof input.decision === 'object' ? (input.decision as Partial<DecisionGateConfig>) : {}),
+      backend: (() => {
+        const rawB = rawExp.decisionBackend ?? input.decisionBackend ?? rawDecision.backend;
+        if (
+          rawB === 'dsh_llm' ||
+          rawB === 'http_classifier' ||
+          rawB === 'local_onnx' ||
+          rawB === 'rule_only'
+        ) {
+          return rawB as DecisionBackendKind;
+        }
+        return DEFAULT_DECISION_GATE_CONFIG.backend;
+      })(),
     },
     debounce: {
       ...DEFAULT_DEBOUNCE_POLICY,
@@ -248,6 +358,11 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
   const volatileNum = (def: number, min: number) => {
     const n = z.number().min(min).default(def);
     const loosed = typeof n.loose === 'function' ? n.loose() : n;
+    return volatileField(loosed);
+  };
+  const volatileBool = (def: boolean) => {
+    const b = z.boolean().default(def);
+    const loosed = typeof b.loose === 'function' ? b.loose() : b;
     return volatileField(loosed);
   };
 
@@ -296,6 +411,15 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
       autoCompileViaLlm: z.boolean().default(false),
     }),
     // Volatile top-level & nested experiment controls (hot-reloaded without restarting Cordis fiber)
+    guardrailMode: volatileUnion(['suspended_research', 'compliant_guarded'], 'suspended_research'),
+    strictPrivacyIsolation: volatileBool(true),
+    reasoningEffort: volatileUnion(['off', 'low', 'medium', 'high', 'max'], 'high'),
+    highThinkingMaxTokensFloor: volatileNum(8192, 1024),
+    decisionBackend: volatileUnion(['dsh_llm', 'http_classifier', 'local_onnx', 'rule_only'], 'dsh_llm'),
+    decisionGroupThreshold: volatileNum(0.55, 0),
+    decisionDebounceThreshold: volatileNum(0.65, 0),
+    decisionMaxTokens: volatileNum(48, 32),
+    decisionEndpointUrl: volatileField(looseStr('')),
     scpMode: volatileUnion(['off', 'scp_idiographic', 'scp_pooled_ablation'], 'scp_idiographic'),
     temporalMode: volatileUnion(['off', 'chronos_only', 'aion_only', 'chronos_aion_gated'], 'chronos_aion_gated'),
     transparencyLevel: volatileUnion(['opaque', 'reactive_honest', 'proactive_transparent'], 'reactive_honest'),
@@ -305,6 +429,15 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
     sidecarBudgetMs: volatileNum(250, 50),
     experiment: z
       .object({
+        guardrailMode: volatileUnion(['suspended_research', 'compliant_guarded'], 'suspended_research'),
+        strictPrivacyIsolation: volatileBool(true),
+        reasoningEffort: volatileUnion(['off', 'low', 'medium', 'high', 'max'], 'high'),
+        highThinkingMaxTokensFloor: volatileNum(8192, 1024),
+        decisionBackend: volatileUnion(['dsh_llm', 'http_classifier', 'local_onnx', 'rule_only'], 'dsh_llm'),
+        decisionGroupThreshold: volatileNum(0.55, 0),
+        decisionDebounceThreshold: volatileNum(0.65, 0),
+        decisionMaxTokens: volatileNum(48, 32),
+        decisionEndpointUrl: volatileField(looseStr('')),
         scpMode: volatileUnion(['off', 'scp_idiographic', 'scp_pooled_ablation'], 'scp_idiographic'),
         temporalMode: volatileUnion(['off', 'chronos_only', 'aion_only', 'chronos_aion_gated'], 'chronos_aion_gated'),
         transparencyLevel: volatileUnion(['opaque', 'reactive_honest', 'proactive_transparent'], 'reactive_honest'),
@@ -314,6 +447,19 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
         idleFoldMinutes: volatileNum(15, 1),
         sidecarBudgetMs: volatileNum(250, 50),
         evolutionMode: volatileUnion(['off', 'observe', 'auto'], 'observe'),
+      })
+      .default({}),
+    decision: z
+      .object({
+        enabled: volatileBool(true),
+        backend: volatileUnion(['dsh_llm', 'http_classifier', 'local_onnx', 'rule_only'], 'dsh_llm'),
+        groupReplyThreshold: volatileNum(0.55, 0),
+        debounceCompleteThreshold: volatileNum(0.65, 0),
+        maxTokens: volatileNum(48, 32),
+        timeoutMs: volatileNum(1200, 100),
+        endpointUrl: volatileField(looseStr('')),
+        apiKeyEnv: looseStr(''),
+        onnxModelPath: looseStr(''),
       })
       .default({}),
     debounce: z

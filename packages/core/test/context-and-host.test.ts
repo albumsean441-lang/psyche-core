@@ -259,8 +259,8 @@ describe('DSH Context Inspector, ctx.llm Bridge, .volatile() Config & Full Host 
     const dbPath = join(tmpDir, 'full-host.sqlite3');
     const listeners = new Map<string, (...args: any[]) => any>();
     let registeredSystemSection: { name: string; order: number; text: string | ((c: any) => string) } | null = null;
-    let registeredTool: any = null;
-    let registeredCommand: any = null;
+    const registeredTools = new Map<string, any>();
+    const registeredCommands = new Map<string, any>();
     let effectTeardown: (() => Promise<void> | void) | null = null;
 
     const fakeCtx: any = {
@@ -282,14 +282,14 @@ describe('DSH Context Inspector, ctx.llm Bridge, .volatile() Config & Full Host 
       },
       tools: {
         register(tool: any) {
-          registeredTool = tool;
-          return () => {};
+          registeredTools.set(tool.name, tool);
+          return () => registeredTools.delete(tool.name);
         },
       },
       commands: {
         register(cmd: any) {
-          registeredCommand = cmd;
-          return () => {};
+          registeredCommands.set(cmd.name, cmd);
+          return () => registeredCommands.delete(cmd.name);
         },
       },
       llm: {
@@ -417,22 +417,23 @@ describe('DSH Context Inspector, ctx.llm Bridge, .volatile() Config & Full Host 
       );
       assert.equal(step2Decision.messages.length, 1, 'step > 1 must not re-inject cues');
 
-      // Verify recall_read DSH tool execution & explicit error render
-      assert.ok(registeredTool !== null && registeredTool.name === 'recall_read');
-      const okToolOut = await registeredTool.execute(
+      // Verify recall_read & group_skip DSH tool registration + explicit error render
+      const recallTool = registeredTools.get('recall_read');
+      assert.ok(recallTool !== undefined && registeredTools.has('group_skip'));
+      const okToolOut = await recallTool.execute(
         { handle: newHandle },
         { agent: { id: 'sess_host_1' } },
       );
       assert.equal(okToolOut.found, true);
       assert.equal(okToolOut.handle, newHandle);
 
-      const errToolOut = await registeredTool.execute(
+      const errToolOut = await recallTool.execute(
         { handle: 'mem/nonexistent' },
         { agent: { id: 'sess_host_1' } },
       );
       assert.equal(errToolOut.found, false);
       assert.equal(errToolOut.errorCode, 'HANDLE_NOT_FOUND_OR_UNAUTHORIZED');
-      const renderedErr = registeredTool.output.render({ handle: 'mem/nonexistent' }, errToolOut);
+      const renderedErr = recallTool.output.render({ handle: 'mem/nonexistent' }, errToolOut);
       assert.ok(renderedErr[0].text.includes('HANDLE_NOT_FOUND_OR_UNAUTHORIZED'));
 
       // Run agent idle maintenance inside exclusive runMaintenance lock + flush + Python memory.consolidate
@@ -507,9 +508,10 @@ describe('DSH Context Inspector, ctx.llm Bridge, .volatile() Config & Full Host 
         'expected supersedes edge written by TS transaction',
       );
 
-      // Verify `/context` command outputs structured breakdown including Frozen L0 + Episode Digest + Compaction
-      assert.ok(registeredCommand !== null && registeredCommand.name === 'context');
-      const cmdRes = await registeredCommand.handler({ agent: fakeAgent });
+      // Verify `/context` & `/companion` commands output structured reports
+      const contextCmd = registeredCommands.get('context');
+      assert.ok(contextCmd !== undefined && registeredCommands.has('companion'));
+      const cmdRes = await contextCmd.handler({ agent: fakeAgent });
       assert.equal(cmdRes.kind, 'success');
       assert.ok(cmdRes.text.includes('System · Frozen L0 Prefix'));
       assert.ok(cmdRes.text.includes('Injected · Episode Digests'));

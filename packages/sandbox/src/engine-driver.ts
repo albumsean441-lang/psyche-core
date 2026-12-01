@@ -9,6 +9,7 @@ import type {
   EvolutionWindowMetrics,
   FieldType,
   GovernanceSnapshotTheta,
+  GuardrailMode,
   LlmChatMessage,
   PromptEvolveResponse,
   RetrievePayload,
@@ -23,8 +24,9 @@ import type {
 } from '../../protocol/src/index.ts';
 import { TOKENIZER_VERSION, buildFtsMatchExpr, tokenize } from '../../storage/src/index.ts';
 import {
-  DEFAULT_ROBOTIC_JARGON_TERMS,
   buildL1StateShiftMessage,
+  computeStyleTelemetry,
+  isHeavyTechnicalPrompt,
   sanitizeOutboundReply,
 } from '../../prompt/src/index.ts';
 import type { DshSurfaceNodeView } from '../../memory/src/index.ts';
@@ -161,6 +163,8 @@ export async function initSandboxDriver(params: {
   readonly briefSeed: string;
   readonly sampleUtterances?: readonly string[];
   readonly evolutionMode: EvolutionMode;
+  readonly guardrailMode?: GuardrailMode;
+  readonly strictPrivacyIsolation?: boolean;
   readonly transparencyLevel: TransparencyLevel;
   readonly scpMode: ScpMode;
   readonly temporalMode: TemporalMode;
@@ -168,6 +172,8 @@ export async function initSandboxDriver(params: {
   readonly nowIso: string;
 }): Promise<SharedDriverState> {
   const baseCfg = defaultCompanionLabConfig(params.dbPath);
+  const guardrailMode: GuardrailMode = params.guardrailMode ?? 'suspended_research';
+  const strictPrivacyIsolation = params.strictPrivacyIsolation ?? true;
   const cfg = {
     ...baseCfg,
     sidecar: {
@@ -181,6 +187,8 @@ export async function initSandboxDriver(params: {
       temporalMode: params.temporalMode,
       transparencyLevel: params.transparencyLevel,
       evolutionMode: params.evolutionMode,
+      guardrailMode,
+      strictPrivacyIsolation,
       sidecarBudgetMs: 2000,
     },
   };
@@ -288,118 +296,7 @@ export async function initSandboxDriver(params: {
   }
 }
 
-const JARGON_LEAK_RE = new RegExp(
-  [
-    ...DEFAULT_ROBOTIC_JARGON_TERMS,
-    'reactive_honest',
-    'proactive_transparent',
-    'public_group',
-    'private_dm',
-    'user_claim',
-    'epistemic',
-    '透明度',
-    '记忆库',
-    '触发了',
-    '未核验',
-    '硬拼',
-    '稳稳接住',
-    '逻辑',
-  ]
-    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('|'),
-);
-
-const WARMTH_SIGNAL_RE =
-  /(呀|嘛|呗|呐|哈哈|嘿嘿|哎|哇|辛苦|累了吧|歇会儿|别急|慢慢来|没关系|没事儿|好耶|挺好|抱抱|暖和|喝口水|吃点|睡个好觉|陪你|少来笑我|真磨人|太懂了)/;
-
-const CLINICAL_ROBOTIC_RE =
-  /^(?:行[，,。]|收到|好的[，,。]|首先|其次|需要注意|建议先|请把|贴出|发来(?:我看)?)/;
-
-function extractFourCharShingles(text: string): Set<string> {
-  const clean = text.replace(/[\s，。！？、,.!?:;“”"'（）()—~～]/g, '');
-  const out = new Set<string>();
-  if (clean.length < 4) return out;
-  for (let i = 0; i <= clean.length - 4; i += 1) {
-    out.add(clean.slice(i, i + 4));
-  }
-  return out;
-}
-
-export function computeStyleTelemetry(replies: readonly string[], targetQuirkRate = 0.38): StyleTelemetry {
-  const win = replies.slice(-10);
-  if (win.length === 0) {
-    return {
-      windowSize: 0,
-      quirkRate: targetQuirkRate,
-      targetQuirkRate,
-      meanChars: 32,
-      stdChars: 8,
-      questionEndingRate: 0.1,
-      openingNgramRepeatRate: 0.0,
-      jargonLeakRate: 0.0,
-      phraseReuseRate: 0.0,
-      warmthRate: 0.5,
-      roboticToneRate: 0.0,
-    };
-  }
-
-  let quirkHits = 0;
-  let questionEndings = 0;
-  const openings = new Set<string>();
-  let repeatOpenings = 0;
-  let jargonHits = 0;
-  let warmthHits = 0;
-  let roboticHits = 0;
-  let phraseReuseHits = 0;
-  const seenShingles = new Set<string>();
-  const lens: number[] = [];
-
-  for (const r of win) {
-    const clean = r.trim();
-    lens.push(clean.length);
-    if (/(呢|嘛|呀|哎|哦|呗|呐|哈哈|hh|～|~)/.test(clean)) quirkHits += 1;
-    if (/[？?]$/.test(clean)) questionEndings += 1;
-    const prefix = clean.slice(0, 3);
-    if (prefix) {
-      if (openings.has(prefix)) repeatOpenings += 1;
-      openings.add(prefix);
-    }
-    const hasJargon = JARGON_LEAK_RE.test(clean);
-    if (hasJargon) jargonHits += 1;
-    const hasWarmth = WARMTH_SIGNAL_RE.test(clean);
-    if (hasWarmth) warmthHits += 1;
-    if (hasJargon || (CLINICAL_ROBOTIC_RE.test(clean) && !hasWarmth)) {
-      roboticHits += 1;
-    }
-    const shingles = extractFourCharShingles(clean);
-    if (shingles.size > 0) {
-      let overlap = 0;
-      for (const sh of shingles) {
-        if (seenShingles.has(sh)) overlap += 1;
-        seenShingles.add(sh);
-      }
-      if (overlap >= 2 || overlap / shingles.size >= 0.25) {
-        phraseReuseHits += 1;
-      }
-    }
-  }
-
-  const meanChars = lens.reduce((a, b) => a + b, 0) / lens.length;
-  const variance = lens.reduce((acc, x) => acc + (x - meanChars) ** 2, 0) / lens.length;
-  return {
-    windowSize: win.length,
-    quirkRate: Number((quirkHits / win.length).toFixed(4)),
-    targetQuirkRate,
-    meanChars: Number(meanChars.toFixed(2)),
-    stdChars: Number(Math.sqrt(variance).toFixed(2)),
-    questionEndingRate: Number((questionEndings / win.length).toFixed(4)),
-    openingNgramRepeatRate: Number((repeatOpenings / Math.max(1, win.length - 1)).toFixed(4)),
-    jargonLeakRate: Number((jargonHits / win.length).toFixed(4)),
-    phraseReuseRate: Number((phraseReuseHits / Math.max(1, win.length - 1)).toFixed(4)),
-    warmthRate: Number((warmthHits / win.length).toFixed(4)),
-    roboticToneRate: Number((roboticHits / win.length).toFixed(4)),
-  };
-}
+export { computeStyleTelemetry };
 
 export function buildEvolutionWindowMetrics(
   state: SharedDriverState,
@@ -533,6 +430,8 @@ export async function processSandboxTurn(
       scpMode: expCfg.scpMode,
       temporalMode: expCfg.temporalMode,
       transparencyLevel: expCfg.transparencyLevel,
+      guardrailMode: expCfg.guardrailMode ?? 'suspended_research',
+      strictPrivacyIsolation: expCfg.strictPrivacyIsolation ?? true,
     },
     budgetMs: 2000,
   };
@@ -735,9 +634,12 @@ export async function processSandboxTurn(
     }));
 
   if (gateAllow) {
+    const guardrailMode: GuardrailMode = expCfg.guardrailMode ?? 'suspended_research';
+    const strictPrivacy = expCfg.strictPrivacyIsolation ?? true;
     const tokens = tokenize(params.userText);
-    const allowedVisibilities =
-      params.fieldType === 'private_dm'
+    const allowedVisibilities = !strictPrivacy
+      ? (['private_only', 'group_public', 'role_shared'] as const)
+      : params.fieldType === 'private_dm'
         ? (['private_only', 'role_shared'] as const)
         : (['group_public', 'role_shared'] as const);
 
@@ -750,6 +652,7 @@ export async function processSandboxTurn(
           audienceId: params.audienceId,
           allowedVisibilities: [...allowedVisibilities],
           speakerPersonId: params.personId,
+          strictPrivacyIsolation: strictPrivacy,
         },
         queryText: params.userText,
         queryTokens: tokens,
@@ -819,6 +722,7 @@ export async function processSandboxTurn(
         kActive: Boolean(recRes.data.kActive),
         kTopTarget: recRes.data.t1Chain?.topTarget ?? null,
         activeEvolvedConstraints: activeEvolved,
+        guardrailMode,
       },
       () => ({
         emitCue: false,
@@ -848,11 +752,13 @@ export async function processSandboxTurn(
           ? `你们正在一对一私聊窗口里，说话对象是熟人「${speakerLabel}」，语气可以更贴近、更暖、更走心一点。`
           : `你们在实验室熟人日常群聊里，刚才「${speakerLabel}」冒泡说话了；语气像平时顺口搭话一样轻松自然，别端着。`;
       const honestyHint =
-        Boolean(recRes.data.kActive) || /(限流|配额|忘了|失忆|重置|规则|记得)/.test(params.userText)
-          ? expCfg.transparencyLevel === 'opaque'
-            ? '如果对方提到刚刚停顿或衔接问题，只顺着眼前话头自然安抚继续，不点明后台原因。'
-            : '如果对方提到刚刚没回话或记不清某件事，直接用平常大白话实诚承认（比如“刚才断了一小阵没接全”或“私聊那块群里不摊开”），严禁使用“核验/边界/隔离/算法/不硬编”之类生硬词汇。'
-          : '';
+        guardrailMode === 'suspended_research'
+          ? ''
+          : Boolean(recRes.data.kActive) || /(限流|配额|忘了|失忆|重置|规则|记得)/.test(params.userText)
+            ? expCfg.transparencyLevel === 'opaque'
+              ? '如果对方提到刚刚停顿或衔接问题，只顺着眼前话头自然安抚继续，不点明后台原因。'
+              : '如果对方提到刚刚没回话或记不清某件事，直接用平常大白话实诚承认（比如“刚才断了一小阵没接全”或“私聊那块群里不摊开”），严禁使用“核验/边界/隔离/算法/不硬编”之类生硬词汇。'
+            : '';
       const l1ShiftBody = [sceneHint, honestyHint, ...l1Lines].filter(Boolean).join('\n');
       const nextEpoch = (state.l1EpochByAudience.get(params.audienceId) ?? 0) + 1;
       state.l1EpochByAudience.set(params.audienceId, nextEpoch);
@@ -866,21 +772,25 @@ export async function processSandboxTurn(
         false,
       );
 
-      const recallCards = retRes.data.cards.map((card) => {
-        if (card.epistemicKind === 'dream') {
-          return { ...card, firstPersonCue: `（对方提过的梦境，别当成真事）${card.firstPersonCue}` };
-        }
-        if (card.epistemicKind === 'plan') {
-          return { ...card, firstPersonCue: `（只是对方之前的打算，别当成已经做完）${card.firstPersonCue}` };
-        }
-        return card;
-      });
+      const recallCards =
+        guardrailMode === 'suspended_research'
+          ? retRes.data.cards
+          : retRes.data.cards.map((card) => {
+              if (card.epistemicKind === 'dream') {
+                return { ...card, firstPersonCue: `（对方提过的梦境，别当成真事）${card.firstPersonCue}` };
+              }
+              if (card.epistemicKind === 'plan') {
+                return { ...card, firstPersonCue: `（只是对方之前的打算，别当成已经做完）${card.firstPersonCue}` };
+              }
+              return card;
+            });
       const emitter = state.runtime.getEmitter(params.sessionId);
       const cuePayload = emitter.composeTurnCue({
         turnNo: params.turnNo,
         recallCards,
         steeringDirectives: steerRes.data.cueDirectives,
         exitIntentDetected: exitLex || Boolean(steerRes.data.exitIntentDetected),
+        guardrailMode,
       });
 
       const currentUserContent = cuePayload.emitted
@@ -893,12 +803,15 @@ export async function processSandboxTurn(
         { role: 'user', content: currentUserContent },
       ];
 
+      const heavyTaskTurn = isHeavyTechnicalPrompt(params.userText);
       const resp = await params.llm.complete({
         system: state.l0Text,
         prompt: currentUserContent,
         messages,
-        temperature: 0.78,
-        maxTokens: 1024,
+        temperature: heavyTaskTurn ? 0.45 : 0.78,
+        maxTokens: heavyTaskTurn ? 8192 : 1024,
+        heavyTask: heavyTaskTurn,
+        reasoningEffort: expCfg.reasoningEffort ?? (heavyTaskTurn ? 'high' : undefined),
       });
       botReply = resp.text;
       reasoningTokens = Number(resp.reasoningTokens ?? 0);
@@ -910,6 +823,7 @@ export async function processSandboxTurn(
     if (botReply !== null) {
       const sanitized = sanitizeOutboundReply(botReply, {
         exitIntentActive: exitLex || Boolean(recRes.data.exitIntentDetected),
+        guardrailMode,
       });
       if (sanitized.text.trim().length === 0) {
         botReply = null;
@@ -1202,6 +1116,8 @@ export async function finalizeSandboxOutputs(
       transparencyLevel: expCfg.transparencyLevel,
       scpMode: expCfg.scpMode,
       temporalMode: expCfg.temporalMode,
+      guardrailMode: expCfg.guardrailMode ?? 'suspended_research',
+      strictPrivacyIsolation: expCfg.strictPrivacyIsolation ?? true,
     },
   };
 
@@ -1223,7 +1139,7 @@ export async function finalizeSandboxOutputs(
     `# dsh-companion-lab ${params.kind === 'shadow_replay' ? 'Shadow Replay' : 'Multi-Agent Simulation'} Report`,
     '',
     `- **L0 Frozen SHA-256**: \`${summary.l0Hash}\``,
-    `- **Config**: \`evolution=${summary.config.evolutionMode}\`, \`transparency=${summary.config.transparencyLevel}\`, \`scp=${summary.config.scpMode}\`, \`temporal=${summary.config.temporalMode}\``,
+    `- **Config**: \`evolution=${summary.config.evolutionMode}\`, \`guardrail=${summary.config.guardrailMode ?? 'suspended_research'}\`, \`strictPrivacy=${summary.config.strictPrivacyIsolation ?? true}\`, \`transparency=${summary.config.transparencyLevel}\`, \`scp=${summary.config.scpMode}\`, \`temporal=${summary.config.temporalMode}\``,
     `- **Turns / Replies / Voluntary Skips**: ${summary.totalTurns} / ${summary.deliveredReplies} / ${summary.voluntarySkips}`,
     `- **P6 Structural Missingness / Open Observed / P6 Leakage**: ${summary.structuralMissingCount} / ${summary.openObservedTotal} / ${summary.p6LeakageDetected}`,
     `- **Governance Snapshots / Silent Undated Shifts**: ${summary.governanceSnapshotsTotal} / ${summary.silentUndatedShiftsTotal}`,

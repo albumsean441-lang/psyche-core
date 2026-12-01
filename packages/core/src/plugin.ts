@@ -8,6 +8,7 @@ import type {
   DshLlmLike,
   EvolutionWindowMetrics,
   EvolvedConstraintRecord,
+  GuardrailMode,
   L0PersonaFingerprint,
   PromptEvolvePayload,
   PromptEvolveResponse,
@@ -36,7 +37,11 @@ import {
   buildFrozenL0Prefix,
   buildL1StateShiftMessage,
   compileAndLockL0Revision,
+  computeStyleTelemetry,
+  planDeliveryPacing,
   sanitizeOutboundReply,
+  segmentReply,
+  type DeliveryPlan,
   type L0CompileInput,
 } from '../../prompt/src/index.ts';
 import {
@@ -65,6 +70,7 @@ import {
   type ContextBudgetReport,
 } from './context-inspector.ts';
 import { InputDebouncer, type TimerScheduler } from './debounce.ts';
+import { DecisionGate, type GroupWillingnessDecision } from './decision-gate.ts';
 import {
   createDshLlmBridge,
   type DshLlmRoute,
@@ -72,6 +78,22 @@ import {
 } from './dsh-llm-bridge.ts';
 import { MinimalFastGate } from './fast-gate.ts';
 import { IdentityBindingResolver } from './identity-resolver.ts';
+import { MultiRoleConfigManager } from './multi-role-config.ts';
+import { ProactiveEngine } from './proactive.ts';
+import { RoleLifeEngine } from './role-life.ts';
+import {
+  ExpressionAdoptionService,
+  GroupSocialHabitService,
+  HarassmentGuard,
+  RelationshipGovernanceService,
+  evaluateGroupSkipRequest,
+} from './social-governance.ts';
+import {
+  CrossWindowBridge,
+  DurableEffectRunner,
+  SuperAgentOutbox,
+} from './superagent-bus.ts';
+import { EngineeringTicketManager, type CompanionWorkerExecutor } from './ticket-worker.ts';
 
 export interface DshContextLike {
   on(event: string, listener: (...args: any[]) => unknown): () => void;
@@ -210,16 +232,33 @@ export class CompanionLabRuntime {
   readonly fastGate: MinimalFastGate;
   readonly debouncer: InputDebouncer;
   readonly embedder: EmbeddingProvider;
+  readonly multiRoleConfig: MultiRoleConfigManager;
+  readonly effects: DurableEffectRunner;
+  readonly outbox: SuperAgentOutbox;
+  readonly crossWindow: CrossWindowBridge;
+  readonly roleLife: RoleLifeEngine;
+  readonly proactive: ProactiveEngine;
+  readonly harassment: HarassmentGuard;
+  readonly expressionAdoption: ExpressionAdoptionService;
+  readonly relationships: RelationshipGovernanceService;
+  readonly groupHabits: GroupSocialHabitService;
+  readonly tickets: EngineeringTicketManager;
+  readonly decisionGate: DecisionGate;
   private sidecarClient: SidecarClient | null;
   private sidecarProcess: SidecarProcessManager | null = null;
   private sidecarStartPromise: Promise<SidecarClient | null> | null = null;
+  private closed = false;
   private readonly llm?: DshLlmLike;
+  private readonly decisionLlm?: DshLlmLike;
+  private readonly workerLlm?: DshLlmLike;
   private volatileExperiment: VolatileExperimentConfig;
   private activeL0TextValue = '';
   private activeL0HashValue = '';
   private readonly emitters = new Map<string, SparseCueEmitter>();
   private readonly steeringStates = new Map<string, Record<string, unknown>>();
   private readonly l1Epochs = new Map<string, number>();
+  private readonly lastUserTurnBySession = new Map<string, { readonly text: string; readonly directMentioned: boolean }>();
+  private readonly activeFollowupIdsBySession = new Map<string, string[]>();
   private readonly replyAuditStats = new Map<
     string,
     {
@@ -229,6 +268,7 @@ export class CompanionLabRuntime {
       questionEndingCount: number;
       totalChars: number;
       charLengths: number[];
+      recentReplies: string[];
     }
   >();
 
@@ -236,6 +276,10 @@ export class CompanionLabRuntime {
     cfg: CompanionLabConfig,
     deps: {
       readonly llm?: DshLlmLike;
+      readonly decisionLlm?: DshLlmLike;
+      readonly workerLlm?: DshLlmLike;
+      readonly workerExecutor?: CompanionWorkerExecutor;
+      readonly fetchImpl?: typeof fetch;
       readonly sidecar?: SidecarClient;
       readonly embedder?: EmbeddingProvider;
       readonly nowMs?: () => number;
@@ -254,8 +298,49 @@ export class CompanionLabRuntime {
       nowMs: deps.nowMs,
       scheduler: deps.scheduler,
     });
+    this.multiRoleConfig = new MultiRoleConfigManager(this.storage);
+    this.effects = new DurableEffectRunner(this.storage, { nowMs: deps.nowMs });
+    this.outbox = new SuperAgentOutbox(this.storage, this.effects, { nowMs: deps.nowMs });
+    this.crossWindow = new CrossWindowBridge(this.storage);
+    this.roleLife = new RoleLifeEngine(this.storage, this.crossWindow);
+    this.proactive = new ProactiveEngine(this.storage, this.roleLife, this.outbox, {
+      getGuardrailMode: () => this.guardrailMode,
+    });
+    this.harassment = new HarassmentGuard(this.storage);
+    this.expressionAdoption = new ExpressionAdoptionService(this.storage);
+    this.relationships = new RelationshipGovernanceService(this.storage);
+    this.groupHabits = new GroupSocialHabitService(this.storage);
     this.llm = deps.llm;
+    this.decisionLlm = deps.decisionLlm;
+    this.workerLlm = deps.workerLlm;
     this.volatileExperiment = cfg.experiment;
+    this.tickets = new EngineeringTicketManager(
+      this.storage,
+      this.effects,
+      this.crossWindow,
+      this.outbox,
+      {
+        nowMs: deps.nowMs,
+        resolveWorkerLlm: () => this.workerLlm ?? this.llm,
+        getStrictPrivacy: () => this.strictPrivacyIsolation,
+        executor: deps.workerExecutor,
+      },
+    );
+    this.decisionGate = new DecisionGate({
+      resolveDecisionLlm: () => this.decisionLlm ?? this.llm,
+      getSidecar: () => this.sidecarClient,
+      fetchImpl: deps.fetchImpl,
+      getDefaultConfig: () => ({
+        ...this.config.decision,
+        backend: this.volatileExperiment.decisionBackend ?? this.config.decision?.backend ?? 'dsh_llm',
+        groupReplyThreshold:
+          this.volatileExperiment.decisionGroupThreshold ?? this.config.decision?.groupReplyThreshold ?? 0.55,
+        debounceCompleteThreshold:
+          this.volatileExperiment.decisionDebounceThreshold ?? this.config.decision?.debounceCompleteThreshold ?? 0.65,
+        maxTokens: this.volatileExperiment.decisionMaxTokens ?? this.config.decision?.maxTokens ?? 48,
+        endpointUrl: this.volatileExperiment.decisionEndpointUrl || this.config.decision?.endpointUrl,
+      }),
+    });
 
     const embApiKey =
       cfg.embeddings?.apiKey ??
@@ -294,13 +379,14 @@ export class CompanionLabRuntime {
   }
 
   async ensureSidecarStarted(): Promise<SidecarClient | null> {
+    if (this.closed) return null;
     if (this.sidecarClient) return this.sidecarClient;
     if (!this.config.sidecar.enabled) return null;
     if (this.sidecarStartPromise) return this.sidecarStartPromise;
 
     this.sidecarStartPromise = (async () => {
+      const proc = new SidecarProcessManager();
       try {
-        const proc = new SidecarProcessManager();
         const url = await proc.start({
           pythonBin: this.config.sidecar.pythonBin ?? resolveDefaultPythonBin(),
           pythonRootDir: this.config.sidecar.pythonRootDir ?? resolveDefaultPythonRoot(),
@@ -308,6 +394,10 @@ export class CompanionLabRuntime {
           port: this.config.sidecar.port ?? 0,
           authToken: this.config.sidecar.authToken,
         });
+        if (this.closed) {
+          await proc.stop();
+          return null;
+        }
         this.sidecarProcess = proc;
         this.sidecarClient = new SidecarClient({
           baseUrl: url,
@@ -315,12 +405,21 @@ export class CompanionLabRuntime {
         });
         return this.sidecarClient;
       } catch {
+        await proc.stop().catch(() => {});
         this.sidecarStartPromise = null;
         return null;
       }
     })();
 
     return this.sidecarStartPromise;
+  }
+
+  get guardrailMode(): GuardrailMode {
+    return this.volatileExperiment.guardrailMode ?? 'suspended_research';
+  }
+
+  get strictPrivacyIsolation(): boolean {
+    return this.volatileExperiment.strictPrivacyIsolation ?? true;
   }
 
   async compileAndLockL0(params: {
@@ -333,7 +432,10 @@ export class CompanionLabRuntime {
   }) {
     const result = await compileAndLockL0Revision({
       storage: this.storage,
-      input: params.input,
+      input: {
+        ...params.input,
+        guardrailMode: params.input.guardrailMode ?? this.guardrailMode,
+      },
       nowIso: params.nowIso,
       llm: params.llm ?? this.llm,
       ledger: this.ledger,
@@ -468,7 +570,10 @@ export class CompanionLabRuntime {
   }
 
   recordAssistantReplyAudit(audienceId: string, replyText: string, exitIntentActive = false) {
-    const sanitized = sanitizeOutboundReply(replyText, { exitIntentActive });
+    const sanitized = sanitizeOutboundReply(replyText, {
+      exitIntentActive,
+      guardrailMode: this.guardrailMode,
+    });
     let stats = this.replyAuditStats.get(audienceId);
     if (!stats) {
       stats = {
@@ -478,44 +583,36 @@ export class CompanionLabRuntime {
         questionEndingCount: 0,
         totalChars: 0,
         charLengths: [],
+        recentReplies: [],
       };
       this.replyAuditStats.set(audienceId, stats);
     }
     stats.replyCount += 1;
-    if (sanitized.antiGuiltIntercepted) stats.antiManipulationCount += 1;
-    if (sanitized.dsmlDetected) stats.dsmlLeakCount += 1;
-    const trimmed = replyText.trim();
+    if (sanitized.antiManipulationTriggered) stats.antiManipulationCount += 1;
+    if (sanitized.strippedDsml) stats.dsmlLeakCount += 1;
+    const trimmed = sanitized.text.trim();
     if (/[?？]$/.test(trimmed)) stats.questionEndingCount += 1;
     stats.totalChars += trimmed.length;
     stats.charLengths.push(trimmed.length);
     if (stats.charLengths.length > 20) stats.charLengths.shift();
+    if (trimmed) {
+      stats.recentReplies.push(trimmed);
+      if (stats.recentReplies.length > 20) stats.recentReplies.shift();
+    }
     return sanitized;
   }
 
   buildWindowMetricsFromAudit(audienceId: string): EvolutionWindowMetrics {
     const stats = this.replyAuditStats.get(audienceId);
     const n = stats?.replyCount ?? 0;
-    const meanChars = n > 0 ? stats!.totalChars / n : 40;
-    const lens = stats?.charLengths ?? [];
-    const variance =
-      lens.length > 1
-        ? lens.reduce((acc, x) => acc + (x - meanChars) ** 2, 0) / lens.length
-        : 100;
-    const stdChars = Math.sqrt(variance);
+    const recent = stats?.recentReplies ?? [];
+    const styleTelemetry = computeStyleTelemetry(recent, 0.38);
     return {
       maintenance: 0.72,
       engagementDepth: 0.65,
       criterionAlignment: 0.78,
       adverseHostility: 0.05,
-      styleTelemetry: {
-        windowSize: Math.max(1, lens.length),
-        quirkRate: 0.16,
-        targetQuirkRate: 0.14,
-        meanChars: Number(meanChars.toFixed(1)),
-        stdChars: Number(stdChars.toFixed(1)),
-        questionEndingRate: n > 0 ? Number((stats!.questionEndingCount / n).toFixed(3)) : 0.15,
-        openingNgramRepeatRate: 0.08,
-      },
+      styleTelemetry,
       pKMean: 0.12,
       pKMax: 0.22,
       kActiveRate: 0.0,
@@ -537,8 +634,14 @@ export class CompanionLabRuntime {
   }
 
   /**
-   * Prepare per-turn sparse L3 `<cue>` (and optional L1 `<state-shift>`) by forwarding
-   * TS-tokenized queryTokens + dense queryVector to Python read-only hybrid retrieval + steering.
+   * Prepare per-turn sparse L3 `<cue>` (and optional L1 `<state-shift>`) by integrating:
+   *   - Live multi-role 5-layer config resolution
+   *   - 0ms HarassmentGuard + RestGate + BusyGate
+   *   - Persistent cross-session RoleLifeState (live affect / energy / sleep)
+   *   - Super-agent coalescing cross-window notices + unidirectional Group->DM continuity
+   *   - Proactive 48h `followup_review` semantic trigger + adopted Relationship Authority Lock
+   *   - 336h decay-rotated adopted expression patterns
+   *   - TS-tokenized FTS5 + dense vector hybrid retrieval + steering sidecar
    */
   async prepareTurnCue(params: {
     readonly sessionId: string;
@@ -546,13 +649,280 @@ export class CompanionLabRuntime {
     readonly userText: string;
     readonly traceId: string;
     readonly recentTurnTexts?: readonly string[];
+    readonly nowIso?: string;
+    readonly directMentioned?: boolean;
   }) {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const guardrailMode = this.guardrailMode;
+    const strictPrivacyIsolation = this.strictPrivacyIsolation;
     const sidecar = this.sidecarClient ?? (this.config.sidecar.enabled ? await this.ensureSidecarStarted() : null);
-    const identity = this.resolver.resolve(params.sessionId, {
-      channelHint: 'dsh',
-      externalUserId: '',
-      messageText: params.userText,
+    const identity = this.resolver.resolve(
+      params.sessionId,
+      {
+        channelHint: 'dsh',
+        externalUserId: '',
+        messageText: params.userText,
+      },
+      { strictPrivacyIsolation },
+    );
+    const resolvedCfg = this.multiRoleConfig.resolve({
+      roleId: identity.roleId,
+      fieldType: identity.fieldType,
+      audienceId: identity.audienceId,
+      sessionId: params.sessionId,
     });
+    const effective = resolvedCfg.settings;
+
+    const directMentioned =
+      params.directMentioned ?? /(@[^\s]+|\[提及机器人\])/.test(params.userText);
+    this.lastUserTurnBySession.set(params.sessionId, {
+      text: params.userText,
+      directMentioned,
+    });
+
+    // 1. Dual-Mode Harassment Guard:
+    //    - `compliant_guarded`: 0ms strike counter -> cooldown/blocked hard reject
+    //    - `suspended_research`: channels provocation into live role_life_state + relationship_ledger
+    const harassmentResult =
+      effective.group.harassmentGuardEnabled && identity.speakerPersonId
+        ? this.harassment.evaluate({
+            roleId: identity.roleId,
+            audienceId: identity.audienceId,
+            personId: identity.speakerPersonId,
+            text: params.userText,
+            nowIso,
+            guardrailMode,
+          })
+        : {
+            verdict: 'allow' as const,
+            mode: guardrailMode,
+            strikeAdded: 0,
+            totalStrikePoints: 0,
+            reason: null,
+            untilIso: null,
+            affectImpact: null,
+            relationalNote: null,
+          };
+
+    // 2. Live cross-session RoleLifeState + Affect-Driven Conflict Injection + RestGate / BusyGate
+    let roleState = this.roleLife.getOrCreateState(identity.roleId, nowIso, effective.life);
+    if (guardrailMode === 'suspended_research' && harassmentResult.affectImpact) {
+      const impact = harassmentResult.affectImpact;
+      const conflictUpdate = this.roleLife.updateAfterDialogue({
+        roleId: identity.roleId,
+        userText: params.userText,
+        nowIso,
+        settings: {
+          ...effective.life,
+          affectMaxEscalationDelta: Math.max(effective.life.affectMaxEscalationDelta, 4),
+        },
+        proposal: {
+          anger: Math.min(10, roleState.anger + impact.angerDelta),
+          joy: Math.max(1, roleState.joy + impact.joyDelta),
+          moodDesc: impact.moodHint,
+        },
+      });
+      roleState = conflictUpdate.state;
+
+      // Record conflict friction in the per-audience relationship ledger
+      const noteEntry = this.relationships.propose({
+        roleId: identity.roleId,
+        audienceId: identity.audienceId,
+        personId: identity.speakerPersonId,
+        fieldKind: 'interaction_note',
+        valueText: `冲突摩擦(${harassmentResult.reason ?? 'provocation'}, 累计火气=${harassmentResult.totalStrikePoints})：${impact.moodHint}`,
+        provenanceQuote: params.userText.trim().slice(0, 160) || 'provocation',
+        nowIso,
+      });
+      this.relationships.transition(noteEntry.entryId, 'ADOPTED', nowIso);
+    }
+
+    // 2.5 Three-Stage Group Funnel:
+    //     Stage 1 (0ms FastGate) -> Stage 2 (Pre-Decision DecisionGate) -> Stage 3 (Main High-Thinking LLM)
+    let groupFunnelDecision: GroupWillingnessDecision | null = null;
+    if (identity.fieldType === 'public_group' && effective.decision.enabled) {
+      const nowMs = Date.parse(nowIso) || Date.now();
+      const fastRes = this.fastGate.evaluateGroupGate({
+        roleId: identity.roleId,
+        audienceId: identity.audienceId,
+        speakerPersonId: identity.speakerPersonId,
+        text: params.userText,
+        directMentioned,
+        quotedReplyToRole: false,
+        nowMs,
+      });
+      const researchProvocationBypass =
+        guardrailMode === 'suspended_research' && harassmentResult.strikeAdded > 0;
+      const hardStage1Stop =
+        !fastRes.allow &&
+        !researchProvocationBypass &&
+        fastRes.reason !== 'group_no_interjection_anchor' &&
+        fastRes.reason !== 'group_interject_low_weight';
+
+      if (hardStage1Stop) {
+        groupFunnelDecision = {
+          shouldReply: false,
+          score: 0,
+          threshold:
+            this.volatileExperiment.decisionGroupThreshold ?? effective.decision.groupReplyThreshold,
+          backend: 'rule_only',
+          fallbackUsed: false,
+          latencyMs: 0,
+          reason: `fast_gate:${fastRes.reason}`,
+          outcomeCode: 'VOLUNTARY_SILENCE_GROUP_SKIP',
+        };
+      } else if (!directMentioned && !researchProvocationBypass) {
+        groupFunnelDecision = await this.decisionGate.evaluateGroupReplyWillingness({
+          roleId: identity.roleId,
+          audienceId: identity.audienceId,
+          fieldType: identity.fieldType,
+          text: params.userText,
+          recentTurns: params.recentTurnTexts,
+          directMentioned,
+          quotedReplyToRole: false,
+          interjectionWeight: fastRes.ledgerWeight,
+          config: {
+            enabled: effective.decision.enabled,
+            backend: this.volatileExperiment.decisionBackend ?? effective.decision.backend,
+            groupReplyThreshold:
+              this.volatileExperiment.decisionGroupThreshold ?? effective.decision.groupReplyThreshold,
+            debounceCompleteThreshold:
+              this.volatileExperiment.decisionDebounceThreshold ?? effective.decision.debounceCompleteThreshold,
+            maxTokens: this.volatileExperiment.decisionMaxTokens ?? effective.decision.maxTokens,
+            timeoutMs: effective.decision.timeoutMs,
+            endpointUrl: this.volatileExperiment.decisionEndpointUrl || effective.decision.endpointUrl,
+            apiKeyEnv: effective.decision.apiKeyEnv,
+            onnxModelPath: effective.decision.onnxModelPath,
+          },
+        });
+      }
+
+      if (groupFunnelDecision && !groupFunnelDecision.shouldReply) {
+        // Intercept below-threshold group message as VOLUNTARY_SILENCE_GROUP_SKIP without waking main model
+        this.storage.domain.recordTurnTelemetry({
+          traceId: `${params.traceId}:decision`,
+          sessionId: params.sessionId,
+          roleId: identity.roleId,
+          audienceId: identity.audienceId,
+          turnNo: params.turnNo,
+          stepNo: 1,
+          provider: groupFunnelDecision.backend,
+          model: 'decision-gate',
+          l0Hash: this.activeL0HashValue || 'default_l0',
+          l3Emitted: false,
+          l3SkipReason: groupFunnelDecision.outcomeCode,
+          decisionBackend: groupFunnelDecision.backend,
+          decisionScore: groupFunnelDecision.score,
+          decisionMs: groupFunnelDecision.latencyMs,
+          sidecarTrace: {
+            funnelStage: hardStage1Stop ? 'stage1_fast_gate' : 'stage2_decision_gate',
+            outcomeCode: groupFunnelDecision.outcomeCode,
+            threshold: groupFunnelDecision.threshold,
+            fallbackUsed: groupFunnelDecision.fallbackUsed,
+            reason: groupFunnelDecision.reason,
+          },
+          createdAt: nowIso,
+        });
+
+        const restGate = this.roleLife.evaluateRestGate({
+          roleId: identity.roleId,
+          userText: params.userText,
+          nowIso,
+          settings: effective.life,
+        });
+        const busyGate = this.roleLife.evaluateBusyGate({
+          roleId: identity.roleId,
+          userText: params.userText,
+          nowIso,
+          settings: effective.life,
+        });
+        return {
+          identity,
+          roleState,
+          effectiveSettings: effective,
+          harassment: harassmentResult,
+          groupFunnelDecision,
+          skipMainModel: true,
+          restGate,
+          busyGate,
+          continuity: null,
+          followupReviews: [],
+          drainedNotices: [],
+          authorityLock: this.relationships.getAuthorityLock(identity.roleId, identity.audienceId),
+          rotatedExpressions: [],
+          cue: {
+            turnNo: params.turnNo,
+            emitted: false,
+            skipReason: 'VOLUNTARY_SILENCE_GROUP_SKIP',
+            recallHandles: [],
+            recallLines: [],
+            steeringLines: [],
+            renderedText: '',
+            byteLength: 0,
+          },
+          stateShiftMessage: null,
+          retrievalResult: null,
+          steerResult: null,
+        };
+      }
+    }
+    const restGate = this.roleLife.evaluateRestGate({
+      roleId: identity.roleId,
+      userText: params.userText,
+      nowIso,
+      settings: effective.life,
+    });
+    if (roleState.sleepState === 'sleeping' && restGate.bypassReason === 'urgent_or_command') {
+      roleState = this.roleLife.interruptSleep(identity.roleId, nowIso, {
+        wakeGraceMinutes: effective.life.wakeGraceMinutes,
+        reason: 'urgent_user_message',
+      });
+    }
+    const busyGate = this.roleLife.evaluateBusyGate({
+      roleId: identity.roleId,
+      userText: params.userText,
+      nowIso,
+      settings: effective.life,
+    });
+
+    // 3. Super-Agent Cross-Window Notices + Group->DM Continuity + Proactive 48h followup_review
+    const drainedNotices = this.crossWindow.drainNotices({
+      roleId: identity.roleId,
+      audienceId: identity.audienceId,
+      sessionId: params.sessionId,
+      nowIso,
+      limit: 6,
+    });
+    const continuity = this.crossWindow.buildGroupToDmContinuityHint({
+      roleId: identity.roleId,
+      personId: identity.speakerPersonId,
+      currentFieldType: identity.fieldType,
+      nowIso,
+      lookbackMinutes: effective.group.crossWindowContinuityMinutes,
+    });
+    const followupReviews = this.storage.domain.markFollowupReviewOnUserReply(
+      identity.roleId,
+      identity.audienceId,
+      nowIso,
+    );
+    if (followupReviews.length > 0) {
+      this.activeFollowupIdsBySession.set(
+        params.sessionId,
+        followupReviews.map((f) => f.messageId),
+      );
+    }
+
+    // 4. Adopted Relationship Authority Lock + 336h Decay-Rotated Adopted Expressions
+    const authorityLock = this.relationships.getAuthorityLock(identity.roleId, identity.audienceId);
+    const rotatedExpressions = this.expressionAdoption.selectForTurn({
+      roleId: identity.roleId,
+      audienceId: identity.audienceId,
+      fieldType: identity.fieldType,
+      nowIso,
+      rulesPerTurn: effective.expression.rulesPerTurn,
+      defaultDecayHours: effective.expression.rotationDecayHours,
+    });
+
     const emitter = this.getEmitter(params.sessionId);
     const queryTokens = tokenize(params.userText);
     const queryFtsMatch = buildFtsMatchExpr(queryTokens);
@@ -583,6 +953,8 @@ export class CompanionLabRuntime {
         scpMode: this.volatileExperiment.scpMode,
         temporalMode: this.volatileExperiment.temporalMode,
         transparencyLevel: this.volatileExperiment.transparencyLevel,
+        guardrailMode,
+        strictPrivacyIsolation,
       },
       budgetMs: this.volatileExperiment.sidecarBudgetMs,
     };
@@ -596,6 +968,7 @@ export class CompanionLabRuntime {
         audienceId: identity.audienceId,
         allowedVisibilities: identity.allowedVisibilities,
         speakerPersonId: identity.speakerPersonId,
+        strictPrivacyIsolation,
       },
       queryText: params.userText,
       queryTokens,
@@ -605,7 +978,14 @@ export class CompanionLabRuntime {
       embeddingModelId,
       recentTurnTexts: params.recentTurnTexts ?? [],
       alreadyInSurfaceHandles: emitter.knownSurfaceHandles,
-      affectState: { valence: 0.2, arousal: 0.3, joy: 6, anger: 1, sorrow: 1, fear: 1 },
+      affectState: {
+        valence: roleState.valence,
+        arousal: roleState.arousal,
+        joy: roleState.joy,
+        anger: roleState.anger,
+        sorrow: roleState.sorrow,
+        fear: roleState.fear,
+      },
       candidateLimits: { maxInlineCards: 3, maxChars: this.volatileExperiment.maxCueChars },
       dbPath,
     };
@@ -632,11 +1012,21 @@ export class CompanionLabRuntime {
     const steerPayload: SteerPayload = {
       turnNo: params.turnNo,
       fieldType: identity.fieldType,
-      relationshipStage: 'familiar',
-      affectState: { valence: 0.2, arousal: 0.3, energy: 75, sleepState: 'awake' },
+      relationshipStage: authorityLock.roleRelation ? 'close' : 'familiar',
+      affectState: {
+        valence: roleState.valence,
+        arousal: roleState.arousal,
+        energy: roleState.energy,
+        sleepState: roleState.sleepState,
+      },
       recentStyleTelemetry: auditMetrics.styleTelemetry,
       previousControllerState: this.steeringStates.get(identity.audienceId) ?? {},
-      candidateExpressionRules: [],
+      candidateExpressionRules: rotatedExpressions.map((p) => ({
+        memId: p.patternId,
+        text: p.usageGuide ? `${p.patternText}（${p.usageGuide}）` : p.patternText,
+        lastInjectedAt: p.lastInjectedAt,
+        recoveryHours: p.rotationDecayHours,
+      })),
       userText: params.userText,
       transparencyLevel: this.volatileExperiment.transparencyLevel,
       scpCompetitionIndex: 0,
@@ -644,6 +1034,7 @@ export class CompanionLabRuntime {
       kActive: false,
       kTopTarget: null,
       activeEvolvedConstraints: activeEvolved,
+      guardrailMode,
     };
 
     const steerResult = sidecar
@@ -667,29 +1058,218 @@ export class CompanionLabRuntime {
       this.steeringStates.set(identity.audienceId, steerResult.data.nextControllerState);
     }
 
+    // Compose L1 <state-shift> if steering or cross-window life/config shift occurred
     let stateShiftMessage: { readonly role: 'user' | 'system'; readonly text: string } | null = null;
-    if (steerResult?.data.stateShift) {
+    const shiftLines: string[] = [];
+    let shiftReason = steerResult?.data.stateShift?.reason ?? '';
+    if (steerResult?.data.stateShift?.text) {
+      shiftLines.push(steerResult.data.stateShift.text);
+    }
+    if (harassmentResult.relationalNote) {
+      shiftLines.push(
+        `[实时情绪与关系动力学] 当前怒气=${roleState.anger}/10、心情=${roleState.joy}/10（${roleState.moodDesc}）。${harassmentResult.relationalNote}`,
+      );
+      shiftReason = shiftReason || 'affect_conflict';
+    }
+    if (authorityLock.preferredAddress) {
+      shiftLines.push(`称呼约定：请称呼对方为「${authorityLock.preferredAddress}」${authorityLock.roleRelation ? `（关系：${authorityLock.roleRelation}）` : ''}。`);
+      shiftReason = shiftReason || 'relationship_lock';
+    }
+    for (const notice of drainedNotices) {
+      if (
+        notice.kind === 'role_life_shift' ||
+        notice.kind === 'proactive_delivered' ||
+        notice.kind === 'worker_progress' ||
+        notice.kind === 'worker_completed' ||
+        notice.kind === 'worker_failed'
+      ) {
+        shiftLines.push(notice.summary);
+        shiftReason = shiftReason || notice.kind;
+      }
+    }
+    if (shiftLines.length > 0) {
       const nextEpoch = (this.l1Epochs.get(params.sessionId) ?? 0) + 1;
       this.l1Epochs.set(params.sessionId, nextEpoch);
       stateShiftMessage = buildL1StateShiftMessage(
         {
           epoch: nextEpoch,
-          reason: steerResult.data.stateShift.reason,
-          text: steerResult.data.stateShift.text,
+          reason: shiftReason || 'state_update',
+          text: shiftLines.join('\n'),
         },
         this.volatileExperiment.l1Transport,
         false,
       );
     }
 
+    // Augment sparse L3 directives with continuity, followup_review, rest/busy breathing cues
+    const extraDirectives: string[] = [...(steerResult?.data.cueDirectives ?? [])];
+    if (harassmentResult.relationalNote) {
+      extraDirectives.unshift(harassmentResult.relationalNote);
+    }
+    if (continuity) {
+      extraDirectives.push(continuity.hintText);
+    }
+    if (followupReviews.length > 0) {
+      const topics = followupReviews
+        .map((f) => f.followupTopic || f.text.slice(0, 40))
+        .join(' / ');
+      extraDirectives.push(`[待复核话头 followup_review] 之前主动聊到「${topics}」，本轮自然判断对方是否已回应或完结，无需机械追问。`);
+    }
+    if (busyGate.delayInstruction) {
+      extraDirectives.push(busyGate.delayInstruction);
+    } else if (restGate.delayInstruction) {
+      extraDirectives.push(restGate.delayInstruction);
+    }
+    if (rotatedExpressions.length > 0 && extraDirectives.length < 4) {
+      const exprHint = rotatedExpressions
+        .map((p) => (p.avoidWhen ? `${p.patternText}（避开：${p.avoidWhen}）` : p.patternText))
+        .join('；');
+      extraDirectives.push(`可自然融入的表达风格（不必生搬）：${exprHint}`);
+    }
+
     const cue = emitter.composeTurnCue({
       turnNo: params.turnNo,
       recallCards: retrievalResult?.data.cards ?? [],
-      steeringDirectives: steerResult?.data.cueDirectives ?? [],
+      steeringDirectives: extraDirectives,
       exitIntentDetected: steerResult?.data.exitIntentDetected ?? false,
+      guardrailMode,
     });
 
-    return { identity, cue, stateShiftMessage, retrievalResult, steerResult };
+    if (groupFunnelDecision) {
+      this.storage.domain.recordTurnTelemetry({
+        traceId: `${params.traceId}:decision`,
+        sessionId: params.sessionId,
+        roleId: identity.roleId,
+        audienceId: identity.audienceId,
+        turnNo: params.turnNo,
+        stepNo: 1,
+        provider: groupFunnelDecision.backend,
+        model: 'decision-gate',
+        l0Hash: this.activeL0HashValue || 'default_l0',
+        l3Emitted: cue.emitted,
+        l3Bytes: cue.byteLength,
+        l3SkipReason: cue.skipReason,
+        cueHandles: cue.recallHandles,
+        decisionBackend: groupFunnelDecision.backend,
+        decisionScore: groupFunnelDecision.score,
+        decisionMs: groupFunnelDecision.latencyMs,
+        sidecarTrace: {
+          funnelStage: 'stage2_decision_gate',
+          outcomeCode: groupFunnelDecision.outcomeCode,
+          threshold: groupFunnelDecision.threshold,
+          fallbackUsed: groupFunnelDecision.fallbackUsed,
+          reason: groupFunnelDecision.reason,
+        },
+        createdAt: nowIso,
+      });
+    }
+
+    return {
+      identity,
+      roleState,
+      effectiveSettings: effective,
+      harassment: harassmentResult,
+      groupFunnelDecision,
+      skipMainModel: false,
+      restGate,
+      busyGate,
+      continuity,
+      followupReviews,
+      drainedNotices,
+      authorityLock,
+      rotatedExpressions,
+      cue,
+      stateShiftMessage,
+      retrievalResult,
+      steerResult,
+    };
+  }
+
+  /**
+   * Sanitize, segment, and pace an outbound assistant reply using the live role state
+   * and multi-role effective configuration (consumed by DSH sessions or IM channel adapters).
+   */
+  planOutboundDelivery(params: {
+    readonly sessionId: string;
+    readonly rawText: string;
+    readonly exitIntentActive?: boolean;
+    readonly hasExecutionReceipt?: boolean;
+    readonly nowIso?: string;
+  }): {
+    readonly sanitized: ReturnType<typeof sanitizeOutboundReply>;
+    readonly plan: DeliveryPlan;
+  } {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const scope = this.resolver.resolve(params.sessionId, undefined, {
+      strictPrivacyIsolation: this.strictPrivacyIsolation,
+    });
+    const { settings } = this.multiRoleConfig.resolve({
+      roleId: scope.roleId,
+      fieldType: scope.fieldType,
+      audienceId: scope.audienceId,
+      sessionId: params.sessionId,
+    });
+    const roleState = this.roleLife.getOrCreateState(scope.roleId, nowIso, settings.life);
+    const sanitized = sanitizeOutboundReply(params.rawText, {
+      exitIntentActive: Boolean(params.exitIntentActive),
+      realityPromiseGuard: settings.replyStyle.realityPromiseGuard,
+      hasExecutionReceipt: Boolean(params.hasExecutionReceipt),
+      guardrailMode: this.guardrailMode,
+    });
+    const segments = segmentReply(sanitized.text, {
+      enabled: settings.replyStyle.segmentationEnabled,
+      maxBubbleChars: settings.replyStyle.maxBubbleChars,
+    });
+    const plan = planDeliveryPacing(segments, {
+      mode: settings.replyStyle.typingPacingMode,
+      baseDelayMs: settings.replyStyle.baseDelayMs,
+      energy: roleState.energy,
+      sleepState: roleState.sleepState,
+      seed: `${params.sessionId}:${nowIso}`,
+    });
+    return { sanitized, plan };
+  }
+
+  /**
+   * Format a live `/companion` status report for the given session.
+   */
+  formatCompanionStatusReport(sessionId: string, nowIso = new Date().toISOString()): string {
+    const scope = this.resolver.resolve(sessionId, undefined, {
+      strictPrivacyIsolation: this.strictPrivacyIsolation,
+    });
+    const resolved = this.multiRoleConfig.resolve({
+      roleId: scope.roleId,
+      fieldType: scope.fieldType,
+      audienceId: scope.audienceId,
+      sessionId,
+    });
+    const state = this.roleLife.getOrCreateState(scope.roleId, nowIso, resolved.settings.life);
+    const cal = this.storage.domain.listActiveCalendarWindows(scope.roleId, nowIso);
+    const pendingOutbox = this.storage.domain.listPendingOutbox(scope.roleId, scope.audienceId);
+    const followups = this.storage.domain.listFollowupReviews(scope.roleId, scope.audienceId);
+    const lock = this.relationships.getAuthorityLock(scope.roleId, scope.audienceId);
+    const activeHabits = this.groupHabits.listActive(scope.roleId, scope.audienceId);
+    const openTickets = this.tickets.listTickets({
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      statuses: ['QUEUED', 'RUNNING'],
+      limit: 10,
+    });
+    const decCfg = this.decisionGate.resolveEffectiveConfig();
+
+    const lines = [
+      `### Companion Runtime Status (${scope.roleId} · ${scope.fieldType})`,
+      `- Scope: \`audience=${scope.audienceId}\`, \`person=${scope.speakerPersonId ?? 'none'}\`, \`vis=${scope.allowedVisibilities.join(',')}\``,
+      `- Guardrails: mode=**${this.guardrailMode}**, strictPrivacyIsolation=**${this.strictPrivacyIsolation}**`,
+      `- DecisionGate: backend=**${decCfg.backend}**, groupThreshold=${decCfg.groupReplyThreshold}, maxTokens=${decCfg.maxTokens} | Open Tickets: **${openTickets.length}**`,
+      `- Role Life: **${state.sleepState}** | energy=**${state.energy}/100** | mood=**${state.moodDesc}** (joy=${state.joy}, anger=${state.anger}, sorrow=${state.sorrow}, fear=${state.fear}, V=${state.valence}, A=${state.arousal})`,
+      `- Body Clock: sleepDebt=${state.sleepDebtMin}m, interruptions=${state.interruptions} (early=${state.earlyInterruptions}), workload24h=${state.workload24h}`,
+      `- Active Calendar: ${cal.length > 0 ? cal.map((c) => `「${c.title}」(${c.startAt}..${c.endAt})`).join(', ') : 'none'}`,
+      `- Proactive (${resolved.settings.proactive.mode}): pendingOutbox=${pendingOutbox.length}, activeFollowupReview=${followups.length}, pendingEffects=${this.storage.domain.countPendingEffects()}`,
+      `- Relationship Lock: address=${lock.preferredAddress ?? 'default'}, relation=${lock.roleRelation ?? 'default'}, boundaries=${lock.boundaries.length}`,
+      `- Group Habits Active: ${activeHabits.length} | Config Revisions: inst=${resolved.revisions.installation}, role=${resolved.revisions.role}, field=${resolved.revisions.field}, aud=${resolved.revisions.audience}, sess=${resolved.revisions.session}`,
+    ];
+    return lines.join('\n');
   }
 
   /**
@@ -905,10 +1485,15 @@ export class CompanionLabRuntime {
     });
 
     // Step 3: Field-coupled quasi-RSI prompt evolution
+    const guardrailMode = this.guardrailMode;
+    const strictPrivacyIsolation = this.strictPrivacyIsolation;
     const sidecar = this.sidecarClient ?? (this.config.sidecar.enabled ? await this.ensureSidecarStarted() : null);
     const activeL0 = this.storage.getActiveL0Revision(params.roleId);
     const l0Fingerprint: L0PersonaFingerprint = activeL0
-      ? (JSON.parse(activeL0.fingerprintJson) as L0PersonaFingerprint)
+      ? {
+          ...(JSON.parse(activeL0.fingerprintJson) as L0PersonaFingerprint),
+          guardrailMode,
+        }
       : {
           roleId: params.roleId,
           l0Hash: this.activeL0HashValue || 'default_l0',
@@ -918,7 +1503,8 @@ export class CompanionLabRuntime {
           targetQuirkRate: 0.14,
           bannedPhrases: ['作为一个AI'],
           hardTaboos: ['禁止条列说教'],
-          antiGuiltRedline: '严禁内疚式挽留',
+          antiGuiltRedline: guardrailMode === 'suspended_research' ? '' : '严禁内疚式挽留',
+          guardrailMode,
         };
 
     const evolutionMode = this.volatileExperiment.evolutionMode ?? 'observe';
@@ -964,9 +1550,12 @@ export class CompanionLabRuntime {
       }
       for (const parent of prunedAncestors.values()) {
         try {
+          const mutationSystem =
+            guardrailMode === 'suspended_research'
+              ? '你是场域约束变异生成器（mutate_constraint_rewrite · 科研拟人模式）。生成的一句话场域行为策略必须使用自然口语大白话，允许带有真实脾气、偏爱、倾向性或情绪毛边，严禁变成客服腔或输出技术控制标签。仅输出 JSON 对象 {"constraintText": "..."}。'
+              : '你是场域约束变异生成器（mutate_constraint_rewrite）。生成的一句话行为提醒必须使用像老朋友聊天指导一样的温暖大白话，严禁出现“场域/排位/位次/议题/算法/核验/不硬编/锚点”等学术或工单黑话，严禁操纵、内疚挽留或覆盖核心性格。仅输出 JSON 对象 {"constraintText": "..."}。';
           const resp = await activeLlm.complete({
-            system:
-              '你是场域约束变异生成器（mutate_constraint_rewrite）。生成的一句话行为提醒必须使用像老朋友聊天指导一样的温暖大白话，严禁出现“场域/排位/位次/议题/算法/核验/不硬编/锚点”等学术或工单黑话，严禁操纵、内疚挽留或覆盖核心性格。仅输出 JSON 对象 {"constraintText": "..."}。',
+            system: mutationSystem,
             prompt: JSON.stringify({
               task: 'mutate_constraint_rewrite',
               originDeficit: parent.originDeficit,
@@ -1008,6 +1597,8 @@ export class CompanionLabRuntime {
       personId: params.personId,
       fieldType: params.fieldType,
       mode: evolutionMode,
+      guardrailMode,
+      strictPrivacyIsolation,
       transparencyLevel: this.volatileExperiment.transparencyLevel,
       windowMetrics: params.windowMetrics,
       baselineMetrics: params.baselineMetrics ?? null,
@@ -1054,6 +1645,8 @@ export class CompanionLabRuntime {
             volatileParams: {
               evolutionMode,
               transparencyLevel: this.volatileExperiment.transparencyLevel,
+              guardrailMode,
+              strictPrivacyIsolation,
             },
             budgetMs: this.volatileExperiment.sidecarBudgetMs,
           },
@@ -1145,7 +1738,9 @@ export class CompanionLabRuntime {
   ) {
     const nowIso = opts.nowIso ?? new Date().toISOString();
     this.ensureSessionBoundIfConfigured(agent.id, nowIso);
-    const scope = this.resolver.resolve(agent.id);
+    const scope = this.resolver.resolve(agent.id, undefined, {
+      strictPrivacyIsolation: this.strictPrivacyIsolation,
+    });
     const work = async () => {
       const result = await this.runIdleMaintenance({
         roleId: scope.roleId,
@@ -1173,6 +1768,76 @@ export class CompanionLabRuntime {
     return work();
   }
 
+  getLastUserTurnMeta(sessionId: string): { readonly text: string; readonly directMentioned: boolean } | null {
+    return this.lastUserTurnBySession.get(sessionId) ?? null;
+  }
+
+  /**
+   * Commit post-turn side effects cleanly on turn completion:
+   *   - Outbound audit + reality promise check
+   *   - Live persistent cross-session RoleLifeState update (hybrid affect + energy + workload)
+   *   - Unidirectional Public Group -> Private DM continuity observation (group only!)
+   *   - Resolve active `followup_review` proactive threads
+   */
+  finalizeDeliveredTurn(sessionId: string, replyText: string, nowIso = new Date().toISOString()): void {
+    const scope = this.resolver.resolve(sessionId, undefined, {
+      strictPrivacyIsolation: this.strictPrivacyIsolation,
+    });
+    const { settings } = this.multiRoleConfig.resolve({
+      roleId: scope.roleId,
+      fieldType: scope.fieldType,
+      audienceId: scope.audienceId,
+      sessionId,
+    });
+    const lastUser = this.lastUserTurnBySession.get(sessionId);
+    const userText = lastUser?.text ?? '';
+
+    this.recordAssistantReplyAudit(scope.audienceId, replyText, false);
+
+    const lifeUpdate = this.roleLife.updateAfterDialogue({
+      roleId: scope.roleId,
+      userText,
+      assistantText: replyText,
+      nowIso,
+      settings: settings.life,
+    });
+    if (lifeUpdate.stateShiftText) {
+      this.crossWindow.postNotice({
+        roleId: scope.roleId,
+        coalesceKey: `role:life:${lifeUpdate.stateShiftReason ?? 'shift'}`,
+        kind: 'role_life_shift',
+        summary: lifeUpdate.stateShiftText,
+        payload: {
+          reason: lifeUpdate.stateShiftReason,
+          energy: lifeUpdate.state.energy,
+          moodDesc: lifeUpdate.state.moodDesc,
+        },
+        nowIso,
+      });
+    }
+
+    // Strictly unidirectional: only public_group turns enter cross_window_observations
+    if (scope.fieldType === 'public_group' && scope.speakerPersonId && userText) {
+      this.crossWindow.recordPublicGroupTurn({
+        roleId: scope.roleId,
+        personId: scope.speakerPersonId,
+        sourceAudienceId: scope.audienceId,
+        fieldType: scope.fieldType,
+        userTopic: userText,
+        assistantReply: replyText,
+        nowIso,
+      });
+    }
+
+    const followupIds = this.activeFollowupIdsBySession.get(sessionId);
+    if (followupIds && followupIds.length > 0) {
+      for (const msgId of followupIds) {
+        this.storage.domain.resolveFollowupReview(msgId, 'resolved');
+      }
+      this.activeFollowupIdsBySession.delete(sessionId);
+    }
+  }
+
   inspectSessionContext(session: { readonly id?: string; readonly events: readonly unknown[] }): ContextBudgetReport {
     return inspectSessionEvents(session.events, {
       sessionId: session.id ?? null,
@@ -1181,6 +1846,11 @@ export class CompanionLabRuntime {
   }
 
   async closeAsync(): Promise<void> {
+    this.closed = true;
+    await this.effects.drain();
+    if (this.sidecarStartPromise) {
+      await this.sidecarStartPromise.catch(() => null);
+    }
     if (this.sidecarProcess) {
       await this.sidecarProcess.stop();
       this.sidecarProcess = null;
@@ -1191,6 +1861,8 @@ export class CompanionLabRuntime {
   }
 
   close(): void {
+    this.closed = true;
+    void this.effects.drain();
     if (this.sidecarProcess) {
       void this.sidecarProcess.stop();
       this.sidecarProcess = null;
@@ -1200,6 +1872,78 @@ export class CompanionLabRuntime {
     this.storage.close();
   }
 }
+
+const GROUP_SKIP_PARAMS_SCHEMA = {
+  type: 'object',
+  properties: {
+    reason: {
+      type: 'string',
+      description: 'Brief reason why quiet listening is more natural than speaking on this group turn',
+    },
+  },
+  required: ['reason'],
+  additionalProperties: false,
+};
+
+const GROUP_SKIP_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    accepted: { type: 'boolean' },
+    outcomeCode: { type: 'string' },
+    reason: { type: 'string' },
+  },
+  required: ['accepted', 'outcomeCode', 'reason'],
+  additionalProperties: false,
+};
+
+const DISPATCH_TASK_PARAMS_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: {
+      type: 'string',
+      description: 'Short title for the background coding/research/retrieval ticket',
+    },
+    brief: {
+      type: 'string',
+      description: 'Complete requirements, context, acceptance criteria, and hints for companion-worker',
+    },
+    taskKind: {
+      type: 'string',
+      enum: ['coding', 'research', 'retrieval', 'analysis'],
+      description: 'Kind of heavy task (default coding)',
+    },
+    reasoningEffort: {
+      type: 'string',
+      enum: ['low', 'medium', 'high', 'max'],
+      description: 'Thinking effort allocated to companion-worker (default high)',
+    },
+    attachBillionContext: {
+      type: 'boolean',
+      description: 'Whether to mount scoped billion-context / recall excerpts for the worker (default true)',
+    },
+    notifyProactively: {
+      type: 'boolean',
+      description: 'Whether to also enqueue a proactive outbox message upon completion (default false)',
+    },
+  },
+  required: ['title', 'brief'],
+  additionalProperties: false,
+};
+
+const DISPATCH_TASK_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    dispatched: { type: 'boolean' },
+    ticketId: { type: 'string' },
+    status: { type: 'string' },
+    workerProfile: { type: 'string' },
+    reasoningEffort: { type: 'string' },
+    attachBillionContext: { type: 'boolean' },
+    message: { type: 'string' },
+  },
+  required: ['dispatched', 'ticketId', 'status', 'workerProfile', 'reasoningEffort', 'attachBillionContext', 'message'],
+  additionalProperties: false,
+};
 
 const RECALL_READ_PARAMS_SCHEMA = {
   type: 'object',
@@ -1271,10 +2015,55 @@ export function mountCompanionLab(
   };
 
   const llmBridge = ctx.llm
-    ? createDshLlmBridge(ctx.llm, { resolveRoute: resolveActiveRoute })
+    ? createDshLlmBridge(ctx.llm, {
+        resolveRoute: resolveActiveRoute,
+        defaultReasoningEffort: config.experiment.reasoningEffort ?? 'high',
+        highThinkingMaxTokensFloor: config.experiment.highThinkingMaxTokensFloor ?? 8192,
+      })
     : undefined;
 
-  const runtime = new CompanionLabRuntime(config, { llm: llmBridge });
+  const decisionLlmBridge = ctx.llm
+    ? createDshLlmBridge(ctx.llm, {
+        resolveRoute: () => {
+          const role = config.roleId ?? 'companion-default';
+          return (
+            runtimeRef?.multiRoleConfig.resolveTaskRoute({
+              roleId: role,
+              fieldType: 'public_group',
+              task: 'decision',
+              fallbackRoute: resolveActiveRoute(),
+            }).route ?? resolveActiveRoute()
+          );
+        },
+        defaultDisableThinking: true,
+      })
+    : undefined;
+
+  const workerLlmBridge = ctx.llm
+    ? createDshLlmBridge(ctx.llm, {
+        resolveRoute: () => {
+          const role = config.roleId ?? 'companion-default';
+          return (
+            runtimeRef?.multiRoleConfig.resolveTaskRoute({
+              roleId: role,
+              fieldType: 'private_dm',
+              task: 'worker',
+              fallbackRoute: resolveActiveRoute(),
+            }).route ?? resolveActiveRoute()
+          );
+        },
+        defaultReasoningEffort: config.experiment.reasoningEffort ?? 'high',
+        highThinkingMaxTokensFloor: config.experiment.highThinkingMaxTokensFloor ?? 8192,
+      })
+    : undefined;
+
+  let runtimeRef: CompanionLabRuntime | undefined;
+  const runtime = new CompanionLabRuntime(config, {
+    llm: llmBridge,
+    decisionLlm: decisionLlmBridge,
+    workerLlm: workerLlmBridge,
+  });
+  runtimeRef = runtime;
   MOUNTED_RUNTIMES.set(ctx as object, runtime);
   if ((ctx as Record<string, unknown>).root && typeof (ctx as Record<string, unknown>).root === 'object') {
     MOUNTED_RUNTIMES.set((ctx as Record<string, unknown>).root as object, runtime);
@@ -1289,12 +2078,16 @@ export function mountCompanionLab(
     l0Body = existingLockedL0.renderedL0Text;
     l0Hash = existingLockedL0.l0Hash;
   } else {
+    const isResearchMode = runtime.guardrailMode === 'suspended_research';
     const frozenL0 = buildFrozenL0Prefix({
       personaRules:
         config.l0Persona?.personaBrief?.trim() ||
-        '保持自然、克制、有分寸的真实对话节奏，不套用客服腔或长篇列点。',
-      staticEpistemology:
-        '只陈述材料或记忆明确支持的事实；不把计划、梦境或猜测说成既定事实。遇到不确定的细节可调用 recall_read 查证。',
+        (isResearchMode
+          ? '保持自然、有血有肉的真实对话节奏，保留情绪毛边、偏爱、小脾气与模糊记忆感，不套用客服腔或 AI 礼貌免责话术。'
+          : '保持自然、克制、有分寸的真实对话节奏，不套用客服腔或长篇列点。'),
+      staticEpistemology: isResearchMode
+        ? ''
+        : '只陈述材料或记忆明确支持的事实；不把计划、梦境或猜测说成既定事实。遇到不确定的细节可调用 recall_read 查证。',
       fewShotExamples:
         config.l0Persona?.sampleUtterances?.length
           ? config.l0Persona.sampleUtterances.join('\n')
@@ -1346,15 +2139,129 @@ export function mountCompanionLab(
         ) => {
           const sessionId = String(execCtx?.agent?.id ?? execCtx?.sessionId ?? '');
           runtime.ensureSessionBoundIfConfigured(sessionId, new Date().toISOString());
-          const scope = runtime.resolver.resolve(sessionId);
-          const result = executeRecallRead(runtime.storage, scope, args, new Date().toISOString());
+          const scope = runtime.resolver.resolve(sessionId, undefined, {
+            strictPrivacyIsolation: runtime.strictPrivacyIsolation,
+          });
+          const result = executeRecallRead(
+            runtime.storage,
+            { ...scope, strictPrivacyIsolation: runtime.strictPrivacyIsolation },
+            args,
+            new Date().toISOString(),
+          );
           return stripUndefinedJson(result);
+        },
+      }),
+    );
+
+    // Statically mounted `group_skip` tool (keeps `tools_hash` constant for KV Cache stability)
+    cleanups.push(
+      ctx.tools.register({
+        name: 'group_skip',
+        description:
+          'Choose quiet listening without speaking in a public group when chiming in would feel forced. Rejected if you were directly @-mentioned.',
+        parameters: GROUP_SKIP_PARAMS_SCHEMA,
+        output: {
+          schema: GROUP_SKIP_OUTPUT_SCHEMA,
+          render: (_args, value) => {
+            const v = (value ?? {}) as Record<string, unknown>;
+            return [
+              {
+                type: 'text',
+                text: v.accepted
+                  ? `[group_skip ACCEPTED] ${String(v.reason ?? 'quiet_listening')}`
+                  : `[group_skip REJECTED ${String(v.outcomeCode ?? 'DENIED')}] ${String(v.reason ?? '')}`,
+              },
+            ];
+          },
+        },
+        execute: async (
+          args: { reason: string },
+          execCtx: { agent?: { id?: string }; sessionId?: string },
+        ) => {
+          const sessionId = String(execCtx?.agent?.id ?? execCtx?.sessionId ?? '');
+          runtime.ensureSessionBoundIfConfigured(sessionId, new Date().toISOString());
+          const scope = runtime.resolver.resolve(sessionId);
+          const { settings } = runtime.multiRoleConfig.resolve({
+            roleId: scope.roleId,
+            fieldType: scope.fieldType,
+            audienceId: scope.audienceId,
+            sessionId,
+          });
+          const lastTurn = runtime.getLastUserTurnMeta(sessionId);
+          const verdict = evaluateGroupSkipRequest({
+            fieldType: scope.fieldType,
+            allowModelSkip: settings.group.allowModelSkip,
+            directMentioned: Boolean(lastTurn?.directMentioned),
+            reason: String(args?.reason ?? ''),
+          });
+          return stripUndefinedJson(verdict);
+        },
+      }),
+    );
+
+    // Statically mounted `dispatch_task` tool for background high-thinking `companion-worker` execution
+    cleanups.push(
+      ctx.tools.register({
+        name: 'dispatch_task',
+        description:
+          'Dispatch a long-running coding, research, analysis, or billion-context retrieval task to the background companion-worker without blocking chat. Intermediate progress and final results flow back via CrossWindowBridge.',
+        parameters: DISPATCH_TASK_PARAMS_SCHEMA,
+        output: {
+          schema: DISPATCH_TASK_OUTPUT_SCHEMA,
+          render: (_args, value) => {
+            const v = (value ?? {}) as Record<string, unknown>;
+            return [
+              {
+                type: 'text',
+                text: `[dispatch_task ${String(v.status ?? 'QUEUED')}] ticket=${String(v.ticketId ?? '')} worker=${String(v.workerProfile ?? 'companion-worker')} effort=${String(v.reasoningEffort ?? 'high')}`,
+              },
+            ];
+          },
+        },
+        execute: async (
+          args: {
+            title: string;
+            brief: string;
+            taskKind?: 'coding' | 'research' | 'retrieval' | 'analysis';
+            reasoningEffort?: 'low' | 'medium' | 'high' | 'max';
+            attachBillionContext?: boolean;
+            notifyProactively?: boolean;
+          },
+          execCtx: { agent?: { id?: string }; sessionId?: string },
+        ) => {
+          const sessionId = String(execCtx?.agent?.id ?? execCtx?.sessionId ?? '');
+          const nowIso = new Date().toISOString();
+          runtime.ensureSessionBoundIfConfigured(sessionId, nowIso);
+          const scope = runtime.resolver.resolve(sessionId, undefined, {
+            strictPrivacyIsolation: runtime.strictPrivacyIsolation,
+          });
+          const ticket = runtime.tickets.dispatch({
+            roleId: scope.roleId,
+            audienceId: scope.audienceId,
+            sessionId,
+            title: String(args?.title ?? '后台工程任务'),
+            brief: String(args?.brief ?? ''),
+            taskKind: args?.taskKind ?? 'coding',
+            reasoningEffort: args?.reasoningEffort ?? 'high',
+            attachBillionContext: args?.attachBillionContext !== false,
+            notifyProactively: Boolean(args?.notifyProactively),
+            nowIso,
+          });
+          return stripUndefinedJson({
+            dispatched: true,
+            ticketId: ticket.ticketId,
+            status: ticket.status,
+            workerProfile: ticket.workerProfile,
+            reasoningEffort: ticket.reasoningEffort,
+            attachBillionContext: ticket.attachBillionContext,
+            message: `已将「${ticket.title}」派单给后台 ${ticket.workerProfile}（reasoningEffort=${ticket.reasoningEffort}），进度与结果将通过跨窗回传通道送回前台。`,
+          });
         },
       }),
     );
   }
 
-  // Register `/context` slash command (budget breakdown modeled on bowenliang123/dsh-context)
+  // Register `/context` & `/companion` slash commands
   const registerContextCommand = (commandsSvc: NonNullable<DshContextLike['commands']>) => {
     cleanups.push(
       commandsSvc.register({
@@ -1368,6 +2275,22 @@ export function mountCompanionLab(
           return {
             kind: 'success',
             text: formatContextBudgetReport(report),
+          };
+        },
+      }),
+    );
+    cleanups.push(
+      commandsSvc.register({
+        name: 'companion',
+        description: 'Inspect live RoleLifeState, multi-role config layers, Super-Agent outbox, and relationship authority lock',
+        handler: async (invocation: { agent?: DshAgentLike }) => {
+          if (!invocation?.agent?.id) {
+            return { kind: 'error', text: 'No active agent attached to /companion.' };
+          }
+          runtime.ensureSessionBoundIfConfigured(invocation.agent.id, new Date().toISOString());
+          return {
+            kind: 'success',
+            text: runtime.formatCompanionStatusReport(invocation.agent.id),
           };
         },
       }),
@@ -1424,7 +2347,16 @@ export function mountCompanionLab(
           turnNo: turn,
           userText,
           traceId: `prestep_${agent.id}_t${turn}`,
+          nowIso,
         });
+
+        // 0ms Anti-Harassment Ladder (compliant_guarded only) OR 3-Stage Group Funnel (DecisionGate skip)
+        if (prepared.harassment.verdict === 'blocked' || prepared.harassment.verdict === 'cooldown') {
+          return { kind: 'reject' };
+        }
+        if (prepared.skipMainModel) {
+          return { kind: 'reject' };
+        }
 
         const appended: unknown[] = [];
         if (prepared.stateShiftMessage) {
@@ -1459,13 +2391,14 @@ export function mountCompanionLab(
     }),
   );
 
-  // Outbound turn inspection & backwards-compatible sanitizer hook
+  // Outbound turn inspection, cross-session life update & backwards-compatible sanitizer hook
   cleanups.push(
     ctx.on('agent/turn-stopping', (payload: any) => {
       // Backwards-compatible unit-test path
       if (payload?.draftText !== undefined) {
         return sanitizeOutboundReply(String(payload.draftText), {
           exitIntentActive: Boolean(payload.exitIntentActive),
+          guardrailMode: payload?.guardrailMode ?? runtime.guardrailMode,
         });
       }
       // Real DSH host payload: { agent, turn, signal }
@@ -1486,8 +2419,7 @@ export function mountCompanionLab(
           .join('\n')
           .trim();
         if (replyText) {
-          const scope = runtime.resolver.resolve(agent.id);
-          runtime.recordAssistantReplyAudit(scope.audienceId, replyText, false);
+          runtime.finalizeDeliveredTurn(agent.id, replyText, new Date().toISOString());
         }
         break;
       }

@@ -7,6 +7,22 @@ export {
 } from './stratifier.ts';
 export { sanitizeOutboundReply, type SanitizeResult } from './sanitizer.ts';
 export {
+  planDeliveryPacing,
+  segmentReply,
+  suppressToolRoundProse,
+  truncateUnconfirmedSegments,
+  type DeliveryPlan,
+  type PlannedBubble,
+  type ProtectedSpan,
+  type SegmentationOptions,
+  type TruncationResult,
+} from './orchestrator.ts';
+export {
+  computeStyleTelemetry,
+  isHeavyTechnicalPrompt,
+  isHeavyTechnicalReply,
+} from './style-telemetry.ts';
+export {
   CANONICAL_L0_SCENARIOS,
   DEFAULT_BANNED_AI_PHRASES,
   DEFAULT_ROBOTIC_JARGON_TERMS,

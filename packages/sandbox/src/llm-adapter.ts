@@ -1,4 +1,4 @@
-import type { DshLlmLike, LlmTextRequest } from '../../protocol/src/index.ts';
+import type { DshLlmLike, LlmTextRequest, ReasoningEffort } from '../../protocol/src/index.ts';
 
 export interface SandboxLlmOptions {
   readonly mode: 'mock' | 'openai';
@@ -7,6 +7,7 @@ export interface SandboxLlmOptions {
   readonly model?: string;
   readonly displayName?: string;
   readonly disableThinking?: boolean;
+  readonly reasoningEffort?: ReasoningEffort | null;
   readonly minMaxTokens?: number;
   readonly retryMaxTokens?: number;
   readonly fetchImpl?: typeof fetch;
@@ -238,15 +239,28 @@ export function createSandboxLlm(opts: SandboxLlmOptions): DshLlmLike {
       ...(req.system ? [{ role: 'system' as const, content: req.system }] : []),
       ...chatMessages,
     ];
+    const effectiveDisableThinking = Boolean(
+      req.strictTokenCap || req.disableThinking || opts.disableThinking,
+    );
+    const effectiveEffort: ReasoningEffort | null = effectiveDisableThinking
+      ? null
+      : req.reasoningEffort !== undefined
+        ? req.reasoningEffort
+        : (opts.reasoningEffort ?? (req.heavyTask ? 'high' : null));
+
     const bodyObj: Record<string, unknown> = {
       model,
       messages,
       temperature: req.temperature ?? 0.6,
       max_tokens: maxTokens,
     };
-    if (includeThinkingControls && opts.disableThinking) {
-      bodyObj.thinking = { type: 'disabled' };
-      bodyObj.enable_thinking = false;
+    if (includeThinkingControls) {
+      if (effectiveDisableThinking) {
+        bodyObj.thinking = { type: 'disabled' };
+        bodyObj.enable_thinking = false;
+      } else if (effectiveEffort) {
+        bodyObj.reasoning_effort = effectiveEffort;
+      }
     }
 
     const res = await fetchFn(`${apiBase}/chat/completions`, {
@@ -263,8 +277,8 @@ export function createSandboxLlm(opts: SandboxLlmOptions): DshLlmLike {
       if (
         res.status === 400 &&
         includeThinkingControls &&
-        opts.disableThinking &&
-        /(thinking|enable_thinking|extra_forbidden|unknown|unsupported)/i.test(body)
+        (effectiveDisableThinking || effectiveEffort !== null) &&
+        /(thinking|enable_thinking|reasoning_effort|extra_forbidden|unknown|unsupported)/i.test(body)
       ) {
         return callOnce(req, maxTokens, false);
       }
@@ -306,14 +320,48 @@ export function createSandboxLlm(opts: SandboxLlmOptions): DshLlmLike {
 
   return {
     async complete(req: LlmTextRequest) {
+      const started = Date.now();
+      if (req.strictTokenCap) {
+        const capped = Math.max(16, Math.min(128, Math.round(req.maxTokens ?? 48)));
+        const res = await callOnce(req, capped, true);
+        return {
+          provider: 'openai',
+          model,
+          text: res.content,
+          reasoningTokens: res.reasoningTokens,
+          finishReason: res.finishReason,
+          retriedForEmptyContent: false,
+          latencyMs: Date.now() - started,
+        };
+      }
+
+      const disableThinking = Boolean(req.disableThinking || opts.disableThinking);
+      const effort: ReasoningEffort | null = disableThinking
+        ? null
+        : req.reasoningEffort !== undefined
+          ? req.reasoningEffort
+          : (opts.reasoningEffort ?? (req.heavyTask ? 'high' : null));
+
+      const effortFloor =
+        effort === 'max'
+          ? 12288
+          : effort === 'high' || req.heavyTask
+            ? 8192
+            : effort === 'medium'
+              ? 4096
+              : effort === 'low'
+                ? 2048
+                : 0;
       const defaultFloor =
-        req.responseFormat === 'json'
-          ? opts.disableThinking
-            ? 1024
-            : 2048
-          : opts.disableThinking
-            ? 512
-            : 1024;
+        effortFloor > 0
+          ? effortFloor
+          : req.responseFormat === 'json'
+            ? disableThinking
+              ? 1024
+              : 2048
+            : disableThinking
+              ? 512
+              : 1024;
       const minFloor = opts.minMaxTokens ?? defaultFloor;
       const baseMaxTokens = Math.max(req.maxTokens ?? defaultFloor, minFloor);
 
@@ -326,11 +374,14 @@ export function createSandboxLlm(opts: SandboxLlmOptions): DshLlmLike {
           reasoningTokens: first.reasoningTokens,
           finishReason: first.finishReason,
           retriedForEmptyContent: false,
+          latencyMs: Date.now() - started,
         };
       }
 
+      const maxCeiling =
+        effort === 'max' ? 24576 : effort === 'high' || req.heavyTask ? 16384 : 8192;
       const retryMaxTokens =
-        opts.retryMaxTokens ?? Math.min(4096, Math.max(baseMaxTokens * 2, 2048));
+        opts.retryMaxTokens ?? Math.min(maxCeiling, Math.max(baseMaxTokens * 2, effortFloor > 0 ? Math.round(effortFloor * 1.75) : 2048));
       const second = await callOnce(req, retryMaxTokens, true);
       return {
         provider: 'openai',
@@ -339,6 +390,7 @@ export function createSandboxLlm(opts: SandboxLlmOptions): DshLlmLike {
         reasoningTokens: first.reasoningTokens + second.reasoningTokens,
         finishReason: second.finishReason,
         retriedForEmptyContent: true,
+        latencyMs: Date.now() - started,
       };
     },
   };

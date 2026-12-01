@@ -25,6 +25,14 @@
         embeddings:
           localDims: 128
         experiment:
+          guardrailMode: 'suspended_research'
+          strictPrivacyIsolation: true
+          reasoningEffort: 'high'
+          highThinkingMaxTokensFloor: 8192
+          decisionBackend: 'dsh_llm'
+          decisionGroupThreshold: 0.55
+          decisionDebounceThreshold: 0.65
+          decisionMaxTokens: 48
           scpMode: 'scp_idiographic'
           temporalMode: 'chronos_aion_gated'
           transparencyLevel: 'reactive_honest'

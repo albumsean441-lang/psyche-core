@@ -7,6 +7,7 @@ import type { MemoryStatus, RecallCard } from './memory.ts';
 import type {
   EvolutionMode,
   EvolvedConstraintRecord,
+  GuardrailMode,
   L0PersonaFingerprint,
   ScpMode,
   StyleTelemetry,
@@ -24,7 +25,8 @@ export type SidecarMethod =
   | 'prompt.evolve'
   | 'sna.analyze'
   | 'governance.audit'
-  | 'memory.consolidate';
+  | 'memory.consolidate'
+  | 'decision.score';
 
 export interface SidecarMeta {
   readonly traceId: string;
@@ -65,6 +67,7 @@ export interface RetrievePayload {
     readonly audienceId: string;
     readonly allowedVisibilities: readonly VisibilityPolicy[];
     readonly speakerPersonId: string | null;
+    readonly strictPrivacyIsolation?: boolean;
   };
   readonly queryText: string;
   readonly queryTokens: readonly string[];
@@ -196,6 +199,7 @@ export interface SteerPayload {
     readonly targetLayer: 'L1' | 'L3';
     readonly constraintText: string;
   }[];
+  readonly guardrailMode?: GuardrailMode;
 }
 
 export interface SteerResponse {
@@ -239,6 +243,8 @@ export interface PromptEvolvePayload {
   readonly personId: string | null;
   readonly fieldType: FieldType;
   readonly mode: EvolutionMode;
+  readonly guardrailMode?: GuardrailMode;
+  readonly strictPrivacyIsolation?: boolean;
   readonly transparencyLevel: TransparencyLevel;
   readonly windowMetrics: EvolutionWindowMetrics;
   readonly baselineMetrics?: EvolutionWindowMetrics | null;
@@ -349,4 +355,25 @@ export interface ConsolidateResponse {
     readonly conflictCount: number;
     readonly supersededCount: number;
   };
+}
+
+export interface DecisionScorePayload {
+  readonly task: 'group_reply_willingness' | 'debounce_completeness';
+  readonly text: string;
+  readonly recentTurns?: readonly string[];
+  readonly interjectionWeight?: number;
+  readonly directMentioned?: boolean;
+  readonly quotedReplyToRole?: boolean;
+  readonly partsCount?: number;
+  readonly onnxModelPath?: string | null;
+}
+
+export interface DecisionScoreResponse {
+  readonly task: 'group_reply_willingness' | 'debounce_completeness';
+  readonly score: number;
+  readonly shouldReply?: boolean;
+  readonly isComplete?: boolean;
+  readonly recommendedExtraWaitMs?: number;
+  readonly runtimeMode: 'onnxruntime' | 'calibrated_linear_fallback';
+  readonly reason: string;
 }

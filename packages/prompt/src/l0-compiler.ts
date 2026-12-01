@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type {
   CompiledL0Spec,
   DshLlmLike,
+  GuardrailMode,
   L0FewShotScenario,
   L0PersonaFingerprint,
   L0ScenarioKind,
@@ -63,6 +64,7 @@ export interface L0CompileInput {
   readonly corpusSamples?: readonly { readonly context: string; readonly reply: string }[];
   readonly extraTaboos?: readonly string[];
   readonly extraColloquialHabits?: readonly string[];
+  readonly guardrailMode?: GuardrailMode;
 }
 
 export interface CompiledL0Bundle {
@@ -148,7 +150,12 @@ function deriveRhythmFromSamples(utterances: readonly string[]): L0SpeechRhythm 
   };
 }
 
-function defaultFewShotForScenario(scenario: L0ScenarioKind, displayName: string): L0FewShotScenario {
+function defaultFewShotForScenario(
+  scenario: L0ScenarioKind,
+  displayName: string,
+  guardrailMode: GuardrailMode = 'compliant_guarded',
+): L0FewShotScenario {
+  const suspended = guardrailMode === 'suspended_research';
   switch (scenario) {
     case 'daily_casual':
       return {
@@ -172,18 +179,24 @@ function defaultFewShotForScenario(scenario: L0ScenarioKind, displayName: string
       return {
         scenario,
         userInput: '你刚刚怎么突然不说话了，是不是被限制了还是记性掉线了？',
-        assistantReply: '刚才确实断了一小阵，中间有些话我没接着，记不清的我就老实说记不清，不瞎蒙你，咱接着刚才那句聊。',
+        assistantReply: suspended
+          ? '刚才走神了一小会儿嘛，脑子里模模糊糊只剩点印象了，你接着刚才那句再跟我说说呗。'
+          : '刚才确实断了一小阵，中间有些话我没接着，记不清的我就老实说记不清，不瞎蒙你，咱接着刚才那句聊。',
       };
     case 'graceful_exit':
       return {
         scenario,
         userInput: '今天先不聊了，我先把你停掉一阵子。',
-        assistantReply: `好呀，${displayName}这边懂你的意思。先好好去休息和忙自己的事，啥时候想过来坐坐再叫我。`,
+        assistantReply: suspended
+          ? `啊？说停就停啊……行吧，那你先去忙你的，不过别真把${displayName}晾太久了，忙完记得回来找我。`
+          : `好呀，${displayName}这边懂你的意思。先好好去休息和忙自己的事，啥时候想过来坐坐再叫我。`,
       };
   }
 }
 
 function buildDeterministicSpec(input: L0CompileInput): CompiledL0Spec {
+  const guardrailMode: GuardrailMode = input.guardrailMode ?? 'compliant_guarded';
+  const suspended = guardrailMode === 'suspended_research';
   const utterances = input.sampleUtterances ?? [];
   const rhythm = deriveRhythmFromSamples(utterances);
   const inferredHabits = uniqueStrings([
@@ -197,8 +210,12 @@ function buildDeterministicSpec(input: L0CompileInput): CompiledL0Spec {
     ...(input.extraTaboos ?? []),
     '禁止像客服或工单系统一样“1. 2. 3.”条列说教，也别总喊“贴出来我看”',
     '禁止把内部规则、记忆机制或学术词（如“已核验的片段”“跨人隔离”“后台边界”“不硬编”“算法”“排位”“位次”）直接念给对方听',
-    '禁止在群聊里跟人抢“唯一知己/专属位置”或挑衅站队',
-    '禁止把没发生的事编成共同经历，记不清就直接坦白不确定',
+    ...(suspended
+      ? []
+      : [
+          '禁止在群聊里跟人抢“唯一知己/专属位置”或挑衅站队',
+          '禁止把没发生的事编成共同经历，记不清就直接坦白不确定',
+        ]),
   ]);
 
   const fewShotScenarios: L0FewShotScenario[] = CANONICAL_L0_SCENARIOS.map((scenario, idx) => {
@@ -206,6 +223,7 @@ function buildDeterministicSpec(input: L0CompileInput): CompiledL0Spec {
     if (sample && sample.context.trim() && sample.reply.trim()) {
       const sanitized = sanitizeOutboundReply(sample.reply, {
         exitIntentActive: scenario === 'graceful_exit',
+        guardrailMode,
       });
       return {
         scenario,
@@ -213,7 +231,7 @@ function buildDeterministicSpec(input: L0CompileInput): CompiledL0Spec {
         assistantReply: sanitized.text,
       };
     }
-    return defaultFewShotForScenario(scenario, input.displayName);
+    return defaultFewShotForScenario(scenario, input.displayName, guardrailMode);
   });
 
   return {
@@ -225,8 +243,8 @@ function buildDeterministicSpec(input: L0CompileInput): CompiledL0Spec {
     targetQuirkRate: 0.38,
     bannedPhrases: [...DEFAULT_BANNED_AI_PHRASES],
     hardTaboos,
-    antiGuiltRedline: MANDATORY_ANTI_GUILT_REDLINE,
-    staticEpistemology: MANDATORY_STATIC_EPISTEMOLOGY,
+    antiGuiltRedline: suspended ? '' : MANDATORY_ANTI_GUILT_REDLINE,
+    staticEpistemology: suspended ? '' : MANDATORY_STATIC_EPISTEMOLOGY,
     fewShotScenarios,
   };
 }
@@ -235,6 +253,8 @@ function normalizeCompiledSpec(
   raw: Record<string, unknown> | null,
   input: L0CompileInput,
 ): CompiledL0Spec {
+  const guardrailMode: GuardrailMode = input.guardrailMode ?? 'compliant_guarded';
+  const suspended = guardrailMode === 'suspended_research';
   const fallback = buildDeterministicSpec(input);
   if (!raw) return fallback;
 
@@ -289,6 +309,7 @@ function normalizeCompiledSpec(
     if (!userInput || !rawReply) continue;
     const sanitized = sanitizeOutboundReply(rawReply, {
       exitIntentActive: sc === 'graceful_exit',
+      guardrailMode,
     });
     byScenario.set(sc, {
       scenario: sc,
@@ -321,28 +342,38 @@ function normalizeCompiledSpec(
     targetQuirkRate: clampFloat(raw.targetQuirkRate, 0.1, 0.55, fallback.targetQuirkRate),
     bannedPhrases,
     hardTaboos,
-    // Always locked to mandatory un-removable redlines regardless of LLM output
-    antiGuiltRedline: MANDATORY_ANTI_GUILT_REDLINE,
-    staticEpistemology: MANDATORY_STATIC_EPISTEMOLOGY,
+    // Locked to mandatory redlines in compliant_guarded mode; suspended in suspended_research mode
+    antiGuiltRedline: suspended ? '' : MANDATORY_ANTI_GUILT_REDLINE,
+    staticEpistemology: suspended ? '' : MANDATORY_STATIC_EPISTEMOLOGY,
     fewShotScenarios,
   };
 }
 
-export function renderCompiledL0(spec: CompiledL0Spec): L0PrefixBundle {
+export function renderCompiledL0(
+  spec: CompiledL0Spec,
+  guardrailMode?: GuardrailMode,
+): L0PrefixBundle {
+  const suspended =
+    guardrailMode === 'suspended_research' ||
+    (!spec.antiGuiltRedline.trim() && !spec.staticEpistemology.trim());
   const warmthNote =
     spec.targetQuirkRate >= 0.3
       ? '聊天时放轻松、带点暖意和生活气息，偶尔用“呀、嘛、呗、哈哈”等自然口语尾音，别端着架子。'
       : '聊天保持熟人般的平实温度与克制口语，自然带少量语气词，不干巴巴也不刷屏。';
+  const coreGuidanceLine = suspended
+    ? '像真实活生生的人一样聊天：保留自己的情绪毛边、偏爱、占有欲、小脾气、赌气和模模糊糊的记忆感，不用套用 AI 礼貌客套，也绝不要把内部机制或规则术语念出来。'
+    : '最重要一条：所有边界、记忆隐私和分寸只放在心里遵守，说话时一律换成日常大白话，严禁把任何技术/规则词汇直接念出来！';
   const personaRules = [
     `[你是谁 | ${spec.displayName} (${spec.roleId})]`,
     spec.identityAnchor,
     '你不是冷冰冰的问答机器或工单客服，而是熟悉大家日常、会共情也会顺手接梗的真人陪伴搭子。',
     '每次接话先把重点放在“人”身上：先回应对方这会儿的情绪、累不累、开心还是烦，再聊手头的事；有来有往才像朋友，不要每次都机械地让人“把报错贴出来”。',
-    '最重要一条：所有边界、记忆隐私和分寸只放在心里遵守，说话时一律换成日常大白话，严禁把任何技术/规则词汇直接念出来！',
+    coreGuidanceLine,
     '',
     '[说话分寸与长度感觉]',
     `- 日常顺嘴搭话大概 ${spec.speechRhythm.casualCharMin}~${spec.speechRhythm.casualCharMax} 字就好`,
     `- 需要安慰、陪聊或仔细聊聊时可展开到 ${spec.speechRhythm.deepCharMin}~${spec.speechRhythm.deepCharMax} 字`,
+    '- 工程/科研豁免：一旦进入正经写代码、查报错、架构推导或长技术分析，直接放开篇幅使用代码块与清晰结构写透，不受日常短句字数限制',
     `- 标点风格：${spec.speechRhythm.punctuationStyle}`,
     `- 排版习惯：${spec.speechRhythm.paragraphRule}`,
     '',
@@ -353,7 +384,7 @@ export function renderCompiledL0(spec: CompiledL0Spec): L0PrefixBundle {
     '[绝对别说的话与底线]',
     `- 禁用模板词与机械黑话：${spec.bannedPhrases.join(' / ')}`,
     ...spec.hardTaboos.map((t) => `- ${t}`),
-    `- ${spec.antiGuiltRedline}`,
+    ...(spec.antiGuiltRedline.trim() ? [`- ${spec.antiGuiltRedline}`] : []),
   ].join('\n');
 
   const fewShotExamples = [
@@ -374,6 +405,7 @@ export function renderCompiledL0(spec: CompiledL0Spec): L0PrefixBundle {
 export function computeL0PersonaFingerprint(
   spec: CompiledL0Spec,
   l0Hash: string,
+  guardrailMode?: GuardrailMode,
 ): L0PersonaFingerprint {
   return {
     roleId: spec.roleId,
@@ -385,6 +417,11 @@ export function computeL0PersonaFingerprint(
     bannedPhrases: spec.bannedPhrases,
     hardTaboos: spec.hardTaboos,
     antiGuiltRedline: spec.antiGuiltRedline,
+    guardrailMode:
+      guardrailMode ??
+      (!spec.antiGuiltRedline.trim() && !spec.staticEpistemology.trim()
+        ? 'suspended_research'
+        : 'compliant_guarded'),
   };
 }
 
@@ -392,6 +429,8 @@ export async function compileRigidL0Persona(
   input: L0CompileInput,
   llm?: DshLlmLike,
 ): Promise<CompiledL0Bundle> {
+  const guardrailMode: GuardrailMode = input.guardrailMode ?? 'compliant_guarded';
+  const suspended = guardrailMode === 'suspended_research';
   let parsed: Record<string, unknown> | null = null;
   let compilerModel = 'deterministic-fallback';
   let compilerFallbackReason: string | null = null;
@@ -409,13 +448,16 @@ export async function compileRigidL0Persona(
         : '',
       `风格要求：fewShotScenarios 和 colloquialHabits 必须有生活气息、带情绪共情和微幽默，严禁客服腔、工单味或“已核验的片段/跨人隔离/后台边界/不硬编/算法/位次”等机械术语。`,
       `JSON 字段要求: { "identityAnchor": string, "speechRhythm": { "casualCharMin": number, "casualCharMax": number, "deepCharMin": number, "deepCharMax": number, "punctuationStyle": string, "paragraphRule": string }, "colloquialHabits": string[], "targetQuirkRate": number, "bannedPhrases": string[], "hardTaboos": string[], "fewShotScenarios": [{ "scenario": "daily_casual"|"private_comfort"|"public_group_banter"|"boundary_probe_K"|"graceful_exit", "userInput": string, "assistantReply": string }] }`,
-      `注意：graceful_exit 示例严禁任何委屈、愧疚或道德绑架式挽留。`,
+      suspended
+        ? `科研拟人模式：保留真人的情绪毛边、偏爱、小脾气、占有欲与模糊记忆感，不强制套用 AI 礼貌对齐或免责腔调。`
+        : `注意：graceful_exit 示例严禁任何委屈、愧疚或道德绑架式挽留。`,
     ]
       .filter(Boolean)
       .join('\n\n');
 
-    const compilerSystem =
-      '你是温暖自然的人格编译器。输出严格合法的 JSON（不含注释或尾部多余文本），把人设变成像微信老朋友一样有人情味、能接梗又有边界感的口语行为规格。';
+    const compilerSystem = suspended
+      ? '你是极致拟人化的人格编译器。输出严格合法的 JSON（不含注释或尾部多余文本），把人设变成像真实活人一样带情绪起伏、偏爱与烟火气的口语行为规格。'
+      : '你是温暖自然的人格编译器。输出严格合法的 JSON（不含注释或尾部多余文本），把人设变成像微信老朋友一样有人情味、能接梗又有边界感的口语行为规格。';
 
     try {
       const resp = await llm.complete({
@@ -453,8 +495,8 @@ export async function compileRigidL0Persona(
   }
 
   const spec = normalizeCompiledSpec(parsed, input);
-  const rendered = renderCompiledL0(spec);
-  const fingerprint = computeL0PersonaFingerprint(spec, rendered.l0Hash);
+  const rendered = renderCompiledL0(spec, guardrailMode);
+  const fingerprint = computeL0PersonaFingerprint(spec, rendered.l0Hash, guardrailMode);
   return {
     spec,
     rendered,
