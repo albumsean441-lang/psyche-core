@@ -17,6 +17,11 @@
       config:
         dbPath: !!js dshHomePath('companion-lab/companion.sqlite3')
         roleId: companion-default
+        apiServer:
+          enabled: true
+          host: '127.0.0.1'
+          port: 3789
+          authTokenEnv: COMPANION_API_TOKEN
         sidecar:
           enabled: true
           host: '127.0.0.1'

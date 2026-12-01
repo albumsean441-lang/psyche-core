@@ -4,5 +4,22 @@
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
-  "description": "Standalone management and research telemetry WebUI skeleton consuming packages/protocol/src/api.ts"
+  "description": "Swiss-style pure-frontend empirical research observation & management console for dsh-companion-lab",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
 }

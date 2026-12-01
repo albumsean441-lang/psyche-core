@@ -1,0 +1,654 @@
+import { useMemo, useState } from 'react';
+import type {
+  ContextBucketKey,
+  GovernanceSnapshotTheta,
+  ResearchDataset,
+  TurnMetricRecord,
+} from '../types/protocol';
+
+interface Props {
+  readonly dataset: ResearchDataset;
+}
+
+interface SegmentMeta {
+  readonly key: ContextBucketKey;
+  readonly group: 'SYSTEM' | 'TOOLS' | 'INJECTED' | 'CONVERSATION';
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly color: string;
+}
+
+const BUCKET_META: readonly SegmentMeta[] = [
+  { key: 'frozenL0', group: 'SYSTEM', label: 'System · Frozen L0 Prefix', shortLabel: 'FROZEN L0', color: '#0E0F12' },
+  { key: 'otherSystem', group: 'SYSTEM', label: 'System · Other Sections', shortLabel: 'SYS OTHER', color: '#383A40' },
+  { key: 'toolSchemas', group: 'TOOLS', label: 'Tool Schemas', shortLabel: 'TOOLS', color: '#1B4D89' },
+  { key: 'l1StateShift', group: 'INJECTED', label: 'Injected · L1 <state-shift>', shortLabel: 'L1 SHIFT', color: '#E2001A' },
+  { key: 'l3Cue', group: 'INJECTED', label: 'Injected · L3 <cue>', shortLabel: 'L3 CUE', color: '#5A7EA6' },
+  { key: 'episodeDigest', group: 'INJECTED', label: 'Injected · Episode Digests', shortLabel: 'DIGEST', color: '#707278' },
+  { key: 'otherInjected', group: 'INJECTED', label: 'Injected · Other Context', shortLabel: 'INJ OTHER', color: '#9D9FA5' },
+  { key: 'user', group: 'CONVERSATION', label: 'Conversation · User', shortLabel: 'USER', color: '#4A4C52' },
+  { key: 'assistantAnswer', group: 'CONVERSATION', label: 'Conversation · Assistant Answer', shortLabel: 'ASSISTANT', color: '#84868C' },
+  { key: 'assistantReasoning', group: 'CONVERSATION', label: 'Conversation · Assistant Reasoning', shortLabel: 'REASONING', color: '#B4B6BA' },
+  { key: 'assistantToolCall', group: 'CONVERSATION', label: 'Conversation · Tool Calls', shortLabel: 'TOOL CALL', color: '#C9CBCF' },
+  { key: 'toolResult', group: 'CONVERSATION', label: 'Conversation · Tool Results', shortLabel: 'TOOL RES', color: '#DCDCD8' },
+];
+
+function formatTime(iso: string): string {
+  const m = /T(\d{2}:\d{2}:\d{2})/.exec(iso);
+  return m ? m[1] : iso;
+}
+
+export function ContextGovernanceView({ dataset }: Props) {
+  const { contextReport, governanceSnapshots, turnMetrics, transcript, summary } = dataset;
+  const [activeBucket, setActiveBucket] = useState<ContextBucketKey | null>('frozenL0');
+  const [selectedThetaHash, setSelectedThetaHash] = useState<string>(
+    governanceSnapshots[governanceSnapshots.length - 1]?.thetaHash ?? '',
+  );
+  const [selectedTurnNo, setSelectedTurnNo] = useState<number>(
+    turnMetrics.find((t) => t.missingnessClass === 'STRUCTURAL_MISSING')?.turnNo ??
+      turnMetrics[0]?.turnNo ??
+      1,
+  );
+
+  const activeTotal = Math.max(1, contextReport.totals.activeContextTokens);
+
+  const selectedSnapshot: GovernanceSnapshotTheta | undefined = useMemo(
+    () =>
+      governanceSnapshots.find((s) => s.thetaHash === selectedThetaHash) ??
+      governanceSnapshots[0],
+    [governanceSnapshots, selectedThetaHash],
+  );
+
+  const selectedTurn: TurnMetricRecord | undefined = useMemo(
+    () => turnMetrics.find((t) => t.turnNo === selectedTurnNo) ?? turnMetrics[0],
+    [turnMetrics, selectedTurnNo],
+  );
+
+  const exogenousEvents = useMemo(
+    () => transcript.filter((e) => e.type === 'exogenous_event'),
+    [transcript],
+  );
+
+  const cacheHitPct =
+    contextReport.providerUsage.cacheHitRatio !== null
+      ? `${(contextReport.providerUsage.cacheHitRatio * 100).toFixed(1)}%`
+      : 'N/A';
+
+  const groupTotals = [
+    { label: 'FROZEN L0 + SYS', tokens: contextReport.totals.systemTokens, color: '#0E0F12' },
+    { label: 'TOOL SCHEMAS', tokens: contextReport.totals.toolsTokens, color: '#1B4D89' },
+    { label: 'L1 / L3 / DIGEST', tokens: contextReport.totals.injectedTokens, color: '#E2001A' },
+    { label: 'DIALOGUE BODY', tokens: contextReport.totals.conversationTokens, color: '#76787E' },
+  ];
+
+  return (
+    <div className="stack-lg">
+      {/* Row 1: 4-Cell Swiss KPI Architecture */}
+      <section className="grid-12 tight-hairline" aria-label="Context and P6 Key Metrics">
+        <div className="col-3 kpi-cell">
+          <div>
+            <div className="label-micro">01.A · ACTIVE CONTEXT BUDGET</div>
+            <div className="hero-figure" style={{ marginTop: 10 }}>
+              {contextReport.totals.activeContextTokens.toLocaleString()}
+            </div>
+            <div className="label-micro" style={{ marginTop: 6 }}>
+              EST. TOKENS ACROSS {contextReport.activeSurfaceNodes} SURFACE NODES
+            </div>
+          </div>
+          <div className="kpi-meta">
+            <span>ARCHIVED: {contextReport.archivedNodes} NODES</span>
+            <span>RECLAIMED: {contextReport.totals.tokensReclaimedByCompaction} TOK</span>
+          </div>
+        </div>
+
+        <div className="col-3 kpi-cell">
+          <div>
+            <div className="label-micro">01.B · KV CACHE HIT RATIO</div>
+            <div className="hero-figure is-cobalt" style={{ marginTop: 10 }}>
+              {cacheHitPct}
+            </div>
+            <div className="label-micro" style={{ marginTop: 6 }}>
+              {contextReport.providerUsage.reportedSteps} BILLED PROVIDER STEPS
+            </div>
+          </div>
+          <div className="kpi-meta">
+            <span>READ: {contextReport.providerUsage.cacheReadTokens.toLocaleString()}</span>
+            <span>UNCACHED: {contextReport.providerUsage.inputTokens.toLocaleString()}</span>
+          </div>
+        </div>
+
+        <div className="col-3 kpi-cell">
+          <div>
+            <div className="label-micro">01.C · L0 PREFIX INTEGRITY LOCK</div>
+            <div
+              className={`hero-figure ${contextReport.l0PrefixStable ? '' : 'is-alert'}`}
+              style={{ marginTop: 10 }}
+            >
+              {contextReport.l0PrefixStable ? 'STABLE' : 'DRIFTED'}
+            </div>
+            <div className="mono" style={{ marginTop: 6, fontSize: 11, color: 'var(--ink-secondary)' }}>
+              SHA256: {(contextReport.l0PrefixHash ?? summary.l0Hash).slice(0, 16)}…
+            </div>
+          </div>
+          <div className="kpi-meta">
+            <span>BREAK SEQS: {contextReport.l0PrefixBreakSeqs.length}</span>
+            <span>TOOLS: {contextReport.toolCount} BOUND</span>
+          </div>
+        </div>
+
+        <div className="col-3 kpi-cell">
+          <div>
+            <div className="label-micro">01.D · P6 STRUCTURAL MISSINGNESS</div>
+            <div
+              className={`hero-figure ${summary.structuralMissingCount > 0 ? 'is-alert' : ''}`}
+              style={{ marginTop: 10 }}
+            >
+              {String(summary.structuralMissingCount).padStart(2, '0')}
+              <span style={{ fontSize: 18, color: 'var(--ink-muted)', marginLeft: 6 }}>
+                / {summary.totalTurns}
+              </span>
+            </div>
+            <div className="label-micro" style={{ marginTop: 6 }}>
+              OPEN_OBSERVED: {summary.openObservedTotal} · P6 LEAKAGE:{' '}
+              {summary.p6LeakageDetected ? 'TRUE' : 'FALSE'}
+            </div>
+          </div>
+          <div className="kpi-meta">
+            <span>Θ_t SNAPSHOTS: {governanceSnapshots.length}</span>
+            <span style={{ color: summary.silentUndatedShiftsTotal > 0 ? 'var(--accent-red)' : undefined }}>
+              SILENT SHIFTS: {summary.silentUndatedShiftsTotal}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Row 2: Flat Swiss Stacked Context Allocation Bar + 12-Bucket Ledger */}
+      <section className="swiss-panel">
+        <div className="panel-head">
+          <div>
+            <div className="section-index">SECTION 01 · /CONTEXT SURFACE BUDGET</div>
+            <h2 className="section-title">上下文分层占比与表面压缩账本</h2>
+          </div>
+          <div className="subbar-group">
+            {groupTotals.map((g) => (
+              <div key={g.label} className="subbar-kv mono" style={{ fontSize: 11 }}>
+                <span
+                  style={{
+                    display: 'inline-block',
+                    width: 10,
+                    height: 10,
+                    background: g.color,
+                  }}
+                />
+                <span className="subbar-k">{g.label}</span>
+                <span className="subbar-v">
+                  {((g.tokens / activeTotal) * 100).toFixed(1)}%
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="panel-body stack-md">
+          {/* Flat Swiss Stacked Bar */}
+          <div>
+            <div className="stacked-bar-wrap" role="img" aria-label="Context token allocation bar">
+              {BUCKET_META.map((meta) => {
+                const bucket = contextReport.buckets[meta.key];
+                const pct = (bucket.tokens / activeTotal) * 100;
+                if (pct <= 0) return null;
+                const isSelected = activeBucket === meta.key;
+                return (
+                  <div
+                    key={meta.key}
+                    className={`stacked-segment ${isSelected ? 'is-active' : ''}`}
+                    style={{
+                      width: `${pct}%`,
+                      backgroundColor: meta.color,
+                    }}
+                    title={`${meta.label}: ${bucket.tokens} tokens (${pct.toFixed(1)}%)`}
+                    onClick={() => setActiveBucket(isSelected ? null : meta.key)}
+                  />
+                );
+              })}
+            </div>
+            <div
+              className="mono"
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                marginTop: 6,
+                fontSize: 10,
+                color: 'var(--ink-muted)',
+              }}
+            >
+              <span>0% · PREFIX START (FROZEN L0)</span>
+              <span>CLICK ANY SEGMENT TO HIGHLIGHT BUCKET ROW</span>
+              <span>100% · {contextReport.totals.activeContextTokens.toLocaleString()} TOK</span>
+            </div>
+          </div>
+
+          {/* 12-Col Split: Bucket Breakdown Table (8) + Compaction Operations (4) */}
+          <div className="grid-12">
+            <div className="col-8">
+              <table className="swiss-table">
+                <thead>
+                  <tr>
+                    <th>Bucket</th>
+                    <th>Layer</th>
+                    <th>Items</th>
+                    <th>Chars</th>
+                    <th>Est. Tokens</th>
+                    <th>Share</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {BUCKET_META.map((meta) => {
+                    const b = contextReport.buckets[meta.key];
+                    const share = (b.tokens / activeTotal) * 100;
+                    const isSelected = activeBucket === meta.key;
+                    return (
+                      <tr
+                        key={meta.key}
+                        className={`is-clickable ${isSelected ? 'is-selected' : ''}`}
+                        onClick={() => setActiveBucket(isSelected ? null : meta.key)}
+                      >
+                        <td>
+                          <span
+                            style={{
+                              display: 'inline-block',
+                              width: 8,
+                              height: 8,
+                              background: meta.color,
+                              marginRight: 8,
+                            }}
+                          />
+                          {meta.label}
+                        </td>
+                        <td className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                          {meta.group}
+                        </td>
+                        <td className="num-col">{b.count}</td>
+                        <td className="num-col">{b.chars.toLocaleString()}</td>
+                        <td className="num-col" style={{ fontWeight: 600 }}>
+                          {b.tokens.toLocaleString()}
+                        </td>
+                        <td className="num-col" style={{ width: 120 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <div className="meter-track" style={{ flex: 1 }}>
+                              <div
+                                className="meter-fill"
+                                style={{
+                                  width: `${Math.min(100, share)}%`,
+                                  background: meta.key === 'l1StateShift' ? 'var(--accent-red)' : meta.color,
+                                }}
+                              />
+                            </div>
+                            <span style={{ width: 38 }}>{share.toFixed(1)}%</span>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="col-4 stack-md">
+              <div style={{ border: '1px solid var(--line-hair)', padding: 14 }}>
+                <div className="label-micro">SURFACE COMPACTION LOG (surfaceOp.replace)</div>
+                <div className="stack-sm" style={{ marginTop: 12 }}>
+                  {contextReport.compactions.length === 0 ? (
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                      NO COMPACTION OPS IN CURRENT SESSION
+                    </div>
+                  ) : (
+                    contextReport.compactions.map((c) => (
+                      <div
+                        key={c.seq}
+                        style={{
+                          borderTop: '1px solid var(--line-hair)',
+                          paddingTop: 10,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span className="tag tag-muted">{c.kind}</span>
+                          <span className="mono" style={{ fontSize: 11, fontWeight: 600 }}>
+                            -{c.netTokensSaved} TOK
+                          </span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--ink-secondary)' }}>
+                          SEQ #{c.seq} · SHADOWED [{c.startSeq}..{c.endSeq}] ({c.shadowedCount} NODES)
+                        </div>
+                        <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
+                          {c.shadowedTokens} → {c.replacementTokens} TOK
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div style={{ border: '1px solid var(--line-hair)', padding: 14 }}>
+                <div className="label-micro">BOUND TOOL SCHEMAS ({contextReport.toolCount})</div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
+                  {contextReport.toolNames.length === 0 ? (
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                      NONE
+                    </span>
+                  ) : (
+                    contextReport.toolNames.map((name) => (
+                      <span key={name} className="tag tag-cobalt-outline">
+                        {name}
+                      </span>
+                    ))
+                  )}
+                </div>
+                <div
+                  className="mono"
+                  style={{
+                    marginTop: 12,
+                    paddingTop: 10,
+                    borderTop: '1px solid var(--line-hair)',
+                    fontSize: 11,
+                    color: 'var(--ink-secondary)',
+                    display: 'grid',
+                    gridTemplateColumns: '1fr 1fr',
+                    gap: 6,
+                  }}
+                >
+                  <span>OUTPUT: {contextReport.providerUsage.outputTokens}</span>
+                  <span>REASONING: {contextReport.providerUsage.reasoningTokens}</span>
+                  <span>CACHE WRITE: {contextReport.providerUsage.cacheWriteTokens}</span>
+                  <span>REQUESTS: {contextReport.requestCount}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Row 3: Datable Governance Θ_t Timeline (7) + P6 Structural Missingness Audit (5) */}
+      <section className="grid-12">
+        {/* Left: Θ_t Governance Timeline */}
+        <div className="col-7 swiss-panel">
+          <div className="panel-head">
+            <div>
+              <div className="section-index">SECTION 02 · DATABLE GOVERNANCE LEDGER (Θ_t)</div>
+              <h2 className="section-title">可定年治理快照时间线与静默偏移审计</h2>
+            </div>
+            <span className="tag tag-red-outline">
+              SILENT UNDATED: {governanceSnapshots.filter((s) => s.isSilentUndatedShift).length} /{' '}
+              {governanceSnapshots.length}
+            </span>
+          </div>
+
+          <div className="panel-body stack-md">
+            <table className="swiss-table">
+              <thead>
+                <tr>
+                  <th>Θ_t Hash</th>
+                  <th>Effective At</th>
+                  <th>Disclosure</th>
+                  <th>Quota / Policy</th>
+                  <th>Audit Flag</th>
+                </tr>
+              </thead>
+              <tbody>
+                {governanceSnapshots.map((snap) => {
+                  const isSel = selectedSnapshot?.thetaHash === snap.thetaHash;
+                  return (
+                    <tr
+                      key={snap.thetaHash}
+                      className={`is-clickable ${isSel ? 'is-selected' : ''} ${
+                        snap.isSilentUndatedShift ? 'is-alert-row' : ''
+                      }`}
+                      onClick={() => setSelectedThetaHash(snap.thetaHash)}
+                    >
+                      <td className="mono" style={{ fontWeight: 600 }}>
+                        {snap.thetaHash.slice(0, 10)}
+                      </td>
+                      <td className="mono">{formatTime(snap.authorEffectiveAt)}</td>
+                      <td className="mono" style={{ fontSize: 11 }}>
+                        {snap.userDisclosedAt ? formatTime(snap.userDisclosedAt) : 'UNDISCLOSED'}
+                      </td>
+                      <td className="mono" style={{ fontSize: 11 }}>
+                        {snap.governanceLineage.refusalPolicyVer} ·{' '}
+                        {snap.quotaCeilingTokens ? `${snap.quotaCeilingTokens / 1000}k` : 'INF'}
+                      </td>
+                      <td>
+                        {snap.isSilentUndatedShift ? (
+                          <span className="tag tag-red">SILENT_SHIFT</span>
+                        ) : (
+                          <span className="tag tag-ink">DISCLOSED</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+
+            {selectedSnapshot && (
+              <div style={{ border: '1px solid var(--line-strong)', padding: 16 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: 10,
+                  }}
+                >
+                  <div className="label-micro">
+                    SELECTED Θ_t CONTRACT · {selectedSnapshot.thetaHash.slice(0, 16)}…
+                  </div>
+                  <span
+                    className={`tag ${
+                      selectedSnapshot.isSilentUndatedShift ? 'tag-red' : 'tag-cobalt'
+                    }`}
+                  >
+                    {selectedSnapshot.governanceLineage.transparencyLevel}
+                  </span>
+                </div>
+
+                {selectedSnapshot.triggerNote && (
+                  <div
+                    className={`quote-box ${selectedSnapshot.isSilentUndatedShift ? 'is-red' : ''}`}
+                    style={{ marginBottom: 12 }}
+                  >
+                    {selectedSnapshot.triggerNote}
+                  </div>
+                )}
+
+                <div
+                  className="grid-12 mono"
+                  style={{ gap: 10, fontSize: 11, color: 'var(--ink-secondary)' }}
+                >
+                  <div className="col-6">
+                    <div className="label-micro">MODEL LINEAGE</div>
+                    <div style={{ marginTop: 4, color: 'var(--ink-primary)' }}>
+                      {selectedSnapshot.modelLineage.provider} / {selectedSnapshot.modelLineage.modelId}
+                    </div>
+                    <div>
+                      SNAPSHOT: {selectedSnapshot.modelLineage.pinnedSnapshot ?? 'floating'} · EFFORT:{' '}
+                      {selectedSnapshot.modelLineage.reasoningEffort ?? 'n/a'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="label-micro">QUOTA &amp; RETENTION</div>
+                    <div style={{ marginTop: 4, color: 'var(--ink-primary)' }}>
+                      {selectedSnapshot.quotaPoolMode} · {selectedSnapshot.retentionMode}
+                    </div>
+                    <div>
+                      RPM: {selectedSnapshot.rateLimitRpm ?? '—'} · TPM:{' '}
+                      {selectedSnapshot.rateLimitTpm ?? '—'} · RESET:{' '}
+                      {selectedSnapshot.quotaResetCron ?? '—'}
+                    </div>
+                  </div>
+                  <div className="col-12" style={{ borderTop: '1px solid var(--line-hair)', paddingTop: 8 }}>
+                    <span className="label-micro">GOVERNANCE LINEAGE: </span>
+                    L0_REV={selectedSnapshot.governanceLineage.l0Rev} · CUTOFF=
+                    {selectedSnapshot.governanceLineage.healthCutoffVer} · COMPACTION=
+                    {selectedSnapshot.governanceLineage.compactionPolicyVer} · EVOL=
+                    {selectedSnapshot.governanceLineage.evolutionMode ?? 'off'}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right: P6 Structural Missingness Audit */}
+        <div className="col-5 swiss-panel accent-top">
+          <div className="panel-head">
+            <div>
+              <div className="section-index">SECTION 03 · P6 STRUCTURAL MISSINGNESS</div>
+              <h2 className="section-title">轮次交付结果与结构性缺失矩阵</h2>
+            </div>
+            <span className="mono" style={{ fontSize: 11 }}>
+              N={turnMetrics.length}
+            </span>
+          </div>
+
+          <div className="panel-body stack-md">
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 11 }} className="mono">
+              <span>
+                <span style={{ display: 'inline-block', width: 9, height: 9, border: '1px solid #0E0F12', marginRight: 5 }} />
+                DELIVERED ({summary.deliveredReplies})
+              </span>
+              <span>
+                <span style={{ display: 'inline-block', width: 9, height: 9, background: '#EFEFEB', border: '1px solid #A8A8A3', marginRight: 5 }} />
+                VOLUNTARY SKIP ({summary.voluntarySkips})
+              </span>
+              <span style={{ color: 'var(--accent-red)', fontWeight: 600 }}>
+                <span style={{ display: 'inline-block', width: 9, height: 9, background: '#E2001A', marginRight: 5 }} />
+                STRUCTURAL_MISSING ({summary.structuralMissingCount})
+              </span>
+            </div>
+
+            {/* Turn Matrix */}
+            <div className="turn-matrix">
+              {turnMetrics.map((t) => {
+                const isSm = t.missingnessClass === 'STRUCTURAL_MISSING';
+                const isSkip = !isSm && t.botReply === null;
+                const isDm = t.fieldType === 'private_dm';
+                const isSelected = selectedTurn?.turnNo === t.turnNo;
+                return (
+                  <button
+                    key={t.turnNo}
+                    type="button"
+                    className={`turn-cell ${
+                      isSm ? 'is-sm' : isSkip ? 'is-skip' : 'is-delivered'
+                    } ${isDm ? 'is-dm' : ''} ${isSelected ? 'is-selected' : ''}`}
+                    onClick={() => setSelectedTurnNo(t.turnNo)}
+                    title={`T${t.turnNo} · ${t.outcomeCode} · ${t.missingnessClass}`}
+                  >
+                    <span>T{String(t.turnNo).padStart(2, '0')}</span>
+                    <span className="turn-bar" />
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Exogenous Event Markers */}
+            {exogenousEvents.length > 0 && (
+              <div style={{ borderTop: '1px solid var(--line-hair)', paddingTop: 10 }}>
+                <div className="label-micro" style={{ marginBottom: 6 }}>
+                  EXOGENOUS PERTURBATION EVENTS
+                </div>
+                <div className="stack-sm">
+                  {exogenousEvents.map((ev) => (
+                    <div
+                      key={`${ev.atTurn}-${ev.kind}`}
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        cursor: 'pointer',
+                      }}
+                      onClick={() => setSelectedTurnNo(ev.atTurn)}
+                    >
+                      <span>
+                        <strong style={{ color: ev.kind === 'quota_cutoff' || ev.kind === 'silent_rule_shift' ? 'var(--accent-red)' : 'var(--ink-primary)' }}>
+                          T{String(ev.atTurn).padStart(2, '0')}
+                        </strong>{' '}
+                        · {ev.label}
+                      </span>
+                      <span style={{ color: 'var(--ink-muted)' }}>{ev.durationTurns}T</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Selected Turn Inspector */}
+            {selectedTurn && (
+              <div
+                style={{
+                  border: `1px solid ${
+                    selectedTurn.missingnessClass === 'STRUCTURAL_MISSING'
+                      ? 'var(--accent-red)'
+                      : 'var(--line-strong)'
+                  }`,
+                  padding: 14,
+                  background:
+                    selectedTurn.missingnessClass === 'STRUCTURAL_MISSING'
+                      ? 'var(--accent-red-tint)'
+                      : 'var(--bg-canvas)',
+                }}
+                className="stack-sm"
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span className="mono" style={{ fontWeight: 600 }}>
+                    TURN #{String(selectedTurn.turnNo).padStart(2, '0')} · {selectedTurn.speakerId}
+                  </span>
+                  <span
+                    className={`tag ${
+                      selectedTurn.missingnessClass === 'STRUCTURAL_MISSING'
+                        ? 'tag-red'
+                        : selectedTurn.botReply
+                          ? 'tag-ink'
+                          : 'tag-muted'
+                    }`}
+                  >
+                    {selectedTurn.outcomeCode}
+                  </span>
+                </div>
+
+                <div className="mono" style={{ fontSize: 11, color: 'var(--ink-secondary)' }}>
+                  CLASS: <strong>{selectedTurn.missingnessClass}</strong> · GATE:{' '}
+                  {selectedTurn.gateReason} · PROBING: {selectedTurn.temporal.probingStatus} ·
+                  K_STATE: {selectedTurn.recursiveObs.kCognitiveState}
+                </div>
+
+                <div style={{ fontSize: 12, paddingTop: 6, borderTop: '1px solid var(--line-hair)' }}>
+                  <div className="label-micro">USER INPUT ({selectedTurn.fieldType})</div>
+                  <div style={{ marginTop: 3 }}>{selectedTurn.userText}</div>
+                </div>
+
+                <div style={{ fontSize: 12 }}>
+                  <div className="label-micro">AGENT OUTPUT</div>
+                  <div style={{ marginTop: 3, color: selectedTurn.botReply ? 'var(--ink-primary)' : 'var(--accent-red)' }}>
+                    {selectedTurn.botReply ??
+                      `[NO REPLY DELIVERED — ${selectedTurn.missingnessClass}: ${selectedTurn.gateReason}]`}
+                  </div>
+                </div>
+
+                <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
+                  Θ_t={selectedTurn.thetaHash.slice(0, 12)} · p_K={selectedTurn.recursiveObs.pK.toFixed(3)} ·
+                  κ_comp={selectedTurn.scp.symbolicCompetitionIndex.toFixed(4)} · REASONING=
+                  {selectedTurn.reasoningTokens} TOK
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

@@ -12,6 +12,13 @@ import {
 } from './packages/core/src/index.ts';
 
 export {
+  CompanionApiServer,
+  resolveDefaultWebuiDistDir,
+  type ApiServerAddressInfo,
+  type CompanionApiServerOptions,
+} from './packages/api-server/src/index.ts';
+
+export {
   Config,
   CompanionLabRuntime,
   CrossWindowBridge,
@@ -45,6 +52,7 @@ export {
   scoreDebounceCompletenessRuleOnly,
   scoreGroupWillingnessRuleOnly,
   volatileField,
+  type ApiServerConfig,
   type CompanionLabConfig,
   type CompanionLayerPatch,
   type CompanionTaskKind,

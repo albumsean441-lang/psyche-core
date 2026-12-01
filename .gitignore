@@ -4,6 +4,8 @@ runs/
 # Node / TypeScript
 node_modules/
 dist/
+!apps/webui/dist/
+!apps/webui/dist/**
 .turbo/
 coverage/
 

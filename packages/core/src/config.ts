@@ -22,10 +22,20 @@ export interface AutoBindScopeConfig {
   readonly personName?: string;
 }
 
+export interface ApiServerConfig {
+  readonly enabled: boolean;
+  readonly host?: string;
+  readonly port?: number;
+  readonly authToken?: string;
+  readonly authTokenEnv?: string;
+  readonly staticDir?: string;
+}
+
 export interface CompanionLabConfig {
   readonly dbPath: string;
   readonly roleId?: string;
   readonly autoBindDefaultScope?: AutoBindScopeConfig;
+  readonly apiServer?: ApiServerConfig;
   readonly sidecar: {
     readonly enabled: boolean;
     readonly url?: string;
@@ -63,6 +73,11 @@ export function defaultCompanionLabConfig(dbPath: string): CompanionLabConfig {
   return {
     dbPath,
     roleId: 'companion-default',
+    apiServer: {
+      enabled: false,
+      host: '127.0.0.1',
+      port: 3789,
+    },
     sidecar: {
       enabled: true,
       host: '127.0.0.1',
@@ -104,13 +119,16 @@ export function defaultCompanionLabConfig(dbPath: string): CompanionLabConfig {
  */
 export function resolveCompanionLabConfig(raw: Record<string, unknown> | CompanionLabConfig | undefined): CompanionLabConfig {
   const input = (raw ?? {}) as Record<string, unknown>;
-  const base = defaultCompanionLabConfig(
+  const resolvedDbPath =
     typeof input.dbPath === 'string' && input.dbPath.trim().length > 0
       ? input.dbPath.trim()
-      : ':memory:',
-  );
+      : process.env.DSH_HOME && process.env.DSH_HOME.trim().length > 0
+        ? join(process.env.DSH_HOME.trim(), 'companion-lab', 'companion.sqlite3')
+        : ':memory:';
+  const base = defaultCompanionLabConfig(resolvedDbPath);
 
   const rawSidecar = (input.sidecar && typeof input.sidecar === 'object' ? input.sidecar : {}) as Record<string, unknown>;
+  const rawApiServer = (input.apiServer && typeof input.apiServer === 'object' ? input.apiServer : {}) as Record<string, unknown>;
   const rawExp = (input.experiment && typeof input.experiment === 'object' ? input.experiment : {}) as Record<string, unknown>;
   const rawScp = (input.scp && typeof input.scp === 'object' ? input.scp : {}) as Record<string, unknown>;
   const rawTemporal = (input.temporal && typeof input.temporal === 'object' ? input.temporal : {}) as Record<string, unknown>;
@@ -157,6 +175,29 @@ export function resolveCompanionLabConfig(raw: Record<string, unknown> | Compani
     dbPath: base.dbPath,
     roleId: typeof input.roleId === 'string' && input.roleId.trim() ? input.roleId.trim() : base.roleId,
     autoBindDefaultScope,
+    apiServer: {
+      enabled: rawApiServer.enabled !== undefined ? Boolean(rawApiServer.enabled) : Boolean(base.apiServer?.enabled ?? false),
+      host:
+        typeof rawApiServer.host === 'string' && rawApiServer.host.trim()
+          ? rawApiServer.host.trim()
+          : base.apiServer?.host ?? '127.0.0.1',
+      port:
+        typeof rawApiServer.port === 'number' && Number.isFinite(rawApiServer.port)
+          ? rawApiServer.port
+          : base.apiServer?.port ?? 3789,
+      authToken:
+        typeof rawApiServer.authToken === 'string' && rawApiServer.authToken.trim()
+          ? rawApiServer.authToken.trim()
+          : undefined,
+      authTokenEnv:
+        typeof rawApiServer.authTokenEnv === 'string' && rawApiServer.authTokenEnv.trim()
+          ? rawApiServer.authTokenEnv.trim()
+          : undefined,
+      staticDir:
+        typeof rawApiServer.staticDir === 'string' && rawApiServer.staticDir.trim()
+          ? rawApiServer.staticDir.trim()
+          : undefined,
+    },
     sidecar: {
       enabled: rawSidecar.enabled !== undefined ? Boolean(rawSidecar.enabled) : base.sidecar.enabled,
       url: typeof rawSidecar.url === 'string' && rawSidecar.url.trim() ? rawSidecar.url.trim() : undefined,
@@ -367,7 +408,7 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
   };
 
   return z.object({
-    dbPath: looseStr(':memory:'),
+    dbPath: looseStr(''),
     roleId: looseStr('companion-default'),
     autoBindDefaultScope: z.object({
       enabled: z.boolean().default(false),
@@ -390,6 +431,16 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
         host: looseStr('127.0.0.1'),
         port: z.number().default(0),
         budgetMs: volatileNum(250, 50),
+      })
+      .default({}),
+    apiServer: z
+      .object({
+        enabled: z.boolean().default(false),
+        host: looseStr('127.0.0.1'),
+        port: z.number().default(3789),
+        authToken: z.string(),
+        authTokenEnv: looseStr('COMPANION_API_TOKEN'),
+        staticDir: z.string(),
       })
       .default({}),
     embeddings: z

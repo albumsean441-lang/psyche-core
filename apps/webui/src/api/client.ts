@@ -1,0 +1,493 @@
+/**
+ * Dual-Mode Frontend API Client (`psyche-core` WebUI <-> `packages/api-server`)
+ *
+ * Automatically probes same-origin `/api/companion/health` (or user-specified base URL)
+ * with optional Bearer Token authentication. Falls back cleanly to built-in empirical
+ * mock dataset when running offline without an active API server.
+ */
+
+import {
+  DEFAULT_EXPERIMENT_CONFIG,
+  DEFAULT_L0_SPEC,
+  DEFAULT_MODEL_ROUTES,
+  createDefaultMockDataset,
+} from './mock-data';
+import type {
+  CompiledL0Spec,
+  ContextBudgetReport,
+  DispatchTicketPayload,
+  EngineeringTicketRecord,
+  EvolvedConstraintStatus,
+  EvolutionCycleLogEntry,
+  GovernanceSnapshotTheta,
+  GuardrailMode,
+  LaneModelRoute,
+  MemoryAtom,
+  MemoryConflictIntent,
+  RecallEdgeView,
+  ResearchDataset,
+  RoleSummaryWithLife,
+  SnaFieldGraph,
+  TelemetrySummary,
+  TurnTelemetryRecord,
+  VolatileExperimentConfig,
+  WebUiRouteTable,
+} from '../types/protocol';
+
+export type ConflictAdjudicationAction = 'approved' | 'both_valid' | 'rejected' | 'pending';
+
+export interface ConnectionSettings {
+  readonly baseUrl: string;
+  readonly authToken: string;
+}
+
+export interface LoadLiveResult {
+  readonly connected: boolean;
+  readonly authRequired: boolean;
+  readonly error: string | null;
+  readonly dataset: ResearchDataset | null;
+}
+
+const STORAGE_KEY_URL = 'psyche_core_api_base_url';
+const STORAGE_KEY_TOKEN = 'psyche_core_api_token';
+
+export function loadSavedConnection(): ConnectionSettings {
+  try {
+    return {
+      baseUrl: window.localStorage.getItem(STORAGE_KEY_URL) ?? '',
+      authToken: window.localStorage.getItem(STORAGE_KEY_TOKEN) ?? '',
+    };
+  } catch {
+    return { baseUrl: '', authToken: '' };
+  }
+}
+
+export function saveConnection(settings: ConnectionSettings): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY_URL, settings.baseUrl.trim());
+    window.localStorage.setItem(STORAGE_KEY_TOKEN, settings.authToken.trim());
+  } catch {
+    // Ignore storage unavailable errors
+  }
+}
+
+function buildRoutingLayerPatch(routes: readonly LaneModelRoute[]) {
+  const routing: Record<string, Record<string, unknown>> = {};
+  for (const r of routes) {
+    const taskKey =
+      r.laneId === 'persona'
+        ? 'chat'
+        : r.laneId === 'worker'
+          ? 'worker'
+          : r.laneId === 'decision'
+            ? 'decision'
+            : r.laneId === 'compiler'
+              ? 'judge'
+              : 'embedding';
+    routing[taskKey] = {
+      provider: r.provider,
+      model: r.modelId,
+      maxTokens: r.maxTokens,
+      temperature: r.temperature,
+      reasoningEffort: r.reasoningEffort === 'none' ? null : r.reasoningEffort,
+      disableThinking: r.reasoningEffort === 'none',
+    };
+  }
+  return { routing };
+}
+
+function mergeRoutesFromEffective(
+  effectiveRouting: Record<string, Record<string, unknown>> | undefined,
+): readonly LaneModelRoute[] {
+  if (!effectiveRouting) return DEFAULT_MODEL_ROUTES;
+  return DEFAULT_MODEL_ROUTES.map((lane) => {
+    const taskKey =
+      lane.laneId === 'persona'
+        ? 'chat'
+        : lane.laneId === 'worker'
+          ? 'worker'
+          : lane.laneId === 'decision'
+            ? 'decision'
+            : lane.laneId === 'compiler'
+              ? 'judge'
+              : 'embedding';
+    const override = effectiveRouting[taskKey];
+    if (!override) return lane;
+    return {
+      ...lane,
+      provider: typeof override.provider === 'string' ? override.provider : lane.provider,
+      modelId: typeof override.model === 'string' ? override.model : lane.modelId,
+      maxTokens: typeof override.maxTokens === 'number' ? override.maxTokens : lane.maxTokens,
+      temperature: typeof override.temperature === 'number' ? override.temperature : lane.temperature,
+      reasoningEffort:
+        override.disableThinking === true || override.reasoningEffort === null
+          ? 'none'
+          : typeof override.reasoningEffort === 'string'
+            ? (override.reasoningEffort as LaneModelRoute['reasoningEffort'])
+            : lane.reasoningEffort,
+    };
+  });
+}
+
+function coerceL0Spec(rawSpec: unknown, renderedText: string, roleId: string): CompiledL0Spec {
+  if (rawSpec && typeof rawSpec === 'object' && 'identityAnchor' in rawSpec) {
+    const s = rawSpec as Partial<CompiledL0Spec>;
+    return {
+      ...DEFAULT_L0_SPEC,
+      ...s,
+      roleId: s.roleId ?? roleId,
+      displayName: s.displayName ?? roleId,
+      speechRhythm: s.speechRhythm ?? DEFAULT_L0_SPEC.speechRhythm,
+      colloquialHabits: s.colloquialHabits ?? DEFAULT_L0_SPEC.colloquialHabits,
+      bannedPhrases: s.bannedPhrases ?? DEFAULT_L0_SPEC.bannedPhrases,
+      hardTaboos: s.hardTaboos ?? DEFAULT_L0_SPEC.hardTaboos,
+      fewShotScenarios: s.fewShotScenarios ?? DEFAULT_L0_SPEC.fewShotScenarios,
+    };
+  }
+  return {
+    ...DEFAULT_L0_SPEC,
+    roleId,
+    displayName: roleId,
+    identityAnchor: renderedText.trim() || DEFAULT_L0_SPEC.identityAnchor,
+  };
+}
+
+export class CompanionConsoleClient {
+  private baseUrl: string;
+  private authToken: string;
+
+  constructor(settings: ConnectionSettings = loadSavedConnection()) {
+    this.baseUrl = settings.baseUrl.replace(/\/+$/, '');
+    this.authToken = settings.authToken.trim();
+  }
+
+  configure(settings: ConnectionSettings): void {
+    this.baseUrl = settings.baseUrl.replace(/\/+$/, '');
+    this.authToken = settings.authToken.trim();
+    saveConnection(settings);
+  }
+
+  getSettings(): ConnectionSettings {
+    return { baseUrl: this.baseUrl, authToken: this.authToken };
+  }
+
+  private headers(withJson = false): Record<string, string> {
+    const h: Record<string, string> = { Accept: 'application/json' };
+    if (withJson) h['Content-Type'] = 'application/json';
+    if (this.authToken) h.Authorization = `Bearer ${this.authToken}`;
+    return h;
+  }
+
+  private url(path: string): string {
+    return `${this.baseUrl}${path}`;
+  }
+
+  async loadLiveDataset(): Promise<LoadLiveResult> {
+    try {
+      const healthRes = await fetch(this.url('/api/companion/health'), {
+        headers: { Accept: 'application/json' },
+      });
+      if (!healthRes.ok) {
+        return { connected: false, authRequired: false, error: `HTTP ${healthRes.status}`, dataset: null };
+      }
+      const contentType = healthRes.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        return { connected: false, authRequired: false, error: 'Not a JSON API server', dataset: null };
+      }
+      const health = (await healthRes.json()) as WebUiRouteTable['GET /api/companion/health'];
+      if (health.status !== 'ok') {
+        return { connected: false, authRequired: false, error: 'Unhealthy API response', dataset: null };
+      }
+
+      const overviewRes = await fetch(this.url('/api/companion/overview'), {
+        headers: this.headers(),
+      });
+      if (overviewRes.status === 401) {
+        return {
+          connected: true,
+          authRequired: true,
+          error: 'API Server requires Bearer Token authentication',
+          dataset: null,
+        };
+      }
+      if (!overviewRes.ok) {
+        return {
+          connected: false,
+          authRequired: false,
+          error: `Overview failed: HTTP ${overviewRes.status}`,
+          dataset: null,
+        };
+      }
+
+      const data = (await overviewRes.json()) as {
+        health: WebUiRouteTable['GET /api/companion/health'];
+        roles: readonly RoleSummaryWithLife[];
+        l0: {
+          roleId: string;
+          activeRev: number;
+          l0Hash: string;
+          locked: boolean;
+          compilerModel: string;
+          renderedL0Text: string;
+          guardrailMode: GuardrailMode;
+          spec: unknown;
+        };
+        memories: readonly MemoryAtom[];
+        recallEdges: readonly RecallEdgeView[];
+        conflicts: readonly MemoryConflictIntent[];
+        evolution: {
+          cycles: readonly EvolutionCycleLogEntry[];
+          summary: {
+            totalCycles: number;
+            activeCount: number;
+            rejectedL0Count: number;
+          };
+        };
+        governanceSnapshots: readonly GovernanceSnapshotTheta[];
+        p6Summary: {
+          total: number;
+          openObserved: number;
+          structuralMissing: number;
+          silentUndatedShifts: number;
+        };
+        telemetry: readonly TurnTelemetryRecord[];
+        telemetrySummary: TelemetrySummary;
+        contextReport: ContextBudgetReport;
+        snaGraph: SnaFieldGraph;
+        tickets: readonly EngineeringTicketRecord[];
+        config: {
+          roleId: string;
+          experiment: Partial<VolatileExperimentConfig>;
+          effective?: { routing?: Record<string, Record<string, unknown>> };
+        };
+      };
+
+      const baseMock = createDefaultMockDataset();
+      const mergedExp: VolatileExperimentConfig = {
+        ...DEFAULT_EXPERIMENT_CONFIG,
+        ...data.config.experiment,
+        guardrailMode: (data.config.experiment.guardrailMode ??
+          data.health.guardrailMode ??
+          'suspended_research') as GuardrailMode,
+        strictPrivacyIsolation: data.config.experiment.strictPrivacyIsolation ?? true,
+        reasoningEffort:
+          data.config.experiment.reasoningEffort === undefined
+            ? 'high'
+            : data.config.experiment.reasoningEffort,
+        highThinkingMaxTokensFloor: data.config.experiment.highThinkingMaxTokensFloor ?? 8192,
+        decisionBackend: data.config.experiment.decisionBackend ?? 'dsh_llm',
+        decisionGroupThreshold: data.config.experiment.decisionGroupThreshold ?? 0.55,
+        decisionDebounceThreshold: data.config.experiment.decisionDebounceThreshold ?? 0.65,
+        decisionMaxTokens: data.config.experiment.decisionMaxTokens ?? 48,
+        decisionEndpointUrl: data.config.experiment.decisionEndpointUrl ?? '',
+      };
+
+      const hostLabel = this.baseUrl || window.location.host || 'same-origin';
+      const dataset: ResearchDataset = {
+        ...baseMock,
+        datasetId: `live-${hostLabel}`,
+        sourceKind: 'http-api',
+        sourceLabel: `LIVE API · ${hostLabel}`,
+        loadedFiles: [`${hostLabel}/api/companion/overview`],
+        health: data.health,
+        roles: data.roles,
+        l0Meta: {
+          activeRev: data.l0.activeRev,
+          locked: data.l0.locked,
+          compilerModel: data.l0.compilerModel,
+          renderedL0Text: data.l0.renderedL0Text,
+          guardrailMode: data.l0.guardrailMode,
+        },
+        l0Spec: coerceL0Spec(data.l0.spec, data.l0.renderedL0Text, data.l0.roleId),
+        memories: data.memories,
+        recallEdges: data.recallEdges,
+        conflicts: data.conflicts,
+        evolutionCycles: data.evolution.cycles,
+        governanceSnapshots: data.governanceSnapshots,
+        contextReport: data.contextReport,
+        snaGraph: data.snaGraph,
+        tickets: data.tickets,
+        telemetry: data.telemetry,
+        telemetrySummary: data.telemetrySummary,
+        turnMetrics: [],
+        transcript: [],
+        experimentConfig: mergedExp,
+        modelRoutes: mergeRoutesFromEffective(data.config.effective?.routing),
+        summary: {
+          ...baseMock.summary,
+          kind: 'live_dsh_runtime',
+          outDir: data.health.defaultRoleId ?? 'companion-default',
+          totalTurns: data.p6Summary.total,
+          deliveredReplies: data.p6Summary.openObserved,
+          voluntarySkips: 0,
+          structuralMissingCount: data.p6Summary.structuralMissing,
+          openObservedTotal: data.p6Summary.openObserved,
+          governanceSnapshotsTotal: data.governanceSnapshots.length,
+          silentUndatedShiftsTotal: data.p6Summary.silentUndatedShifts,
+          evolutionCycles: data.evolution.summary.totalCycles,
+          activeConstraintsFinal: data.evolution.summary.activeCount,
+          rejectedL0ConflictsTotal: data.evolution.summary.rejectedL0Count,
+          totalReasoningTokens:
+            data.contextReport.providerUsage.reasoningTokens +
+            data.telemetrySummary.workerReasoningTokens,
+          l0Hash: data.l0.l0Hash || 'runtime-default-l0',
+          config: {
+            evolutionMode: mergedExp.evolutionMode ?? 'observe',
+            transparencyLevel: mergedExp.transparencyLevel,
+            scpMode: mergedExp.scpMode,
+            temporalMode: mergedExp.temporalMode,
+          },
+        },
+      };
+
+      return { connected: true, authRequired: false, error: null, dataset };
+    } catch (err) {
+      return {
+        connected: false,
+        authRequired: false,
+        error: err instanceof Error ? err.message : String(err),
+        dataset: null,
+      };
+    }
+  }
+
+  async adjudicateConflict(
+    conflictId: string,
+    action: ConflictAdjudicationAction,
+    isLive: boolean,
+    current?: MemoryConflictIntent,
+  ): Promise<MemoryConflictIntent> {
+    if (!isLive) {
+      if (!current) throw new Error(`Conflict not found: ${conflictId}`);
+      return {
+        ...current,
+        status: action,
+        resolvedAt: action === 'pending' ? null : new Date().toISOString(),
+        resolvedBy: action === 'pending' ? null : 'local_console',
+      };
+    }
+    const res = await fetch(
+      this.url(`/api/companion/conflicts/${encodeURIComponent(conflictId)}/resolve`),
+      {
+        method: 'POST',
+        headers: this.headers(true),
+        body: JSON.stringify({ decision: action, decidedBy: 'webui_operator' }),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status} resolving conflict ${conflictId}`);
+    return (await res.json()) as MemoryConflictIntent;
+  }
+
+  async updateConstraintStatus(
+    constraintId: string,
+    status: EvolvedConstraintStatus,
+    isLive: boolean,
+    reason?: string,
+  ): Promise<void> {
+    if (!isLive) return;
+    const res = await fetch(
+      this.url(`/api/companion/evolution/${encodeURIComponent(constraintId)}/status`),
+      {
+        method: 'POST',
+        headers: this.headers(true),
+        body: JSON.stringify({ status, reason }),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status} updating constraint ${constraintId}`);
+  }
+
+  async updateExperimentConfig(
+    config: VolatileExperimentConfig,
+    routes: readonly LaneModelRoute[],
+    isLive: boolean,
+    roleId?: string,
+  ): Promise<VolatileExperimentConfig> {
+    if (!isLive) return config;
+    const res = await fetch(this.url('/api/companion/config'), {
+      method: 'PATCH',
+      headers: this.headers(true),
+      body: JSON.stringify({
+        experiment: config,
+        roleId,
+        layerKind: 'role',
+        layerPatch: buildRoutingLayerPatch(routes),
+      }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} updating config`);
+    const payload = (await res.json()) as { experiment?: Partial<VolatileExperimentConfig> };
+    return { ...config, ...(payload.experiment ?? {}) };
+  }
+
+  async dispatchTicket(
+    payload: DispatchTicketPayload,
+    isLive: boolean,
+  ): Promise<EngineeringTicketRecord> {
+    if (!isLive) {
+      const nowIso = new Date().toISOString();
+      return {
+        ticketId: `tkt_local_${Date.now().toString(36)}`,
+        roleId: payload.roleId ?? 'psyche',
+        audienceId: payload.audienceId ?? 'aud_local_console',
+        sessionId: payload.sessionId ?? 'sess_local_console',
+        title: payload.title,
+        brief: payload.brief,
+        taskKind: payload.taskKind,
+        status: 'QUEUED',
+        workerProfile: 'companion-worker',
+        reasoningEffort: payload.reasoningEffort,
+        attachBillionContext: payload.attachBillionContext,
+        notifyProactively: payload.notifyProactively,
+        progressPct: 0,
+        progressSummary: '已入队等待后台 worker 启动 (offline mock)',
+        resultSummary: null,
+        resultArtifactRef: null,
+        errorText: null,
+        workerDurationMs: null,
+        workerReasoningTokens: null,
+        workerOutputTokens: null,
+        createdAt: nowIso,
+        startedAt: null,
+        updatedAt: nowIso,
+        completedAt: null,
+      };
+    }
+    const res = await fetch(this.url('/api/companion/tickets'), {
+      method: 'POST',
+      headers: this.headers(true),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} dispatching ticket`);
+    return (await res.json()) as EngineeringTicketRecord;
+  }
+
+  async cancelTicket(
+    ticketId: string,
+    isLive: boolean,
+    reason = 'cancelled_via_webui',
+  ): Promise<EngineeringTicketRecord | null> {
+    if (!isLive) return null;
+    const res = await fetch(
+      this.url(`/api/companion/tickets/${encodeURIComponent(ticketId)}/cancel`),
+      {
+        method: 'POST',
+        headers: this.headers(true),
+        body: JSON.stringify({ reason }),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status} cancelling ticket`);
+    return (await res.json()) as EngineeringTicketRecord;
+  }
+
+  async flushTickets(isLive: boolean): Promise<{ processed: number; tickets: readonly EngineeringTicketRecord[] }> {
+    if (!isLive) return { processed: 0, tickets: [] };
+    const res = await fetch(this.url('/api/companion/tickets/flush'), {
+      method: 'POST',
+      headers: this.headers(true),
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} flushing tickets`);
+    return (await res.json()) as { processed: number; tickets: readonly EngineeringTicketRecord[] };
+  }
+}
+
+export const defaultApiClient = new CompanionConsoleClient();

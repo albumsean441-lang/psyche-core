@@ -60,6 +60,10 @@ import {
   resolveDefaultPythonBin,
 } from '../../sidecar-client/src/index.ts';
 import {
+  CompanionApiServer,
+  type ApiServerAddressInfo,
+} from '../../api-server/src/index.ts';
+import {
   Config,
   resolveCompanionLabConfig,
   type CompanionLabConfig,
@@ -168,18 +172,21 @@ function stripUndefinedJson<T>(value: T): T {
 }
 
 function resolveDefaultPythonRoot(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(here, '../../../python'),
-    resolve(here, '../../python'),
-    resolve(process.cwd(), 'python'),
-  ];
-  for (const dir of candidates) {
-    if (existsSync(resolve(dir, 'companion_lab', 'server.py'))) {
-      return dir;
+  let cursor = dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 7; i += 1) {
+    const candidate = resolve(cursor, 'python');
+    if (existsSync(resolve(candidate, 'companion_lab', 'server.py'))) {
+      return candidate;
     }
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
   }
-  return candidates[0];
+  const cwdCandidate = resolve(process.cwd(), 'python');
+  if (existsSync(resolve(cwdCandidate, 'companion_lab', 'server.py'))) {
+    return cwdCandidate;
+  }
+  return resolve(dirname(fileURLToPath(import.meta.url)), '../../../python');
 }
 
 function buildDshPluginNoticeMessage(text: string, summary: string) {
@@ -247,6 +254,9 @@ export class CompanionLabRuntime {
   private sidecarClient: SidecarClient | null;
   private sidecarProcess: SidecarProcessManager | null = null;
   private sidecarStartPromise: Promise<SidecarClient | null> | null = null;
+  private apiServerInstance: CompanionApiServer | null = null;
+  private apiServerStartPromise: Promise<ApiServerAddressInfo | null> | null = null;
+  private latestObservedSession: { readonly id?: string; readonly events: readonly unknown[] } | null = null;
   private closed = false;
   private readonly llm?: DshLlmLike;
   private readonly decisionLlm?: DshLlmLike;
@@ -363,6 +373,56 @@ export class CompanionLabRuntime {
 
   get sidecar(): SidecarClient | null {
     return this.sidecarClient;
+  }
+
+  get apiServer(): CompanionApiServer | null {
+    return this.apiServerInstance;
+  }
+
+  get apiServerInfo(): ApiServerAddressInfo | null {
+    return this.apiServerInstance?.addressInfo ?? null;
+  }
+
+  recordObservedSession(session: { readonly id?: string; readonly events: readonly unknown[] } | null | undefined): void {
+    if (session && Array.isArray(session.events)) {
+      this.latestObservedSession = session;
+    }
+  }
+
+  async ensureApiServerStarted(): Promise<ApiServerAddressInfo | null> {
+    if (this.closed) return null;
+    if (this.apiServerInstance?.addressInfo) return this.apiServerInstance.addressInfo;
+    const apiCfg = this.config.apiServer;
+    if (!apiCfg?.enabled) return null;
+    if (this.apiServerStartPromise) return this.apiServerStartPromise;
+
+    this.apiServerStartPromise = (async () => {
+      const resolvedToken =
+        apiCfg.authToken ??
+        (apiCfg.authTokenEnv ? process.env[apiCfg.authTokenEnv] : undefined);
+      const srv = new CompanionApiServer(this, {
+        host: apiCfg.host ?? '127.0.0.1',
+        port: apiCfg.port ?? 3789,
+        authToken: resolvedToken,
+        staticDir: apiCfg.staticDir,
+        getLatestSession: () => this.latestObservedSession,
+      });
+      try {
+        const info = await srv.start();
+        if (this.closed) {
+          await srv.stop();
+          return null;
+        }
+        this.apiServerInstance = srv;
+        return info;
+      } catch {
+        await srv.stop().catch(() => {});
+        this.apiServerStartPromise = null;
+        return null;
+      }
+    })();
+
+    return this.apiServerStartPromise;
   }
 
   get activeL0Text(): string {
@@ -1268,6 +1328,7 @@ export class CompanionLabRuntime {
       `- Proactive (${resolved.settings.proactive.mode}): pendingOutbox=${pendingOutbox.length}, activeFollowupReview=${followups.length}, pendingEffects=${this.storage.domain.countPendingEffects()}`,
       `- Relationship Lock: address=${lock.preferredAddress ?? 'default'}, relation=${lock.roleRelation ?? 'default'}, boundaries=${lock.boundaries.length}`,
       `- Group Habits Active: ${activeHabits.length} | Config Revisions: inst=${resolved.revisions.installation}, role=${resolved.revisions.role}, field=${resolved.revisions.field}, aud=${resolved.revisions.audience}, sess=${resolved.revisions.session}`,
+      `- WebUI / API Server: ${this.apiServerInfo ? `${this.apiServerInfo.url} (auth=${this.apiServerInfo.authRequired ? 'bearer' : 'open'})` : 'disabled'}`,
     ];
     return lines.join('\n');
   }
@@ -1848,6 +1909,14 @@ export class CompanionLabRuntime {
   async closeAsync(): Promise<void> {
     this.closed = true;
     await this.effects.drain();
+    if (this.apiServerStartPromise) {
+      await this.apiServerStartPromise.catch(() => null);
+    }
+    if (this.apiServerInstance) {
+      await this.apiServerInstance.stop();
+      this.apiServerInstance = null;
+    }
+    this.apiServerStartPromise = null;
     if (this.sidecarStartPromise) {
       await this.sidecarStartPromise.catch(() => null);
     }
@@ -1863,6 +1932,11 @@ export class CompanionLabRuntime {
   close(): void {
     this.closed = true;
     void this.effects.drain();
+    if (this.apiServerInstance) {
+      void this.apiServerInstance.stop();
+      this.apiServerInstance = null;
+    }
+    this.apiServerStartPromise = null;
     if (this.sidecarProcess) {
       void this.sidecarProcess.stop();
       this.sidecarProcess = null;
@@ -2339,6 +2413,7 @@ export function mountCompanionLab(
       if (!userText) return decision;
 
       const nowIso = new Date().toISOString();
+      runtime.recordObservedSession(agent.session);
       runtime.ensureSessionBoundIfConfigured(agent.id, nowIso);
 
       try {
@@ -2430,6 +2505,21 @@ export function mountCompanionLab(
   // Kick off background Python Sidecar startup if enabled without an explicit URL
   if (config.sidecar.enabled && !config.sidecar.url) {
     void runtime.ensureSidecarStarted();
+  }
+
+  // Start optional Companion API Server & WebUI console if enabled
+  if (config.apiServer?.enabled) {
+    void runtime.ensureApiServerStarted().then((info) => {
+      if (info) {
+        ctx.logger?.info?.(
+          `dsh-companion-lab api-server listening on ${info.url} (auth=${info.authRequired ? 'bearer' : 'open'}, webui=${info.staticDir ? 'ready' : 'api-only'})`,
+        );
+      } else {
+        ctx.logger?.warn?.(
+          `dsh-companion-lab api-server failed to bind ${config.apiServer?.host ?? '127.0.0.1'}:${config.apiServer?.port ?? 3789}`,
+        );
+      }
+    });
   }
 
   if (ctx.effect) {

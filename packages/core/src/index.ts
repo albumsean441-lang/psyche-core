@@ -4,6 +4,7 @@ export {
   defaultCompanionLabConfig,
   resolveCompanionLabConfig,
   volatileField,
+  type ApiServerConfig,
   type AutoBindScopeConfig,
   type CompanionLabConfig,
   type SchemasteryLike,

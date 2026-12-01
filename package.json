@@ -1,16 +1,42 @@
 {
   "name": "dsh-companion-lab",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
-  "description": "Channel-agnostic DeepSeek Harness LivingMemory x Super-agent cognitive runtime and empirical research platform",
-  "main": "./index.ts",
+  "description": "psyche-core: Channel-agnostic DeepSeek Harness LivingMemory x Super-agent cognitive companion plugin, research lab, and WebUI console",
+  "keywords": [
+    "dsh-plugin",
+    "cordis-plugin",
+    "deepseek-harness",
+    "living-memory",
+    "super-agent",
+    "companion-ai"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/albumsean441-lang/psyche-core.git"
+  },
+  "homepage": "https://github.com/albumsean441-lang/psyche-core#readme",
+  "main": "./lib/index.js",
+  "bin": {
+    "psyche-api": "./lib/packages/api-server/src/cli.js"
+  },
   "exports": {
-    ".": "./index.ts",
+    ".": "./lib/index.js",
+    "./api-server": "./lib/packages/api-server/src/index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
+  "files": [
+    "lib/**",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "TODO.md",
+    "python/companion_lab/**/*.py",
+    "!python/companion_lab/tests/**",
+    "apps/webui/dist/**"
+  ],
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -32,6 +58,10 @@
     "@deepseek-ai/dsh-session": { "optional": true }
   },
   "scripts": {
+    "build:host": "node scripts/build-host.mjs",
+    "build:webui": "npm --prefix apps/webui run build",
+    "build": "node scripts/build-host.mjs && npm --prefix apps/webui run build",
+    "start:api": "node lib/packages/api-server/src/cli.js",
     "test:ts": "node --test \"packages/*/test/*.test.ts\" \"tests/*.test.ts\"",
     "test:py": "python -m unittest discover -s python/companion_lab/tests -v",
     "sandbox:replay": "node packages/sandbox/src/cli-replay.ts",
