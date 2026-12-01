@@ -411,3 +411,172 @@ test('mountCompanionLab starts optional apiServer on boot and releases TCP port 
     await runtime.closeAsync();
   }
 });
+
+test('CompanionApiServer exposes LivingMemory v2 atoms, archive/restore, sources, profiles, traces, decay & Louvain SNA', async () => {
+  const baseCfg = defaultCompanionLabConfig(':memory:');
+  const runtime = new CompanionLabRuntime({
+    ...baseCfg,
+    roleId: 'psyche',
+    sidecar: { ...baseCfg.sidecar, enabled: false },
+  });
+  seedRuntime(runtime);
+
+  const nowIso = '2026-12-02T01:10:00.000Z';
+  runtime.storage.living.insertFactAtom({
+    atomId: 'atm_api_01',
+    parentMemId: 'mem_old_tea',
+    roleId: 'psyche',
+    audienceId: 'aud_dm_alice',
+    visibility: 'private_only',
+    ownerPersonId: 'person_alice',
+    atomType: 'planned',
+    content: 'Expired test plan atom',
+    ttlDays: 1,
+    expiresAt: '2026-12-01T00:00:00.000Z',
+    nowIso: '2026-11-30T00:00:00.000Z',
+  });
+  runtime.storage.living.saveMemorySource({
+    memId: 'mem_old_tea',
+    roleId: 'psyche',
+    audienceId: 'aud_dm_alice',
+    visibility: 'private_only',
+    sessionId: 'sess_dm_alice',
+    messages: [{ role: 'user', speaker: 'Alice', text: 'I love oolong tea late at night.' }],
+    nowIso,
+  });
+  const profRes = runtime.profiles.applyUpdates({
+    roleId: 'psyche',
+    audienceId: 'aud_dm_alice',
+    personId: 'person_alice',
+    nowIso,
+    updates: [
+      {
+        section: 'preferences',
+        field: 'tea',
+        value: 'oolong',
+        operation: 'append',
+        evidence: ['mem_old_tea'],
+        confidence: 0.4, // queued in pending for review
+      },
+    ],
+  });
+  runtime.storage.living.recordRecallTrace({
+    sessionId: 'sess_dm_alice',
+    roleId: 'psyche',
+    audienceId: 'aud_dm_alice',
+    queryText: 'oolong tea',
+    agentic: true,
+    intent: 'factual',
+    docWeight: 0.8,
+    graphWeight: 0.2,
+    injectedIds: ['mem_old_tea'],
+    totalMs: 4.2,
+    createdAt: nowIso,
+  });
+
+  const server = new CompanionApiServer(runtime, { host: '127.0.0.1', port: 0 });
+  try {
+    const info = await server.start();
+
+    // 1. Atoms list & 3-stage lifecycle maintenance
+    const atomsRes = await fetch(`${info.url}/api/companion/atoms?roleId=psyche`);
+    assert.equal(atomsRes.status, 200);
+    const atoms = (await atomsRes.json()) as Array<Record<string, unknown>>;
+    assert.equal(atoms.length, 1);
+
+    const maintRes = await fetch(`${info.url}/api/companion/atoms/maintain`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nowIso }),
+    });
+    assert.equal(maintRes.status, 200);
+    const maint = (await maintRes.json()) as { result: { expired: number }; atoms: Array<{ status: string }> };
+    assert.equal(maint.result.expired, 1);
+    assert.equal(maint.atoms[0].status, 'expired');
+
+    // 2. Archive / Restore memory + Raw sources endpoint
+    const srcRes = await fetch(`${info.url}/api/companion/memories/mem_old_tea/sources`);
+    assert.equal(srcRes.status, 200);
+    const sources = (await srcRes.json()) as Array<{ rawText: string }>;
+    assert.equal(sources.length, 1);
+    assert.match(sources[0].rawText, /oolong tea/);
+
+    const archRes = await fetch(`${info.url}/api/companion/memories/mem_old_tea/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'api_test' }),
+    });
+    assert.equal(archRes.status, 200);
+    assert.equal(((await archRes.json()) as { memory: { status: string } }).memory.status, 'aged');
+
+    const restRes = await fetch(`${info.url}/api/companion/memories/mem_old_tea/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(restRes.status, 200);
+    assert.equal(((await restRes.json()) as { memory: { status: string } }).memory.status, 'active');
+
+    // 3. Profiles + Pending approval + History
+    const decRes = await fetch(
+      `${info.url}/api/companion/profiles/${encodeURIComponent(profRes.profile.profileId)}/pending/0/decide`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'approve' }),
+      },
+    );
+    assert.equal(decRes.status, 200);
+    const updatedProfile = (await decRes.json()) as { version: number; pending: unknown[] };
+    assert.equal(updatedProfile.version, 2);
+    assert.equal(updatedProfile.pending.length, 0);
+
+    const histRes = await fetch(
+      `${info.url}/api/companion/profiles/${encodeURIComponent(profRes.profile.profileId)}/history`,
+    );
+    assert.equal(histRes.status, 200);
+    assert.equal(((await histRes.json()) as unknown[]).length, 2);
+
+    // 4. Recall traces, decay catchup, Louvain SNA & v2 volatile knobs
+    const trRes = await fetch(`${info.url}/api/companion/recall-traces?roleId=psyche`);
+    assert.equal(trRes.status, 200);
+    assert.equal(((await trRes.json()) as unknown[]).length, 1);
+
+    const decayRes = await fetch(`${info.url}/api/companion/maintenance/decay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nowIso, forceDays: 2 }),
+    });
+    assert.equal(decayRes.status, 200);
+    const decayOut = (await decayRes.json()) as { decay: { missedDays: number } };
+    assert.equal(decayOut.decay.missedDays, 2);
+
+    const snaRes = await fetch(`${info.url}/api/companion/sna?roleId=psyche`);
+    assert.equal(snaRes.status, 200);
+    const sna = (await snaRes.json()) as { meta: { communityCount: number }; nodes: Array<{ community: number }> };
+    assert.ok(sna.meta.communityCount >= 1);
+    assert.equal(typeof sna.nodes[0].community, 'number');
+
+    const cfgRes = await fetch(`${info.url}/api/companion/config?roleId=psyche`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channelMemoryEnabled: true,
+        minUserSlots: 2,
+        minChannelSlots: 2,
+        mmrLambda: 0.65,
+        dynamicRouteWeighting: false,
+        recallTraceEnabled: true,
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgOut = (await cfgRes.json()) as { experiment: Record<string, unknown> };
+    assert.equal(cfgOut.experiment.channelMemoryEnabled, true);
+    assert.equal(cfgOut.experiment.minChannelSlots, 2);
+    assert.equal(cfgOut.experiment.mmrLambda, 0.65);
+    assert.equal(cfgOut.experiment.dynamicRouteWeighting, false);
+  } finally {
+    await server.stop();
+    await runtime.closeAsync();
+  }
+});

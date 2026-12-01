@@ -187,6 +187,88 @@ def betweenness(adj: dict[str, dict[str, float]], *, directed: bool = False) -> 
     return centrality
 
 
+def louvain_communities(
+    adj: dict[str, dict[str, float]],
+    *,
+    max_passes: int = 16,
+    resolution: float = 1.0,
+) -> dict[str, int]:
+    """Pure-Python deterministic weighted Louvain modularity community assignment.
+
+    Aligned with `astrbot_plugin_livingmemory` GraphHandler:
+      - Self-loops ignored for clustering; parallel weights already summed in `adj`.
+      - Connected nodes clustered via greedy modularity gain (`delta Q > 1e-9`).
+      - Isolated nodes grouped into a compact trailing community island.
+    """
+    nodes = sorted(adj.keys())
+    if not nodes:
+        return {}
+
+    k_i: dict[str, float] = {}
+    connected: list[str] = []
+    isolates: list[str] = []
+    for n in nodes:
+        deg_w = sum(float(w) for nb, w in adj[n].items() if nb != n and float(w) > 0.0)
+        k_i[n] = deg_w
+        if deg_w > 0.0:
+            connected.append(n)
+        else:
+            isolates.append(n)
+
+    total_m2 = sum(k_i[n] for n in connected)
+    if total_m2 <= 0.0:
+        return {n: 0 for n in nodes}
+
+    comm_of: dict[str, int] = {n: idx for idx, n in enumerate(connected)}
+    tot_weight: dict[int, float] = {idx: k_i[n] for idx, n in enumerate(connected)}
+
+    for _ in range(max_passes):
+        moved = False
+        for n in connected:
+            cur_c = comm_of[n]
+            ki = k_i[n]
+            tot_weight[cur_c] -= ki
+
+            # Sum weights from n to each neighboring community
+            nb_comm_w: dict[int, float] = {}
+            for nb, w in adj[n].items():
+                if nb == n or nb not in comm_of:
+                    continue
+                fw = float(w)
+                if fw <= 0.0:
+                    continue
+                c = comm_of[nb]
+                nb_comm_w[c] = nb_comm_w.get(c, 0.0) + fw
+
+            best_c = cur_c
+            best_gain = nb_comm_w.get(cur_c, 0.0) - resolution * (tot_weight[cur_c] * ki) / total_m2
+            for cand_c, w_in in sorted(nb_comm_w.items()):
+                gain = w_in - resolution * (tot_weight.get(cand_c, 0.0) * ki) / total_m2
+                if gain > best_gain + 1e-9:
+                    best_gain = gain
+                    best_c = cand_c
+
+            comm_of[n] = best_c
+            tot_weight[best_c] = tot_weight.get(best_c, 0.0) + ki
+            if best_c != cur_c:
+                moved = True
+        if not moved:
+            break
+
+    groups: dict[int, list[str]] = {}
+    for n, c in comm_of.items():
+        groups.setdefault(c, []).append(n)
+    ordered = sorted(groups.values(), key=lambda members: (-len(members), members[0]))
+    if isolates:
+        ordered.append(isolates)
+
+    result: dict[str, int] = {}
+    for cid, members in enumerate(ordered):
+        for n in members:
+            result[n] = cid
+    return result
+
+
 def label_propagation(adj: dict[str, dict[str, float]], *, iterations: int = 20) -> dict[str, str]:
     nodes = sorted(adj)
     labels = {node: node for node in nodes}
@@ -309,11 +391,12 @@ def build_privacy_payload(
     pr = pagerank(adj)
     deg = degree_centrality(adj)
     btw = betweenness(adj, directed=cfg.directed)
-    comm = label_propagation(adj)
+    comm = louvain_communities(adj)
 
     nodes_out = []
     for node_id in sorted(graph.nodes):
         masked_id = mask_node_id(node_id) if cfg.mask_labels else node_id
+        cid = int(comm.get(node_id, 0))
         nodes_out.append({
             "id": masked_id,
             "label": f"user_{masked_id[2:6]}" if cfg.mask_labels else node_id,
@@ -321,7 +404,8 @@ def build_privacy_payload(
             "pagerank": round(float(pr.get(node_id, 0.0)), 6),
             "degree": round(float(deg.get(node_id, 0.0)), 6),
             "betweenness": round(float(btw.get(node_id, 0.0)), 6),
-            "community": comm.get(node_id, "c0"),
+            "community": cid,
+            "communityLabel": f"c{cid}",
         })
 
     edges_out = []
@@ -339,6 +423,7 @@ def build_privacy_payload(
             **graph.summary(),
             "algorithm": algo.name,
             "masked": cfg.mask_labels,
+            "communityCount": len({n["community"] for n in nodes_out}),
         },
         "nodes": nodes_out,
         "edges": edges_out,

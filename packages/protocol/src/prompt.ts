@@ -183,4 +183,10 @@ export interface VolatileExperimentConfig {
   readonly decisionDebounceThreshold?: number;
   readonly decisionMaxTokens?: number;
   readonly decisionEndpointUrl?: string;
+  readonly channelMemoryEnabled?: boolean;
+  readonly minUserSlots?: number;
+  readonly minChannelSlots?: number;
+  readonly mmrLambda?: number;
+  readonly dynamicRouteWeighting?: boolean;
+  readonly recallTraceEnabled?: boolean;
 }

@@ -106,6 +106,12 @@ export function defaultCompanionLabConfig(dbPath: string): CompanionLabConfig {
       decisionDebounceThreshold: 0.65,
       decisionMaxTokens: 48,
       decisionEndpointUrl: '',
+      channelMemoryEnabled: false,
+      minUserSlots: 1,
+      minChannelSlots: 1,
+      mmrLambda: 0.7,
+      dynamicRouteWeighting: true,
+      recallTraceEnabled: true,
     },
     decision: { ...DEFAULT_DECISION_GATE_CONFIG },
     debounce: { ...DEFAULT_DEBOUNCE_POLICY },
@@ -338,6 +344,53 @@ export function resolveCompanionLabConfig(raw: Record<string, unknown> | Compani
           base.experiment.decisionEndpointUrl ??
           '',
       ),
+      channelMemoryEnabled:
+        rawExp.channelMemoryEnabled !== undefined
+          ? Boolean(rawExp.channelMemoryEnabled)
+          : input.channelMemoryEnabled !== undefined
+            ? Boolean(input.channelMemoryEnabled)
+            : Boolean(base.experiment.channelMemoryEnabled ?? false),
+      minUserSlots: Math.max(
+        0,
+        Math.min(
+          10,
+          Math.floor(
+            Number(
+              rawExp.minUserSlots ?? input.minUserSlots ?? base.experiment.minUserSlots ?? 1,
+            ),
+          ),
+        ),
+      ),
+      minChannelSlots: Math.max(
+        0,
+        Math.min(
+          10,
+          Math.floor(
+            Number(
+              rawExp.minChannelSlots ?? input.minChannelSlots ?? base.experiment.minChannelSlots ?? 1,
+            ),
+          ),
+        ),
+      ),
+      mmrLambda: Math.max(
+        0.1,
+        Math.min(
+          1.0,
+          Number(rawExp.mmrLambda ?? input.mmrLambda ?? base.experiment.mmrLambda ?? 0.7),
+        ),
+      ),
+      dynamicRouteWeighting:
+        rawExp.dynamicRouteWeighting !== undefined
+          ? Boolean(rawExp.dynamicRouteWeighting)
+          : input.dynamicRouteWeighting !== undefined
+            ? Boolean(input.dynamicRouteWeighting)
+            : Boolean(base.experiment.dynamicRouteWeighting ?? true),
+      recallTraceEnabled:
+        rawExp.recallTraceEnabled !== undefined
+          ? Boolean(rawExp.recallTraceEnabled)
+          : input.recallTraceEnabled !== undefined
+            ? Boolean(input.recallTraceEnabled)
+            : Boolean(base.experiment.recallTraceEnabled ?? true),
     },
     decision: {
       ...DEFAULT_DECISION_GATE_CONFIG,
@@ -478,6 +531,12 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
     maxCueChars: volatileNum(400, 120),
     idleFoldMinutes: volatileNum(15, 1),
     sidecarBudgetMs: volatileNum(250, 50),
+    channelMemoryEnabled: volatileBool(false),
+    minUserSlots: volatileNum(1, 0),
+    minChannelSlots: volatileNum(1, 0),
+    mmrLambda: volatileNum(0.7, 0.1),
+    dynamicRouteWeighting: volatileBool(true),
+    recallTraceEnabled: volatileBool(true),
     experiment: z
       .object({
         guardrailMode: volatileUnion(['suspended_research', 'compliant_guarded'], 'suspended_research'),
@@ -498,6 +557,12 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
         idleFoldMinutes: volatileNum(15, 1),
         sidecarBudgetMs: volatileNum(250, 50),
         evolutionMode: volatileUnion(['off', 'observe', 'auto'], 'observe'),
+        channelMemoryEnabled: volatileBool(false),
+        minUserSlots: volatileNum(1, 0),
+        minChannelSlots: volatileNum(1, 0),
+        mmrLambda: volatileNum(0.7, 0.1),
+        dynamicRouteWeighting: volatileBool(true),
+        recallTraceEnabled: volatileBool(true),
       })
       .default({}),
     decision: z

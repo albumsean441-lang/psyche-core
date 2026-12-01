@@ -61,11 +61,6 @@ export function executeRecallRead(
     };
   }
 
-  // Record access reinforcement for memory objects so memory.consolidate tracks usage
-  if (found.object.targetTable === 'memories') {
-    storage.recordMemoryHit(found.object.targetPk, nowIso ?? new Date().toISOString());
-  }
-
   const fullText =
     found.detail && typeof found.detail.content === 'string'
       ? found.detail.content
@@ -74,6 +69,15 @@ export function executeRecallRead(
   const limit = Math.max(200, Math.min(8000, Math.floor(req.limit ?? 4000)));
   const contentSlice = fullText.slice(offset, offset + limit);
   const nextOffset = offset + limit < fullText.length ? offset + limit : null;
+
+  // STRICT ACTIVE-ONLY ACCESS REINFORCEMENT (page 0 ONLY so cursor pagination never double-counts!)
+  let reinforcedOnPage0 = false;
+  if (found.object.targetTable === 'memories' && offset === 0) {
+    reinforcedOnPage0 = storage.living.reinforceMemoryExplicit(
+      found.object.targetPk,
+      nowIso ?? new Date().toISOString(),
+    );
+  }
 
   const linked: RecallLinkedHandle[] = [];
   const seen = new Set<string>();
@@ -122,7 +126,7 @@ export function executeRecallRead(
         status: found.detail.status,
         supersededBy: found.detail.superseded_by,
         halfLifeDays: found.detail.half_life_days,
-        hitCount: Number(found.detail.hit_count ?? 0) + 1,
+        hitCount: Number(found.detail.hit_count ?? 0) + (reinforcedOnPage0 ? 1 : 0),
         validatedCount: found.detail.validated_count,
         relevancy: found.detail.relevancy,
       };

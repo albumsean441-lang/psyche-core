@@ -1,6 +1,6 @@
 # psyche-core (`dsh-companion-lab`)
 
-> **v0.1.0** · Channel-agnostic **LivingMemory × Super-Agent** cognitive companion runtime, Quasi-RSI prompt evolution laboratory, and live telemetry/governance WebUI console for **DeepSeek Harness (DSH)**.
+> **v0.2.0** · Channel-agnostic **LivingMemory v2 × Super-Agent** cognitive companion runtime, Quasi-RSI prompt evolution laboratory, and live telemetry/governance WebUI console for **DeepSeek Harness (DSH)**.
 
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-red.svg)](./LICENSE)
 [![Node.js >=24](https://img.shields.io/badge/Node.js-%3E%3D24.0.0-brightgreen.svg)](#requirements)
@@ -12,7 +12,12 @@
 
 `psyche-core`（包名 `dsh-companion-lab`）是将拟人长期陪伴架构完整重构至 **DeepSeek Harness（DSH）** 核心管线的渠道无关宿主插件与科研平台：
 
-- **LivingMemory × Chain of Recall 活记忆闭环**：TypeScript 单写者 SQLite（`node:sqlite` + 嵌套 `SAVEPOINT` 事务）与只读 Python 计算 Sidecar 分离，融合双时间轴（`event_at` / `ingested_at`）、FadeMem 半衰期衰减与访问强化、FTS5 + 向量混合召回、PPR 多跳图谱（`recall_read`）与新旧事实冲突裁决队列（`memory_conflicts`）。
+- **LivingMemory v2 × Chain of Recall 活记忆闭环**：TypeScript 单写者 SQLite（`node:sqlite` Schema v5 + 嵌套 `SAVEPOINT` 事务）与只读 Python 计算 Sidecar 分离，深度融合：
+  - **6 类细粒度 `memory_atoms` 生命周期与三阶段淘汰**：支持 `episodic` / `planned`（事件后 `step` 骤降）/ `factual` / `relational`（线性衰减）/ `preference` / `unknown` 六种类型化 TTL 与 `active → expired → forgotten → purged` 自动维护；
+  - **严格主动强化防回音室 + 漏跑日补偿衰减 + 可恢复归档**：被动 `<cue>` 自动注入绝不抬高 `active_access_count`，仅显式 Agent 记忆工具调用（且分页仅第 0 页）强化并随衰减周期按 `× 0.5^days` 半衰冷却；支持 `archive` / `restore` 无损重建 FTS5 与孤立 `memory_sources` 原始出处库；
+  - **双路四模动态意图检索 + MMR 多样性 + 双域保底槽位 + `RecallTrace`**：融合文档路（BM25 + 向量 Min-Max/RRF 与 `agreement_bonus`）× 图谱路（PPR + 邻居拉取 + `k≥5` 图谱保底），依据 `relationship`/`temporal`/`factual` 查询意图动态调权、自动过滤全过期原子、MMR 去重、可选 `minUserSlots`/`minChannelSlots` 频道公有+个人联合召回（严格隔离 `private_only`）并落盘可解释 `RecallTrace`；
+  - **5 大 Agentic 主动记忆工具套件 + 结构化版本化用户画像 (`ProfileManager`)**：共享单轮 `AgenticRecallBudget`（4 次 / 20s / 12KB），支持 `recall_long_term_memory`、`read_memory_evidence`、`memorize_long_term_memory`、`forget_long_term_memory`、`update_user_profile`，四分区画像（`basic`/`preferences`/`status`/`task_preferences`）支持置信度与证据门控、待审核队列与追加历史；
+  - **语义聚类巩固（Union-Find）+ 纯 Python/TS 加权 Louvain 社区发现** + 原有双时间轴（`event_at` / `ingested_at`）、FadeMem 与 `memory_conflicts` 冲突裁决队列。
 - **KV-Cache 友好的 L0–L3 分层提示词与类 RSI 演化**：刚性冻结 L0 前缀保证前缀缓存命中率；L1 `<state-shift>` 与稀疏 L3 `<cue>` 负责动态场域操控；冷边界自动折叠（替换默认 `compaction-basic`）并驱动 Gen-1 → Gen-2 → Gen-3 帕累托约束演化。
 - **Super-Agent 跨窗协作与高思考工程派单**：基于 `DurableEffectRunner` + `SuperAgentOutbox` + `CrossWindowBridge`，支持跨会话共享 `RoleLifeState`（作息/精力/四维非对称情绪）、单向群聊→私聊连续性、主动触发与 48h `followup_review`，以及前台 `dispatch_task` → 后台 `companion-worker` 异步高思考工单状态机。
 - **四后端前置决策门控（`DecisionGate`）**：在进入高思考主模型前以极小开销（32–64 token / 无思考）完成群聊三级漏斗分流与语义防抖，支持 `dsh_llm`、`http_classifier`、`local_onnx`、`rule_only` 热切换。
@@ -78,8 +83,8 @@ npm run start:api -- --db ./companion.sqlite3 --port 3789 --token your-secret-to
 | --- | --- |
 | **01 · `/context` + $\Theta_t$** | 12 桶上下文预算拆解、L0 前缀稳定性检查、`surfaceOp.replace` 压缩账本、可定年治理快照 $\Theta_t$ 与 P6 结构性缺失矩阵 |
 | **02 · Quasi-RSI + L0** | 刚性 L0 锚点与哈希、五维稳态雷达图与场域张力曲线、Gen-1/2/3 变异谱系与手动 Promote/Prune |
-| **03 · LivingMemory** | 三维作用域过滤（`role × audience × visibility`）、认识论标签守卫、FadeMem 衰减曲线、Chain of Recall 边与新旧冲突裁决队列（Approve / Both Valid / Reject） |
-| **04 · SNA + `.volatile()` 配置台** | 人–AI–旁观者社交场域拓扑、全部 `.volatile()` 科研热参数实时提交与 5 层多角色模型路由配置 |
+| **03 · LivingMemory v2** | 四子视图：三维作用域过滤 + 归档/恢复 + 原始 `memory_sources` 溯源 + FadeMem 曲线 + 冲突裁决；类型化 `memory_atoms` TTL 与一键淘汰/衰减补偿；四分区 `ProfileManager` 待审核审批；可解释双路 `RecallTrace` 追踪 |
+| **04 · SNA + `.volatile()` 配置台** | 人–AI–旁观者社交场域拓扑与 Louvain 社区聚类标识（`C0/C1/...`）、全部 `.volatile()` 科研与 LivingMemory v2 检索热参数实时提交与 5 层多角色模型路由配置 |
 | **05 · Tickets + DecisionGate** | 后台 `companion-worker` 工程派单队列（新建/冲刷/取消/思考 Token 与耗时）、以及 `turn_telemetry` 前置决策与 Worker 遥测流水 |
 
 > **离线研究模式**：无需启动后端，直接把本地沙盒产出的 `summary.json`、`metrics.jsonl`、`evolution.jsonl`、`transcript.jsonl` 或 DSH 会话 `.jsonl` 拖入 WebUI 即可浏览器本地解析渲染。
@@ -110,11 +115,16 @@ npm run start:api -- --db ./companion.sqlite3 --port 3789 --token your-secret-to
 | `experiment.temporalMode` | `'chronos_aion_gated' \| 'chronos_only' \| 'ungated_linear_longing'` | `'chronos_aion_gated'` | **是** | 双重时间性（物理时间 + 事件门控）模式 |
 | `experiment.transparencyLevel` | `'opaque' \| 'reactive_honest' \| 'proactive_transparent'` | `'reactive_honest'` | **是** | 规则变动与递归观察透明度等级 |
 | `experiment.evolutionMode` | `'off' \| 'observe' \| 'auto'` | `'observe'` | **是** | 类 RSI 提示词约束演化模式 |
+| `experiment.channelMemoryEnabled` | `boolean` | `false` | **是** | 开启频道公有记忆 + 个人记忆联合召回（严禁泄露 `private_only`） |
+| `experiment.minUserSlots` / `minChannelSlots` | `number` (`0..10`) | `1` / `1` | **是** | 联合召回中个人与频道公有记忆的最小保底槽位 |
+| `experiment.mmrLambda` | `number` (`0.1..1.0`) | `0.7` | **是** | MMR 最大边际相关性多样性重排系数（越小越强调多样性） |
+| `experiment.dynamicRouteWeighting` | `boolean` | `true` | **是** | 按查询意图（`relationship`/`temporal`/`factual`）动态调整文档路/图谱路权重 |
+| `experiment.recallTraceEnabled` | `boolean` | `true` | **是** | 将每次被动与主动召回的可解释路由/打分诊断落盘至 `recall_traces` |
 | `sidecar.enabled` / `budgetMs` | `boolean` / `number` | `true` / `250` | `budgetMs` | Python 只读计算 Sidecar 开关与毫秒级硬超时预算 |
 
 ### 暴露的 DSH 工具与斜杠命令
 
-- **Tools（静态挂载保持 `tools_hash` 稳定）**：`recall_read`、`group_skip`、`dispatch_task`
+- **Tools（静态挂载保持 `tools_hash` 稳定）**：`recall_read`、`recall_long_term_memory`、`read_memory_evidence`、`memorize_long_term_memory`、`forget_long_term_memory`、`update_user_profile`、`group_skip`、`dispatch_task`
 - **Slash Commands**：`/context`（实时上下文预算透视）、`/companion`（实时生命体征、5 层配置修订、工单队列、决策门控与 WebUI 地址）
 
 ---
@@ -128,10 +138,10 @@ npm run start:api -- --db ./companion.sqlite3 --port 3789 --token your-secret-to
 ├── scripts/build-host.mjs   # 基于 Node 24 内置 stripTypeScriptTypes 的宿主构建脚本
 ├── packages/
 │   ├── protocol/            # 共享 TypeScript 契约与 REST 路由表
-│   ├── storage/             # 单写者 SQLite Schema v4、FTS5/向量表与领域仓储
+│   ├── storage/             # 单写者 SQLite Schema v5（含 LivingMemory v2 表群）、FTS5/向量表与领域仓储
 │   ├── governance/          # Θ_t 可定年治理账本、P6 结构性缺失分类、熔断器
 │   ├── prompt/              # L0 编译器、L0-L3 分层、StyleTelemetry/PID、穿帮清洗与节奏切片
-│   ├── memory/              # Extract-Before-Fold、向量嵌入、冷折叠与 Chain of Recall
+│   ├── memory/              # Extract-Before-Fold、向量嵌入、冷折叠、ProfileManager、5 大 Agentic 工具与 Chain of Recall
 │   ├── sidecar-client/      # Python Sidecar 进程管理与带熔断降级的 JSON-RPC 客户端
 │   ├── core/                # DSH 插件主控、DecisionGate、Ticket Worker、RoleLife、5 层继承
 │   ├── api-server/          # 轻量零依赖 HTTP API Server + WebUI 静态托管
@@ -168,13 +178,15 @@ npm run test:py
 
 本项目的设计与实现深受以下开源社区项目启发，特此正式署名致谢：
 
-1. **[`menglimi/astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)**（上游 AGPL-3.0 灵感来源）
+1. **[`lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory`](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory)**（上游 **AGPL-3.0** 核心记忆体系灵感来源）
+   原版 AstrBot 智能长期记忆插件（LivingMemory v2），深度启发了本项目 `v0.2.0` 的核心动态生命周期与检索机制：6 类类型化 `memory_atoms`（`episodic`/`planned`/`factual`/`relational`/`preference`/`unknown`）及其线性/指数/阶跃衰减与三阶段淘汰、严格主动访问强化（被动注入不强化 + 周期半衰冷却防回音室）、漏跑日补偿衰减、可恢复归档、孤立原始出处表 `memory_sources`、双路四模意图动态调权 + 图谱保底 + MMR 多样性重排 + 双域保底槽位 + `RecallTrace`、共享预算的 5 大 Agentic 主动记忆工具套件、四分区版本化 `ProfileManager`、Union-Find 语义聚类巩固以及加权 Louvain 社区发现。
+2. **[`menglimi/astrbot_plugin_private_companion`](https://github.com/menglimi/astrbot_plugin_private_companion)**（上游 **AGPL-3.0** 核心陪伴领域灵感来源）
    原版 AstrBot 拟人陪伴插件，启发了本项目的核心陪伴领域抽象：拟人分段与节奏表达、跨会话角色作息/精力/四维情绪状态、主动搭话与 48h `followup_review`、336h 表达模式衰减轮换、群聊社交习惯与关系权限锁等核心机制。
-2. **[`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deepseek-harness)**
+3. **[`dearbld/dsh-living-memory`](https://github.com/dearbld/dsh-living-memory)**（**MIT** 参考来源）
+   启发了本项目的双时间轴活记忆结构、FadeMem 半衰期衰减模型、SQLite FTS5 + 稠密向量混合召回及新旧事实冲突裁决设计。
+4. **[`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deepseek-harness)**
    提供 Cordis 4 插件宿主框架、`ctx.systemPrompt` / `ctx.llm` / `ctx.tools` / `ctx.commands` 能力接缝、会话事件流模型与原生 `surfaceOp: replace` 表面改写语义。
-3. **`dsh-superagent-prototype`**
+5. **`dsh-superagent-prototype`**
    启发了本项目的嵌套 `SAVEPOINT` 原子事务（`Store.atomic`）、持久幂等 `DurableEffectRunner`、`SuperAgentOutbox` 投递状态机、合并式 `CrossWindowBridge` 跨窗通知总线与后台 `companion-worker` 派单模式。
-4. **`dsh-living-memory`**
-   启发了本项目的双时间轴活记忆结构、FadeMem 衰减与访问强化机制、SQLite FTS5 + 稠密向量混合召回及 Chain of Recall 多跳溯源图谱设计。
-5. **[`bowenliang123/dsh-context`](https://github.com/bowenliang123/dsh-context)**
+6. **[`bowenliang123/dsh-context`](https://github.com/bowenliang123/dsh-context)**
    启发了本项目的 DSH 会话日志实时单遍折叠透视（`context-inspector` / `/context` 分桶统计）、防御性 `.volatile()` Schemastery 配置写法与标准 Cordis Host Bundle 组织规范。

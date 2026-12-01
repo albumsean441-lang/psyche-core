@@ -5,7 +5,7 @@ import type {
   MemoryKind,
   VisibilityPolicy,
 } from '../../protocol/src/index.ts';
-import type { CompanionStorage } from '../../storage/src/index.ts';
+import { classifyFactAtomType, type CompanionStorage } from '../../storage/src/index.ts';
 import type { DshSurfaceNodeView } from './compactor.ts';
 import {
   createDefaultEmbeddingProvider,
@@ -52,6 +52,8 @@ export interface ExtractMemoriesResult {
   readonly source: 'llm' | 'deterministic';
   readonly embeddingModelId: string | null;
   readonly vectorsWritten: number;
+  readonly atomsCreated: number;
+  readonly sourcesSaved: number;
 }
 
 interface RawExtractedAtom {
@@ -195,6 +197,8 @@ export async function extractMemoriesFromTurns(
       source: 'deterministic',
       embeddingModelId: null,
       vectorsWritten: 0,
+      atomsCreated: 0,
+      sourcesSaved: 0,
     };
   }
 
@@ -261,6 +265,13 @@ export async function extractMemoriesFromTurns(
   const extractedForEmbedding: Array<{ readonly memId: string; readonly chunkText: string }> = [];
   const deduplicatedIds: string[] = [];
   let skippedCount = 0;
+  let atomsCreated = 0;
+  let sourcesSaved = 0;
+  const sourceMessages = usableNodes.slice(-8).map((n) => ({
+    role: n.type === 'user/message' ? 'user' : 'assistant',
+    speaker: n.type === 'user/message' ? (params.speakerPersonId ?? params.scope.ownerPersonId ?? 'user') : params.scope.roleId,
+    text: n.text.trim(),
+  }));
   const seenInBatch = new Map<string, string>();
   const norm = (s: string): string =>
     s
@@ -340,6 +351,42 @@ export async function extractMemoriesFromTurns(
       memId,
       chunkText: `${atom.title} ${atom.content} ${atom.firstPersonCue}`.trim(),
     });
+
+    // LivingMemory v2: distill typed `memory_atoms` with TTL & decay curve
+    const atomType = classifyFactAtomType({
+      text: `${atom.title} ${atom.content}`,
+      memoryKind: atom.kind,
+      epistemicKind: atom.epistemicKind,
+    });
+    params.storage.living.insertFactAtom({
+      parentMemId: memId,
+      roleId: params.scope.roleId,
+      audienceId: params.scope.audienceId,
+      visibility: params.scope.visibility,
+      ownerPersonId: params.speakerPersonId ?? params.scope.ownerPersonId,
+      atomType,
+      content: atom.content,
+      entities: params.speakerPersonId ? [params.speakerPersonId] : [],
+      importance: atom.importance,
+      confidence: atom.confidence,
+      eventAt: atom.eventAt,
+      nowIso: params.nowIso,
+    });
+    atomsCreated += 1;
+
+    // LivingMemory v2: preserve isolated raw `memory_sources` provenance (never FTS/vec indexed)
+    if (sourceMessages.length > 0 && (atom.importance >= 0.45 || sourceMessages.length <= 6)) {
+      params.storage.living.saveMemorySource({
+        memId,
+        roleId: params.scope.roleId,
+        audienceId: params.scope.audienceId,
+        visibility: params.scope.visibility,
+        sessionId: params.sessionId,
+        messages: sourceMessages,
+        nowIso: params.nowIso,
+      });
+      sourcesSaved += 1;
+    }
   }
 
   let embeddingModelId: string | null = null;
@@ -375,5 +422,7 @@ export async function extractMemoriesFromTurns(
     source,
     embeddingModelId,
     vectorsWritten,
+    atomsCreated,
+    sourcesSaved,
   };
 }

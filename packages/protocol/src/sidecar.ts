@@ -68,6 +68,9 @@ export interface RetrievePayload {
     readonly allowedVisibilities: readonly VisibilityPolicy[];
     readonly speakerPersonId: string | null;
     readonly strictPrivacyIsolation?: boolean;
+    readonly channelAudienceId?: string | null;
+    readonly minUserSlots?: number;
+    readonly minChannelSlots?: number;
   };
   readonly queryText: string;
   readonly queryTokens: readonly string[];
@@ -89,6 +92,18 @@ export interface RetrievePayload {
     readonly maxInlineCards: number;
     readonly maxChars: number;
   };
+  readonly retrievalOptions?: {
+    readonly mmrLambda?: number;
+    readonly dynamicRouteWeighting?: boolean;
+    readonly fusionMode?: 'score' | 'rrf';
+    readonly bm25Weight?: number;
+    readonly agreementBonus?: number;
+    readonly nowIso?: string;
+    readonly excludeMemIds?: readonly string[];
+    readonly startTimeIso?: string | null;
+    readonly endTimeIso?: string | null;
+    readonly targetSpeakerPersonId?: string | null;
+  };
   readonly dbPath: string;
 }
 
@@ -98,6 +113,32 @@ export interface RetrieveResponse {
   readonly topicDriftScore: number;
   readonly cards: readonly RecallCard[];
   readonly spilledHandles: readonly string[];
+  readonly recallTrace?: {
+    readonly intent: string;
+    readonly docWeight: number;
+    readonly graphWeight: number;
+    readonly routes: Readonly<
+      Record<
+        string,
+        {
+          readonly candidates: number;
+          readonly ok: boolean;
+          readonly ms: number;
+          readonly error?: string | null;
+        }
+      >
+    >;
+    readonly candidates: readonly {
+      readonly memId: string;
+      readonly handle: string;
+      readonly finalScore: number;
+      readonly breakdown: Readonly<Record<string, number>>;
+    }[];
+    readonly mmrFilteredCount: number;
+    readonly expiredAtomFilteredCount: number;
+    readonly userSlotsUsed?: number;
+    readonly channelSlotsUsed?: number;
+  };
 }
 
 export interface ScpEvaluatePayload {
@@ -300,6 +341,23 @@ export interface ConsolidatePayload {
   readonly fadeMemCooldownDays?: number;
   readonly maxConflictsPerCycle?: number;
   readonly autoSupersedeConfidence?: number;
+  readonly clusterEnabled?: boolean;
+  readonly clusterMaxImportance?: number;
+  readonly clusterMinAgeDays?: number;
+  readonly clusterSimilarityThreshold?: number;
+  readonly clusterMinGroupSize?: number;
+  readonly clusterMaxGroupSize?: number;
+}
+
+export interface SemanticClusterIntent {
+  readonly clusterId: string;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly visibility: VisibilityPolicy;
+  readonly memberMemIds: readonly string[];
+  readonly avgSimilarity: number;
+  readonly suggestedTitle: string;
+  readonly suggestedSummary: string;
 }
 
 export interface MemoryConsolidationUpdateIntent {
@@ -349,11 +407,13 @@ export interface ConsolidateResponse {
     readonly dstHandle: string;
     readonly edgeType: string;
   }[];
+  readonly clusterGroups?: readonly SemanticClusterIntent[];
   readonly stats: {
     readonly reinforcedCount: number;
     readonly agedCount: number;
     readonly conflictCount: number;
     readonly supersededCount: number;
+    readonly clusterGroupCount?: number;
   };
 }
 

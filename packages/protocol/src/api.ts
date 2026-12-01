@@ -32,6 +32,9 @@ export interface WebUiRouteTable {
     readonly title: string;
     readonly status: string;
   }[];
+  readonly 'GET /api/companion/atoms': readonly Readonly<Record<string, unknown>>[];
+  readonly 'GET /api/companion/profiles': readonly Readonly<Record<string, unknown>>[];
+  readonly 'GET /api/companion/recall-traces': readonly Readonly<Record<string, unknown>>[];
   readonly 'GET /api/companion/recall-edges': readonly Readonly<Record<string, unknown>>[];
   readonly 'GET /api/companion/conflicts': readonly {
     readonly conflictId: string;

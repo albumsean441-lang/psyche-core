@@ -1,6 +1,6 @@
 {
   "name": "dsh-companion-lab",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "license": "AGPL-3.0-only",
   "description": "psyche-core: Channel-agnostic DeepSeek Harness LivingMemory x Super-agent cognitive companion plugin, research lab, and WebUI console",

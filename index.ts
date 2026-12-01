@@ -12,6 +12,16 @@ import {
 } from './packages/core/src/index.ts';
 
 export {
+  AgenticRecallBudget,
+  ProfileManager,
+  executeForgetLongTermMemory,
+  executeMemorizeLongTermMemory,
+  executeReadMemoryEvidence,
+  executeRecallLongTermMemory,
+  executeUpdateUserProfile,
+} from './packages/memory/src/index.ts';
+
+export {
   CompanionApiServer,
   resolveDefaultWebuiDistDir,
   type ApiServerAddressInfo,

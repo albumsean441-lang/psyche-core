@@ -252,6 +252,89 @@ export function App() {
     setToast({ text: 'LOADED EMPIRICAL DEMO DATASET (runs/sim-tuned-ds-v41f)', warn: false });
   };
 
+  const handleArchiveRestoreMemory = async (memId: string, action: 'archive' | 'restore') => {
+    const res = await defaultApiClient.archiveOrRestoreMemory(memId, action, isLive);
+    if (isLive && res.memory) {
+      await syncFromLiveApi(true);
+    } else {
+      setDataset((prev) => ({
+        ...prev,
+        memories: prev.memories.map((m) =>
+          m.memId === memId
+            ? {
+                ...m,
+                status: action === 'archive' ? ('aged' as const) : ('active' as const),
+                archivedAt: action === 'archive' ? new Date().toISOString() : null,
+                archiveReason: action === 'archive' ? 'webui_local_archive' : null,
+              }
+            : m,
+        ),
+      }));
+    }
+    setToast({ text: `MEMORY ${memId} -> ${action.toUpperCase()}D`, warn: false });
+  };
+
+  const handleLoadMemorySources = async (memId: string) => {
+    return defaultApiClient.getMemorySources(memId, isLive);
+  };
+
+  const handleRunAtomLifecycle = async () => {
+    if (!isLive) {
+      setToast({ text: 'OFFLINE MOCK MODE: 连接实时 api-server 后可执行原子三阶段淘汰维护', warn: true });
+      return;
+    }
+    const out = await defaultApiClient.runAtomLifecycle(true);
+    setDataset((prev) => ({ ...prev, factAtoms: out.atoms }));
+    setToast({
+      text: `ATOM LIFECYCLE: expired=${out.result.expired}, forgotten=${out.result.forgotten}, purged=${out.result.purged}`,
+      warn: false,
+    });
+  };
+
+  const handleRunDecayCatchup = async () => {
+    if (!isLive) {
+      setToast({ text: 'OFFLINE MOCK MODE: 连接实时 api-server 后可执行漏跑日补偿衰减', warn: true });
+      return;
+    }
+    const out = await defaultApiClient.runDecayCatchup(true);
+    await syncFromLiveApi(true);
+    setToast({
+      text: `DECAY CATCHUP: days=${out.decay.missedDays}, decayed=${out.decay.decayedMemories}, archived=${out.decay.autoArchived}`,
+      warn: false,
+    });
+  };
+
+  const handleDecideProfilePending = async (
+    profileId: string,
+    pendingIndex: number,
+    decision: 'approve' | 'reject',
+  ) => {
+    const updated = await defaultApiClient.decideProfilePending(profileId, pendingIndex, decision, isLive);
+    if (updated) {
+      setDataset((prev) => ({
+        ...prev,
+        profiles: prev.profiles.map((p) => (p.profileId === profileId ? updated : p)),
+      }));
+    } else {
+      setDataset((prev) => ({
+        ...prev,
+        profiles: prev.profiles.map((p) =>
+          p.profileId === profileId
+            ? {
+                ...p,
+                version: decision === 'approve' ? p.version + 1 : p.version,
+                pending: p.pending.filter((_, idx) => idx !== pendingIndex),
+              }
+            : p,
+        ),
+      }));
+    }
+    setToast({
+      text: `PROFILE ${profileId} PENDING #${pendingIndex} -> ${decision.toUpperCase()}`,
+      warn: false,
+    });
+  };
+
   return (
     <div className="app-shell">
       <input
@@ -276,7 +359,7 @@ export function App() {
               <span className="brand-square" />
               <span className="brand-title">PSYCHE-CORE</span>
             </div>
-            <div className="brand-sub">DSH COMPANION LAB · v0.1.0</div>
+            <div className="brand-sub">DSH COMPANION LAB · v0.2.0</div>
           </div>
 
           <nav className="nav-cell" aria-label="Primary Views">
@@ -467,6 +550,11 @@ export function App() {
           <LivingMemoryView
             dataset={dataset}
             onAdjudicateConflict={(id, action) => void handleAdjudicateConflict(id, action)}
+            onArchiveRestoreMemory={handleArchiveRestoreMemory}
+            onLoadMemorySources={handleLoadMemorySources}
+            onRunAtomLifecycle={handleRunAtomLifecycle}
+            onRunDecayCatchup={handleRunDecayCatchup}
+            onDecideProfilePending={handleDecideProfilePending}
           />
         )}
         {activeView === 'sna' && (

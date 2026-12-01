@@ -20,6 +20,7 @@ import type {
   VisibilityPolicy,
 } from '../../protocol/src/index.ts';
 import { CompanionDomainRepo } from './companion-records.ts';
+import { LivingMemoryStore } from './living-memory-store.ts';
 import { SCHEMA_DDL, SCHEMA_VERSION } from './schema.ts';
 import { TOKENIZER_VERSION, tokenize, tokensToFtsDoc } from './tokenizer.ts';
 
@@ -155,10 +156,15 @@ export class CompanionStorage {
   private savepointDepth = 0;
   private readonly postCommitStack: Array<Array<() => void>> = [];
   readonly domain: CompanionDomainRepo;
+  readonly living: LivingMemoryStore;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
     this.domain = new CompanionDomainRepo(() => this.connection);
+    this.living = new LivingMemoryStore(
+      () => this.connection,
+      (op) => this.atomic(op),
+    );
   }
 
   private ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
@@ -193,6 +199,10 @@ export class CompanionStorage {
     this.ensureColumn(db, 'turn_telemetry', 'worker_ticket_id', 'TEXT');
     this.ensureColumn(db, 'turn_telemetry', 'worker_duration_ms', 'INTEGER');
     this.ensureColumn(db, 'turn_telemetry', 'worker_reasoning_tokens', 'INTEGER');
+    // Safe additive columns for v5 (LivingMemory v2 archive & active-only reinforcement)
+    this.ensureColumn(db, 'memories', 'active_access_count', 'REAL NOT NULL DEFAULT 0.0');
+    this.ensureColumn(db, 'memories', 'archived_at', 'TEXT');
+    this.ensureColumn(db, 'memories', 'archive_reason', 'TEXT');
     db.prepare(
       `INSERT INTO schema_meta(key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,

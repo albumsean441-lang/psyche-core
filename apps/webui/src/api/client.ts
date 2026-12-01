@@ -24,12 +24,16 @@ import type {
   LaneModelRoute,
   MemoryAtom,
   MemoryConflictIntent,
+  MemoryFactAtom,
+  MemorySourceRecord,
   RecallEdgeView,
+  RecallTraceRecord,
   ResearchDataset,
   RoleSummaryWithLife,
   SnaFieldGraph,
   TelemetrySummary,
   TurnTelemetryRecord,
+  UserProfileRecord,
   VolatileExperimentConfig,
   WebUiRouteTable,
 } from '../types/protocol';
@@ -233,6 +237,9 @@ export class CompanionConsoleClient {
           spec: unknown;
         };
         memories: readonly MemoryAtom[];
+        factAtoms?: readonly MemoryFactAtom[];
+        profiles?: readonly UserProfileRecord[];
+        recallTraces?: readonly RecallTraceRecord[];
         recallEdges: readonly RecallEdgeView[];
         conflicts: readonly MemoryConflictIntent[];
         evolution: {
@@ -280,6 +287,12 @@ export class CompanionConsoleClient {
         decisionDebounceThreshold: data.config.experiment.decisionDebounceThreshold ?? 0.65,
         decisionMaxTokens: data.config.experiment.decisionMaxTokens ?? 48,
         decisionEndpointUrl: data.config.experiment.decisionEndpointUrl ?? '',
+        channelMemoryEnabled: data.config.experiment.channelMemoryEnabled ?? false,
+        minUserSlots: data.config.experiment.minUserSlots ?? 1,
+        minChannelSlots: data.config.experiment.minChannelSlots ?? 1,
+        mmrLambda: data.config.experiment.mmrLambda ?? 0.7,
+        dynamicRouteWeighting: data.config.experiment.dynamicRouteWeighting ?? true,
+        recallTraceEnabled: data.config.experiment.recallTraceEnabled ?? true,
       };
 
       const hostLabel = this.baseUrl || window.location.host || 'same-origin';
@@ -300,6 +313,9 @@ export class CompanionConsoleClient {
         },
         l0Spec: coerceL0Spec(data.l0.spec, data.l0.renderedL0Text, data.l0.roleId),
         memories: data.memories,
+        factAtoms: data.factAtoms ?? [],
+        profiles: data.profiles ?? [],
+        recallTraces: data.recallTraces ?? [],
         recallEdges: data.recallEdges,
         conflicts: data.conflicts,
         evolutionCycles: data.evolution.cycles,
@@ -487,6 +503,93 @@ export class CompanionConsoleClient {
     });
     if (!res.ok) throw new Error(`HTTP ${res.status} flushing tickets`);
     return (await res.json()) as { processed: number; tickets: readonly EngineeringTicketRecord[] };
+  }
+
+  async archiveOrRestoreMemory(
+    memId: string,
+    action: 'archive' | 'restore',
+    isLive: boolean,
+  ): Promise<{ ok: boolean; memory: MemoryAtom | null }> {
+    if (!isLive) return { ok: true, memory: null };
+    const res = await fetch(
+      this.url(`/api/companion/memories/${encodeURIComponent(memId)}/${action}`),
+      {
+        method: 'POST',
+        headers: this.headers(true),
+        body: JSON.stringify({ reason: 'webui_operator' }),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${action} memory ${memId}`);
+    return (await res.json()) as { ok: boolean; memory: MemoryAtom | null };
+  }
+
+  async getMemorySources(memId: string, isLive: boolean): Promise<readonly MemorySourceRecord[]> {
+    if (!isLive) return [];
+    const res = await fetch(this.url(`/api/companion/memories/${encodeURIComponent(memId)}/sources`), {
+      headers: this.headers(),
+    });
+    if (!res.ok) return [];
+    return (await res.json()) as readonly MemorySourceRecord[];
+  }
+
+  async runAtomLifecycle(isLive: boolean): Promise<{
+    result: { expired: number; forgotten: number; purged: number };
+    atoms: readonly MemoryFactAtom[];
+  }> {
+    if (!isLive) {
+      return { result: { expired: 0, forgotten: 0, purged: 0 }, atoms: [] };
+    }
+    const res = await fetch(this.url('/api/companion/atoms/maintain'), {
+      method: 'POST',
+      headers: this.headers(true),
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} running atom lifecycle`);
+    return (await res.json()) as {
+      result: { expired: number; forgotten: number; purged: number };
+      atoms: readonly MemoryFactAtom[];
+    };
+  }
+
+  async runDecayCatchup(isLive: boolean): Promise<{
+    decay: { missedDays: number; decayedMemories: number; autoArchived: number; lastDecayDate: string };
+    atoms: { expired: number; forgotten: number; purged: number };
+  }> {
+    if (!isLive) {
+      return {
+        decay: { missedDays: 0, decayedMemories: 0, autoArchived: 0, lastDecayDate: new Date().toISOString().slice(0, 10) },
+        atoms: { expired: 0, forgotten: 0, purged: 0 },
+      };
+    }
+    const res = await fetch(this.url('/api/companion/maintenance/decay'), {
+      method: 'POST',
+      headers: this.headers(true),
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} running decay catchup`);
+    return (await res.json()) as {
+      decay: { missedDays: number; decayedMemories: number; autoArchived: number; lastDecayDate: string };
+      atoms: { expired: number; forgotten: number; purged: number };
+    };
+  }
+
+  async decideProfilePending(
+    profileId: string,
+    pendingIndex: number,
+    decision: 'approve' | 'reject',
+    isLive: boolean,
+  ): Promise<UserProfileRecord | null> {
+    if (!isLive) return null;
+    const res = await fetch(
+      this.url(`/api/companion/profiles/${encodeURIComponent(profileId)}/pending/${pendingIndex}/decide`),
+      {
+        method: 'POST',
+        headers: this.headers(true),
+        body: JSON.stringify({ decision }),
+      },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status} deciding profile pending`);
+    return (await res.json()) as UserProfileRecord;
   }
 }
 

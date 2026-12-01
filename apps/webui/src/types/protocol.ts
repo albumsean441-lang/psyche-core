@@ -237,6 +237,12 @@ export interface VolatileExperimentConfig {
   readonly decisionDebounceThreshold: number;
   readonly decisionMaxTokens: number;
   readonly decisionEndpointUrl: string;
+  readonly channelMemoryEnabled?: boolean;
+  readonly minUserSlots?: number;
+  readonly minChannelSlots?: number;
+  readonly mmrLambda?: number;
+  readonly dynamicRouteWeighting?: boolean;
+  readonly recallTraceEnabled?: boolean;
 }
 
 // ─── Context Inspector (packages/core/src/context-inspector.ts) ──────────────
@@ -377,11 +383,132 @@ export interface MemoryAtom {
   readonly halfLifeDays: number;
   readonly validatedCount: number;
   readonly hitCount: number;
+  readonly activeAccessCount?: number;
   readonly relevancy: number;
   readonly essential: boolean;
   readonly lastHitAt: string | null;
+  readonly archivedAt?: string | null;
+  readonly archiveReason?: string | null;
   readonly sourceSessionId: string | null;
   readonly sourceKind: string;
+}
+
+export type FactAtomType =
+  | 'episodic'
+  | 'factual'
+  | 'relational'
+  | 'preference'
+  | 'planned'
+  | 'unknown';
+export type AtomDecayType = 'linear' | 'exponential' | 'step';
+export type FactAtomStatus = 'active' | 'dormant' | 'superseded' | 'expired' | 'forgotten';
+
+export interface MemoryFactAtom {
+  readonly atomId: string;
+  readonly parentMemId: string;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly visibility: VisibilityPolicy;
+  readonly ownerPersonId: string | null;
+  readonly atomType: FactAtomType;
+  readonly content: string;
+  readonly entities: readonly string[];
+  readonly importance: number;
+  readonly confidence: number;
+  readonly decayType: AtomDecayType;
+  readonly ttlDays: number;
+  readonly eventAt: string | null;
+  readonly expiresAt: string;
+  readonly status: FactAtomStatus;
+  readonly reinforcementCount: number;
+  readonly lastAccessedAt: string;
+  readonly lastReinforcedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface MemorySourceRecord {
+  readonly sourceId: string;
+  readonly memId: string;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly visibility: VisibilityPolicy;
+  readonly sessionId: string | null;
+  readonly messages: readonly {
+    readonly role: string;
+    readonly speaker?: string;
+    readonly text: string;
+    readonly ts?: string;
+  }[];
+  readonly rawText: string;
+  readonly charCount: number;
+  readonly createdAt: string;
+}
+
+export type ProfileSectionKind = 'basic' | 'preferences' | 'status' | 'task_preferences';
+export type ProfileOperationKind = 'set' | 'append' | 'remove';
+
+export interface ProfileDocument {
+  readonly basic: Readonly<Record<string, string>>;
+  readonly preferences: Readonly<Record<string, readonly string[]>>;
+  readonly status: Readonly<Record<string, string>>;
+  readonly task_preferences: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface ProfileUpdateCandidate {
+  readonly section: ProfileSectionKind;
+  readonly field: string;
+  readonly value: string;
+  readonly operation: ProfileOperationKind;
+  readonly evidence: readonly string[];
+  readonly confidence: number;
+  readonly proposedAt?: string;
+  readonly reason?: string;
+}
+
+export interface UserProfileRecord {
+  readonly profileId: string;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly personId: string;
+  readonly version: number;
+  readonly profile: ProfileDocument;
+  readonly pending: readonly ProfileUpdateCandidate[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RecallTraceRouteDiag {
+  readonly candidates: number;
+  readonly ok: boolean;
+  readonly ms: number;
+  readonly error?: string | null;
+}
+
+export interface RecallTraceCandidate {
+  readonly memId: string;
+  readonly handle: string;
+  readonly finalScore: number;
+  readonly breakdown: Readonly<Record<string, number>>;
+}
+
+export interface RecallTraceRecord {
+  readonly traceId: string;
+  readonly sessionId: string | null;
+  readonly roleId: string;
+  readonly audienceId: string;
+  readonly queryHash: string;
+  readonly queryPreview: string | null;
+  readonly agentic: boolean;
+  readonly intent: string;
+  readonly docWeight: number;
+  readonly graphWeight: number;
+  readonly routes: Readonly<Record<string, RecallTraceRouteDiag>>;
+  readonly candidates: readonly RecallTraceCandidate[];
+  readonly injectedIds: readonly string[];
+  readonly notes: readonly string[];
+  readonly totalMs: number;
+  readonly createdAt: string;
 }
 
 export interface RecallEdgeView {
@@ -543,6 +670,8 @@ export interface SnaNode {
   readonly meanHostility: number;
   readonly audienceGaze: number;
   readonly fieldAffinity: 'public_group' | 'dual_public_dm';
+  readonly community?: number;
+  readonly communityLabel?: string;
 }
 
 export interface SnaEdge {
@@ -562,6 +691,7 @@ export interface SnaFieldGraph {
     readonly peakTensionTurn: number;
     readonly communityCohesion: number;
     readonly aiInterjectionRatio: number;
+    readonly communityCount?: number;
   };
   readonly nodes: readonly SnaNode[];
   readonly edges: readonly SnaEdge[];
@@ -720,6 +850,9 @@ export interface ResearchDataset {
   readonly l0Spec: CompiledL0Spec;
   readonly evolutionCycles: readonly EvolutionCycleLogEntry[];
   readonly memories: readonly MemoryAtom[];
+  readonly factAtoms: readonly MemoryFactAtom[];
+  readonly profiles: readonly UserProfileRecord[];
+  readonly recallTraces: readonly RecallTraceRecord[];
   readonly recallEdges: readonly RecallEdgeView[];
   readonly conflicts: readonly MemoryConflictIntent[];
   readonly snaGraph: SnaFieldGraph;

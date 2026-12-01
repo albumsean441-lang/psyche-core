@@ -35,6 +35,16 @@ export {
   type TurnTelemetryInput,
   type TurnTelemetryRow,
 } from './companion-records.ts';
+export {
+  ATOM_TTL_DEFAULTS,
+  LivingMemoryStore,
+  classifyFactAtomType,
+  computeAtomDecayScore,
+  computeAtomTtl,
+  type AtomLifecycleResult,
+  type InsertFactAtomInput,
+  type MissedDaysDecayResult,
+} from './living-memory-store.ts';
 export { SCHEMA_DDL, SCHEMA_VERSION } from './schema.ts';
 export {
   TOKENIZER_VERSION,

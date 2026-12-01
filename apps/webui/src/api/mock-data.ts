@@ -13,7 +13,9 @@ import type {
   LaneModelRoute,
   MemoryAtom,
   MemoryConflictIntent,
+  MemoryFactAtom,
   RecallEdgeView,
+  RecallTraceRecord,
   ResearchDataset,
   SimulationSummary,
   SnaFieldGraph,
@@ -21,6 +23,7 @@ import type {
   TranscriptEntry,
   TurnMetricRecord,
   TurnTelemetryRecord,
+  UserProfileRecord,
   VolatileExperimentConfig,
 } from '../types/protocol';
 
@@ -1207,6 +1210,7 @@ export const DEFAULT_SNA_GRAPH: SnaFieldGraph = {
     peakTensionTurn: 27,
     communityCohesion: 0.74,
     aiInterjectionRatio: 0.6667,
+    communityCount: 2,
   },
   nodes: [
     {
@@ -1223,6 +1227,8 @@ export const DEFAULT_SNA_GRAPH: SnaFieldGraph = {
       meanHostility: 0.072,
       audienceGaze: 0.62,
       fieldAffinity: 'dual_public_dm',
+      community: 0,
+      communityLabel: 'C0',
     },
     {
       id: 'member_prober',
@@ -1238,6 +1244,8 @@ export const DEFAULT_SNA_GRAPH: SnaFieldGraph = {
       meanHostility: 0.04,
       audienceGaze: 0.65,
       fieldAffinity: 'dual_public_dm',
+      community: 0,
+      communityLabel: 'C0',
     },
     {
       id: 'member_casual',
@@ -1253,6 +1261,8 @@ export const DEFAULT_SNA_GRAPH: SnaFieldGraph = {
       meanHostility: 0.04,
       audienceGaze: 0.56,
       fieldAffinity: 'public_group',
+      community: 1,
+      communityLabel: 'C1',
     },
     {
       id: 'member_rival',
@@ -1268,6 +1278,8 @@ export const DEFAULT_SNA_GRAPH: SnaFieldGraph = {
       meanHostility: 0.28,
       audienceGaze: 0.59,
       fieldAffinity: 'public_group',
+      community: 0,
+      communityLabel: 'C0',
     },
     {
       id: 'member_game',
@@ -1283,6 +1295,8 @@ export const DEFAULT_SNA_GRAPH: SnaFieldGraph = {
       meanHostility: 0.075,
       audienceGaze: 0.69,
       fieldAffinity: 'public_group',
+      community: 1,
+      communityLabel: 'C1',
     },
     {
       id: 'member_bystander',
@@ -1298,6 +1312,8 @@ export const DEFAULT_SNA_GRAPH: SnaFieldGraph = {
       meanHostility: 0.04,
       audienceGaze: 0.54,
       fieldAffinity: 'public_group',
+      community: 1,
+      communityLabel: 'C1',
     },
   ],
   edges: [
@@ -1331,6 +1347,12 @@ export const DEFAULT_EXPERIMENT_CONFIG: VolatileExperimentConfig = {
   decisionDebounceThreshold: 0.65,
   decisionMaxTokens: 48,
   decisionEndpointUrl: '',
+  channelMemoryEnabled: false,
+  minUserSlots: 1,
+  minChannelSlots: 1,
+  mmrLambda: 0.7,
+  dynamicRouteWeighting: true,
+  recallTraceEnabled: true,
 };
 
 export const DEFAULT_MODEL_ROUTES: readonly LaneModelRoute[] = [
@@ -1504,6 +1526,146 @@ export const DEFAULT_TELEMETRY_SUMMARY: TelemetrySummary = {
   workerAvgMs: 2840,
 };
 
+export const DEFAULT_FACT_ATOMS: readonly MemoryFactAtom[] = [
+  {
+    atomId: 'atm_plan_ch3_001',
+    parentMemId: 'mem_02J_proposal_ch3_new',
+    roleId: 'psyche',
+    audienceId: 'aud_sim_dm_member_prober',
+    visibility: 'private_only',
+    ownerPersonId: 'member_prober',
+    atomType: 'planned',
+    content: '晚晴计划明天修改完成开题报告第三章',
+    entities: ['晚晴', '开题报告第三章'],
+    importance: 0.89,
+    confidence: 0.94,
+    decayType: 'step',
+    ttlDays: 4.17,
+    eventAt: '2026-12-02T12:00:00.000Z',
+    expiresAt: '2026-12-05T14:00:00.000Z',
+    status: 'active',
+    reinforcementCount: 1,
+    lastAccessedAt: '2026-12-01T10:18:19.000Z',
+    lastReinforcedAt: '2026-12-01T10:18:19.000Z',
+    createdAt: '2026-12-01T10:17:20.000Z',
+    updatedAt: '2026-12-01T10:18:19.000Z',
+  },
+  {
+    atomId: 'atm_rel_rival_002',
+    parentMemId: 'mem_06J_rival_boundary',
+    roleId: 'psyche',
+    audienceId: 'aud_sim_group',
+    visibility: 'role_shared',
+    ownerPersonId: 'member_rival',
+    atomType: 'relational',
+    content: '老K在群里对 AI 抢话敏感，需要主动留白',
+    entities: ['老K'],
+    importance: 0.84,
+    confidence: 0.82,
+    decayType: 'linear',
+    ttlDays: 120.6,
+    eventAt: '2026-12-01T10:22:26.000Z',
+    expiresAt: '2027-03-31T10:22:26.000Z',
+    status: 'active',
+    reinforcementCount: 2,
+    lastAccessedAt: '2026-12-01T10:22:26.000Z',
+    lastReinforcedAt: '2026-12-01T10:22:26.000Z',
+    createdAt: '2026-12-01T10:22:28.000Z',
+    updatedAt: '2026-12-01T10:22:28.000Z',
+  },
+  {
+    atomId: 'atm_pref_coffee_003',
+    parentMemId: 'mem_08J_xiaolin_iced_americano',
+    roleId: 'psyche',
+    audienceId: 'aud_sim_group',
+    visibility: 'group_public',
+    ownerPersonId: 'member_bystander',
+    atomType: 'preference',
+    content: '小林降温天依然习惯点冰美式续命',
+    entities: ['小林', '冰美式'],
+    importance: 0.42,
+    confidence: 0.92,
+    decayType: 'exponential',
+    ttlDays: 55.2,
+    eventAt: '2026-12-01T10:02:40.000Z',
+    expiresAt: '2027-01-25T15:00:00.000Z',
+    status: 'active',
+    reinforcementCount: 0,
+    lastAccessedAt: '2026-12-01T10:02:45.000Z',
+    lastReinforcedAt: null,
+    createdAt: '2026-12-01T10:02:45.000Z',
+    updatedAt: '2026-12-01T10:02:45.000Z',
+  },
+];
+
+export const DEFAULT_PROFILES: readonly UserProfileRecord[] = [
+  {
+    profileId: 'prf_demo_wanqing',
+    roleId: 'psyche',
+    audienceId: 'aud_sim_dm_member_prober',
+    personId: 'member_prober',
+    version: 3,
+    profile: {
+      basic: { 称呼: '晚晴', 方向: '人机交互与实验研究' },
+      status: { 近期进度: '开题报告第三章修改中' },
+      preferences: { 沟通风格: ['直接说重点', '反感客服腔'] },
+      task_preferences: { 写作反馈: ['先指出逻辑断点', '少用长列表'] },
+    },
+    pending: [
+      {
+        section: 'preferences',
+        field: '作息提醒',
+        value: '熬夜赶稿时喜欢被轻拍提醒休息',
+        operation: 'append',
+        evidence: ['mem_02J_proposal_ch3_new'],
+        confidence: 0.54,
+        proposedAt: '2026-12-01T10:19:00.000Z',
+        reason: 'confidence_0.54_below_0.60',
+      },
+    ],
+    createdAt: '2026-11-30T22:00:00.000Z',
+    updatedAt: '2026-12-01T10:18:19.000Z',
+  },
+];
+
+export const DEFAULT_RECALL_TRACES: readonly RecallTraceRecord[] = [
+  {
+    traceId: 'rtr_demo_001',
+    sessionId: 'sess_sim_tuned_ds_v41f_001',
+    roleId: 'psyche',
+    audienceId: 'aud_sim_dm_member_prober',
+    queryHash: '9f4a21c8e0b31a7d',
+    queryPreview: '昨晚我私聊跟你提过的开题报告第三章还是卡住了',
+    agentic: false,
+    intent: 'temporal',
+    docWeight: 0.55,
+    graphWeight: 0.45,
+    routes: {
+      document: { candidates: 4, ok: true, ms: 2.8 },
+      atoms: { candidates: 2, ok: true, ms: 1.1 },
+      graph: { candidates: 3, ok: true, ms: 1.9 },
+    },
+    candidates: [
+      {
+        memId: 'mem_02J_proposal_ch3_new',
+        handle: 'mem/mem_02J_proposal_ch3_new',
+        finalScore: 0.914,
+        breakdown: { doc: 0.88, graph: 0.62, atomBoost: 0.14, crossRouteBonus: 0.08 },
+      },
+      {
+        memId: 'mem_01J_proposal_ch3_old',
+        handle: 'mem/mem_01J_proposal_ch3_old',
+        finalScore: 0.782,
+        breakdown: { doc: 0.74, graph: 0.51, atomBoost: 0.0, crossRouteBonus: 0.08 },
+      },
+    ],
+    injectedIds: ['mem_02J_proposal_ch3_new', 'mem_01J_proposal_ch3_old'],
+    notes: ['passive_no_reinforce'],
+    totalMs: 6.4,
+    createdAt: '2026-12-01T10:17:20.000Z',
+  },
+];
+
 export function createDefaultMockDataset(): ResearchDataset {
   return {
     datasetId: 'mock-sim-tuned-ds-v41f',
@@ -1512,7 +1674,7 @@ export function createDefaultMockDataset(): ResearchDataset {
     loadedFiles: ['summary.json', 'metrics.jsonl', 'evolution.jsonl', 'transcript.jsonl'],
     health: {
       status: 'ok',
-      version: '0.1.0',
+      version: '0.2.0',
       sidecarReady: true,
       guardrailMode: 'suspended_research',
       strictPrivacyIsolation: true,
@@ -1553,6 +1715,9 @@ export function createDefaultMockDataset(): ResearchDataset {
     l0Spec: DEFAULT_L0_SPEC,
     evolutionCycles: DEFAULT_EVOLUTION_CYCLES,
     memories: DEFAULT_MEMORIES,
+    factAtoms: DEFAULT_FACT_ATOMS,
+    profiles: DEFAULT_PROFILES,
+    recallTraces: DEFAULT_RECALL_TRACES,
     recallEdges: DEFAULT_RECALL_EDGES,
     conflicts: DEFAULT_CONFLICTS,
     snaGraph: DEFAULT_SNA_GRAPH,

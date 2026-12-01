@@ -2,7 +2,9 @@ import { useMemo, useState } from 'react';
 import type { ConflictAdjudicationAction } from '../api/client';
 import type {
   EpistemicKind,
+  FactAtomType,
   MemoryAtom,
+  MemorySourceRecord,
   ResearchDataset,
   VisibilityPolicy,
 } from '../types/protocol';
@@ -10,7 +12,28 @@ import type {
 interface Props {
   readonly dataset: ResearchDataset;
   readonly onAdjudicateConflict: (conflictId: string, action: ConflictAdjudicationAction) => void;
+  readonly onArchiveRestoreMemory: (memId: string, action: 'archive' | 'restore') => Promise<void>;
+  readonly onLoadMemorySources: (memId: string) => Promise<readonly MemorySourceRecord[]>;
+  readonly onRunAtomLifecycle: () => Promise<void>;
+  readonly onRunDecayCatchup: () => Promise<void>;
+  readonly onDecideProfilePending: (
+    profileId: string,
+    pendingIndex: number,
+    decision: 'approve' | 'reject',
+  ) => Promise<void>;
 }
+
+type SubTab = 'memories' | 'atoms' | 'profiles' | 'traces';
+
+const ATOM_TYPES: readonly ('ALL' | FactAtomType)[] = [
+  'ALL',
+  'planned',
+  'episodic',
+  'preference',
+  'relational',
+  'factual',
+  'unknown',
+];
 
 const VISIBILITIES: readonly ('ALL' | VisibilityPolicy)[] = [
   'ALL',
@@ -68,8 +91,25 @@ function shortDate(iso: string | null): string {
   return iso.replace('T', ' ').slice(0, 16);
 }
 
-export function LivingMemoryView({ dataset, onAdjudicateConflict }: Props) {
-  const { memories, conflicts, recallEdges, summary } = dataset;
+export function LivingMemoryView({
+  dataset,
+  onAdjudicateConflict,
+  onArchiveRestoreMemory,
+  onLoadMemorySources,
+  onRunAtomLifecycle,
+  onRunDecayCatchup,
+  onDecideProfilePending,
+}: Props) {
+  const { memories, conflicts, recallEdges, factAtoms, profiles, recallTraces, summary } = dataset;
+
+  const [subTab, setSubTab] = useState<SubTab>('memories');
+  const [atomTypeFilter, setAtomTypeFilter] = useState<'ALL' | FactAtomType>('ALL');
+  const [loadedSources, setLoadedSources] = useState<{
+    readonly memId: string;
+    readonly items: readonly MemorySourceRecord[];
+  } | null>(null);
+  const [loadingSources, setLoadingSources] = useState<boolean>(false);
+  const [busyAction, setBusyAction] = useState<boolean>(false);
 
   const audienceOptions = useMemo(() => {
     const set = new Set<string>(memories.map((m) => m.audienceId));
@@ -146,8 +186,95 @@ export function LivingMemoryView({ dataset, onAdjudicateConflict }: Props) {
     return pts.join(' ');
   }, [selectedMemory]);
 
+  const filteredAtoms = useMemo(() => {
+    if (atomTypeFilter === 'ALL') return factAtoms;
+    return factAtoms.filter((a) => a.atomType === atomTypeFilter);
+  }, [factAtoms, atomTypeFilter]);
+
+  const totalPendingProfileItems = profiles.reduce((acc, p) => acc + p.pending.length, 0);
+
+  const handleFetchSources = async (memId: string) => {
+    setLoadingSources(true);
+    try {
+      const items = await onLoadMemorySources(memId);
+      setLoadedSources({ memId, items });
+    } finally {
+      setLoadingSources(false);
+    }
+  };
+
   return (
     <div className="stack-lg">
+      {/* LivingMemory v2 Sub-Tab Bar */}
+      <section className="swiss-panel">
+        <div className="panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: '10px 16px' }}>
+          <div className="seg-group">
+            <button
+              type="button"
+              className={`seg-btn ${subTab === 'memories' ? 'is-active' : ''}`}
+              onClick={() => setSubTab('memories')}
+            >
+              01 · MEMORIES &amp; CONFLICTS ({memories.length})
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${subTab === 'atoms' ? 'is-active' : ''}`}
+              onClick={() => setSubTab('atoms')}
+            >
+              02 · TYPED ATOMS / TTL ({factAtoms.length})
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${subTab === 'profiles' ? 'is-active' : ''}`}
+              onClick={() => setSubTab('profiles')}
+            >
+              03 · USER PROFILES ({profiles.length}{totalPendingProfileItems > 0 ? ` · ${totalPendingProfileItems} PENDING` : ''})
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${subTab === 'traces' ? 'is-active' : ''}`}
+              onClick={() => setSubTab('traces')}
+            >
+              04 · RECALL TRACES ({recallTraces.length})
+            </button>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={busyAction}
+              onClick={async () => {
+                setBusyAction(true);
+                try {
+                  await onRunAtomLifecycle();
+                } finally {
+                  setBusyAction(false);
+                }
+              }}
+            >
+              RUN ATOM LIFECYCLE
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busyAction}
+              onClick={async () => {
+                setBusyAction(true);
+                try {
+                  await onRunDecayCatchup();
+                } finally {
+                  setBusyAction(false);
+                }
+              }}
+            >
+              RUN DECAY CATCHUP
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {subTab === 'memories' && (
+        <>
       {/* Row 1: 3D Isolation Scope Matrix + Epistemic Guardrail Strip */}
       <section className="swiss-panel">
         <div className="panel-head">
@@ -331,11 +458,36 @@ export function LivingMemoryView({ dataset, onAdjudicateConflict }: Props) {
                     </div>
                     <div style={{ fontSize: 15, fontWeight: 600, marginTop: 4 }}>{selectedMemory.title}</div>
                   </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                     {selectedMemory.essential && <span className="tag tag-ink">ESSENTIAL</span>}
                     <span className={`tag ${epistemicTagClass(selectedMemory.epistemicKind)}`}>
                       {selectedMemory.epistemicKind}
                     </span>
+                    {selectedMemory.status === 'aged' || selectedMemory.archivedAt ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => void onArchiveRestoreMemory(selectedMemory.memId, 'restore')}
+                      >
+                        RESTORE MEMORY
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void onArchiveRestoreMemory(selectedMemory.memId, 'archive')}
+                      >
+                        ARCHIVE
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      disabled={loadingSources}
+                      onClick={() => void handleFetchSources(selectedMemory.memId)}
+                    >
+                      {loadingSources ? 'LOADING...' : 'RAW SOURCES'}
+                    </button>
                   </div>
                 </div>
 
@@ -425,10 +577,16 @@ export function LivingMemoryView({ dataset, onAdjudicateConflict }: Props) {
                     <div className="label-micro">AFFECT &amp; METRICS</div>
                     <div>VALENCE: {selectedMemory.valence.toFixed(2)} · AROUSAL: {selectedMemory.arousal.toFixed(2)}</div>
                     <div>IMPORTANCE: {selectedMemory.importance.toFixed(2)} · CONF: {selectedMemory.confidence.toFixed(2)}</div>
-                    <div>HITS: {selectedMemory.hitCount} · VALIDATED: {selectedMemory.validatedCount}</div>
+                    <div>HITS: {selectedMemory.hitCount} · ACTIVE_ACC: {(selectedMemory.activeAccessCount ?? 0).toFixed(2)}</div>
+                    <div>VALIDATED: {selectedMemory.validatedCount} · SRC: {selectedMemory.sourceKind}</div>
                     <div>EVENT_AT: {shortDate(selectedMemory.eventAt)}</div>
                     <div>INGESTED: {shortDate(selectedMemory.ingestedAt)}</div>
                     <div>VALID_TO: {shortDate(selectedMemory.validTo)}</div>
+                    {selectedMemory.archivedAt && (
+                      <div style={{ color: 'var(--accent-cobalt)' }}>
+                        ARCHIVED: {shortDate(selectedMemory.archivedAt)} ({selectedMemory.archiveReason ?? 'archived'})
+                      </div>
+                    )}
                     {selectedMemory.supersededBy && (
                       <div style={{ color: 'var(--accent-red)' }}>
                         SUPERSEDED_BY: {selectedMemory.supersededBy}
@@ -475,6 +633,41 @@ export function LivingMemoryView({ dataset, onAdjudicateConflict }: Props) {
                     </div>
                   )}
                 </div>
+
+                {/* Isolated Raw Memory Sources Provenance */}
+                {loadedSources && loadedSources.memId === selectedMemory.memId && (
+                  <div style={{ borderTop: '1px solid var(--line-hair)', paddingTop: 10 }}>
+                    <div className="label-micro" style={{ marginBottom: 6 }}>
+                      ISOLATED RAW MEMORY_SOURCES PROVENANCE ({loadedSources.items.length} · EXCLUDED FROM FTS/VECTOR)
+                    </div>
+                    {loadedSources.items.length === 0 ? (
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                        NO RAW SOURCE SLICE ATTACHED FOR THIS MEMORY
+                      </div>
+                    ) : (
+                      <div className="stack-sm">
+                        {loadedSources.items.map((src) => (
+                          <div
+                            key={src.sourceId}
+                            className="mono"
+                            style={{
+                              fontSize: 11,
+                              padding: 10,
+                              border: '1px solid var(--line-hair)',
+                              background: 'var(--bg-canvas)',
+                              whiteSpace: 'pre-wrap',
+                            }}
+                          >
+                            <div style={{ color: 'var(--ink-muted)', marginBottom: 4 }}>
+                              {src.sourceId} · {src.charCount} chars · {shortDate(src.createdAt)}
+                            </div>
+                            {src.rawText}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -661,6 +854,302 @@ export function LivingMemoryView({ dataset, onAdjudicateConflict }: Props) {
           </div>
         </div>
       </section>
+        </>
+      )}
+
+      {/* Sub-Tab 2: Typed Fact Atoms & TTL Decay Lifecycle */}
+      {subTab === 'atoms' && (
+        <section className="swiss-panel">
+          <div className="panel-head">
+            <div>
+              <div className="section-index">LIVINGMEMORY V2 · TYPED MEMORY_ATOMS &amp; 3-STAGE TTL LIFECYCLE</div>
+              <h2 className="section-title">细粒度事实原子、衰减曲线与过期淘汰台账</h2>
+            </div>
+            <div className="seg-group">
+              {ATOM_TYPES.map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  className={`seg-btn ${atomTypeFilter === t ? 'is-active' : ''}`}
+                  onClick={() => setAtomTypeFilter(t)}
+                >
+                  {t}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="panel-body flush">
+            <table className="swiss-table">
+              <thead>
+                <tr>
+                  <th>Atom Type / Curve</th>
+                  <th>Content &amp; Entities</th>
+                  <th>Scope / Parent</th>
+                  <th>TTL / Expires At</th>
+                  <th>Active Reinforce</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredAtoms.map((a) => (
+                  <tr key={a.atomId}>
+                    <td>
+                      <span className={`tag ${a.atomType === 'planned' ? 'tag-cobalt' : a.atomType === 'relational' ? 'tag-ink' : 'tag-cobalt-outline'}`}>
+                        {a.atomType}
+                      </span>
+                      <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)', marginTop: 3 }}>
+                        {a.decayType} · imp={a.importance.toFixed(2)}
+                      </div>
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{a.content}</div>
+                      {a.entities.length > 0 && (
+                        <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)', marginTop: 2 }}>
+                          ENT: {a.entities.join(' · ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="mono" style={{ fontSize: 10, color: 'var(--ink-secondary)' }}>
+                      <div>{a.audienceId}</div>
+                      <div>{a.visibility} · {a.parentMemId.slice(0, 14)}</div>
+                    </td>
+                    <td className="mono" style={{ fontSize: 10 }}>
+                      <div><strong>{a.ttlDays.toFixed(1)}d</strong></div>
+                      <div style={{ color: 'var(--ink-muted)' }}>EXP: {shortDate(a.expiresAt)}</div>
+                    </td>
+                    <td className="num-col mono">
+                      <strong>{a.reinforcementCount}×</strong>
+                    </td>
+                    <td>
+                      <span className={`tag ${a.status === 'active' ? 'tag-ink' : a.status === 'expired' ? 'tag-red' : 'tag-muted'}`}>
+                        {a.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+                {filteredAtoms.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="mono" style={{ color: 'var(--ink-muted)' }}>
+                      NO TYPED MEMORY ATOMS MATCH FILTER
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Sub-Tab 3: Versioned User Profiles & Pending Candidate Review Queue */}
+      {subTab === 'profiles' && (
+        <section className="swiss-panel">
+          <div className="panel-head">
+            <div>
+              <div className="section-index">LIVINGMEMORY V2 · STRUCTURED VERSIONED USER PROFILES</div>
+              <h2 className="section-title">四分区结构化用户画像与低置信度待审核队列</h2>
+            </div>
+            <span className="mono" style={{ fontSize: 11 }}>
+              PROFILES: {profiles.length} · PENDING REVIEW: {totalPendingProfileItems}
+            </span>
+          </div>
+          <div className="panel-body stack-md">
+            {profiles.length === 0 ? (
+              <div className="mono" style={{ color: 'var(--ink-muted)', fontSize: 12 }}>
+                NO STRUCTURED PROFILES RECORDED YET (USE `update_user_profile` TOOL OR CONSOLIDATION)
+              </div>
+            ) : (
+              profiles.map((p) => (
+                <article
+                  key={p.profileId}
+                  style={{ border: '1px solid var(--line-strong)', padding: 16 }}
+                  className="stack-md"
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                    <div>
+                      <span className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
+                        {p.profileId} · {p.personId || 'default_speaker'}
+                      </span>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)', marginLeft: 10 }}>
+                        {p.roleId} / {p.audienceId}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <span className="tag tag-ink">v{p.version}</span>
+                      <span className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
+                        UPD: {shortDate(p.updatedAt)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid-12" style={{ gap: 12 }}>
+                    <div className="col-6" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
+                      <div className="label-micro" style={{ marginBottom: 6 }}>BASIC &amp; STATUS (SCALAR)</div>
+                      {Object.entries(p.profile.basic).map(([k, v]) => (
+                        <div key={`b-${k}`} className="mono" style={{ fontSize: 11 }}>
+                          <strong>{k}</strong>: {v}
+                        </div>
+                      ))}
+                      {Object.entries(p.profile.status).map(([k, v]) => (
+                        <div key={`s-${k}`} className="mono" style={{ fontSize: 11, color: 'var(--accent-cobalt)' }}>
+                          <strong>[status] {k}</strong>: {v}
+                        </div>
+                      ))}
+                      {Object.keys(p.profile.basic).length === 0 && Object.keys(p.profile.status).length === 0 && (
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>—</div>
+                      )}
+                    </div>
+
+                    <div className="col-6" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
+                      <div className="label-micro" style={{ marginBottom: 6 }}>PREFERENCES &amp; TASK_PREFERENCES (LIST)</div>
+                      {Object.entries(p.profile.preferences).map(([k, vals]) => (
+                        <div key={`p-${k}`} className="mono" style={{ fontSize: 11 }}>
+                          <strong>{k}</strong>: [{vals.join(' / ')}]
+                        </div>
+                      ))}
+                      {Object.entries(p.profile.task_preferences).map(([k, vals]) => (
+                        <div key={`t-${k}`} className="mono" style={{ fontSize: 11, color: 'var(--accent-cobalt)' }}>
+                          <strong>[task] {k}</strong>: [{vals.join(' / ')}]
+                        </div>
+                      ))}
+                      {Object.keys(p.profile.preferences).length === 0 && Object.keys(p.profile.task_preferences).length === 0 && (
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>—</div>
+                      )}
+                    </div>
+                  </div>
+
+                  {p.pending.length > 0 && (
+                    <div style={{ borderTop: '1px solid var(--line-hair)', paddingTop: 10 }} className="stack-sm">
+                      <div className="label-micro" style={{ color: 'var(--accent-red)' }}>
+                        PENDING REVIEW CANDIDATES ({p.pending.length})
+                      </div>
+                      {p.pending.map((cand, idx) => (
+                        <div
+                          key={`${cand.section}-${cand.field}-${idx}`}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 10,
+                            padding: '8px 10px',
+                            border: '1px solid var(--line-hair)',
+                            background: 'var(--bg-canvas)',
+                          }}
+                        >
+                          <div className="mono" style={{ fontSize: 11 }}>
+                            <span className="tag tag-cobalt-outline" style={{ marginRight: 6 }}>
+                              {cand.operation.toUpperCase()} {cand.section}.{cand.field}
+                            </span>
+                            <strong>{cand.value}</strong>
+                            <span style={{ color: 'var(--ink-muted)', marginLeft: 8 }}>
+                              conf={cand.confidence.toFixed(2)} · {cand.reason ?? 'pending_review'}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              onClick={() => void onDecideProfilePending(p.profileId, idx, 'approve')}
+                            >
+                              APPROVE
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-red"
+                              onClick={() => void onDecideProfilePending(p.profileId, idx, 'reject')}
+                            >
+                              REJECT
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Sub-Tab 4: Explainable RecallTrace Diagnostics */}
+      {subTab === 'traces' && (
+        <section className="swiss-panel">
+          <div className="panel-head">
+            <div>
+              <div className="section-index">LIVINGMEMORY V2 · EXPLAINABLE DUAL-ROUTE RECALL TRACES</div>
+              <h2 className="section-title">双路意图加权、MMR 多样性重排与召回打分可解释追踪</h2>
+            </div>
+            <span className="mono" style={{ fontSize: 11 }}>
+              TRACES: {recallTraces.length}
+            </span>
+          </div>
+          <div className="panel-body flush">
+            <table className="swiss-table">
+              <thead>
+                <tr>
+                  <th>Mode / Intent</th>
+                  <th>Query Preview</th>
+                  <th>Weights (Doc / Graph)</th>
+                  <th>Routes &amp; Latency</th>
+                  <th>Injected / Top Breakdown</th>
+                  <th>Time</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recallTraces.map((tr) => (
+                  <tr key={tr.traceId}>
+                    <td>
+                      <span className={`tag ${tr.agentic ? 'tag-cobalt' : 'tag-ink'}`}>
+                        {tr.agentic ? 'AGENTIC' : 'PASSIVE'}
+                      </span>
+                      <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)', marginTop: 3 }}>
+                        INTENT: {tr.intent}
+                      </div>
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{tr.queryPreview ?? tr.queryHash}</div>
+                      {tr.notes.length > 0 && (
+                        <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)', marginTop: 2 }}>
+                          {tr.notes.join(' · ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="mono" style={{ fontSize: 11 }}>
+                      D={tr.docWeight.toFixed(2)} / G={tr.graphWeight.toFixed(2)}
+                    </td>
+                    <td className="mono" style={{ fontSize: 10 }}>
+                      {Object.entries(tr.routes).map(([rk, rv]) => (
+                        <div key={rk}>
+                          {rk}: {rv.candidates} ({rv.ms.toFixed(1)}ms)
+                        </div>
+                      ))}
+                      <div style={{ color: 'var(--ink-muted)' }}>TOTAL {tr.totalMs.toFixed(1)}ms</div>
+                    </td>
+                    <td className="mono" style={{ fontSize: 10 }}>
+                      <div>INJECTED: {tr.injectedIds.length}</div>
+                      {tr.candidates.slice(0, 2).map((c) => (
+                        <div key={c.memId} style={{ color: 'var(--ink-secondary)' }}>
+                          {c.memId.slice(0, 14)}: <strong>{c.finalScore.toFixed(3)}</strong>
+                        </div>
+                      ))}
+                    </td>
+                    <td className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
+                      {shortDate(tr.createdAt)}
+                    </td>
+                  </tr>
+                ))}
+                {recallTraces.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="mono" style={{ color: 'var(--ink-muted)' }}>
+                      NO RECALL TRACES RECORDED YET
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

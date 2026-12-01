@@ -21,6 +21,8 @@ import re
 import sqlite3
 from typing import Any
 
+import numpy as np
+
 
 BASE_HALF_LIFE_BY_KIND: dict[str, float] = {
     "relational_bond": 90.0,
@@ -437,17 +439,137 @@ def consolidate_memories(payload: dict[str, Any]) -> dict[str, Any]:
                 if can_auto_supersede:
                     break
 
+        # Pass 3: Union-Find Semantic Clustering for low-importance old memories
+        # (aligned with `astrbot_plugin_livingmemory/core/managers/consolidation_manager.py`)
+        cluster_enabled = payload.get("clusterEnabled", True) is not False
+        cluster_max_imp = float(payload.get("clusterMaxImportance", 0.50))
+        cluster_min_age = float(payload.get("clusterMinAgeDays", 7.0))
+        cluster_sim_thresh = float(payload.get("clusterSimilarityThreshold", 0.70))
+        cluster_min_size = max(2, int(payload.get("clusterMinGroupSize", 3)))
+        cluster_max_size = max(cluster_min_size, int(payload.get("clusterMaxGroupSize", 12)))
+
+        cluster_groups: list[dict[str, Any]] = []
+        if cluster_enabled and len(candidates) >= cluster_min_size:
+            cluster_cands: list[sqlite3.Row] = []
+            for r in candidates:
+                mid = str(r["mem_id"])
+                if mid in superseded_ids:
+                    continue
+                if bool(int(r["essential"])):
+                    continue
+                if float(r["importance"]) > cluster_max_imp:
+                    continue
+                age_days = max(0.0, (now_dt - _effective_timestamp(r)).total_seconds() / 86400.0)
+                if age_days < cluster_min_age:
+                    continue
+                cluster_cands.append(r)
+
+            if len(cluster_cands) >= cluster_min_size:
+                # Optional dense embeddings per candidate
+                vec_by_mem: dict[str, np.ndarray] = {}
+                cmids = [str(r["mem_id"]) for r in cluster_cands]
+                cph = ",".join("?" for _ in cmids)
+                for vr in conn.execute(
+                    f"SELECT mem_id, embedding FROM memories_vec_chunks WHERE mem_id IN ({cph}) AND chunk_seq = 0",
+                    cmids,
+                ).fetchall():
+                    arr = np.frombuffer(vr["embedding"], dtype=np.float32)
+                    if arr.size > 0 and float(np.linalg.norm(arr)) > 1e-8:
+                        vec_by_mem[str(vr["mem_id"])] = arr
+
+                # Compute pairwise similarity strictly within identical (visibility, owner)
+                sim_pairs: list[tuple[float, str, str]] = []
+                for idx_a in range(len(cluster_cands)):
+                    ra = cluster_cands[idx_a]
+                    ma = str(ra["mem_id"])
+                    va = vec_by_mem.get(ma)
+                    ta = tok_cache[ma][1]
+                    for idx_b in range(idx_a + 1, len(cluster_cands)):
+                        rb = cluster_cands[idx_b]
+                        if str(rb["visibility"]) != str(ra["visibility"]):
+                            continue
+                        if rb["owner_person_id"] != ra["owner_person_id"]:
+                            continue
+                        mb = str(rb["mem_id"])
+                        vb = vec_by_mem.get(mb)
+                        if va is not None and vb is not None and va.shape == vb.shape:
+                            sim = float(np.dot(va, vb) / (float(np.linalg.norm(va)) * float(np.linalg.norm(vb))))
+                        else:
+                            sim = _jaccard(ta, tok_cache[mb][1])
+                        if sim >= cluster_sim_thresh:
+                            sim_pairs.append((sim, ma, mb))
+
+                sim_pairs.sort(key=lambda item: item[0], reverse=True)
+                parent: dict[str, str] = {m: m for m in cmids}
+                comp_size: dict[str, int] = {m: 1 for m in cmids}
+
+                def _uf_find(x: str) -> str:
+                    while parent[x] != x:
+                        parent[x] = parent[parent[x]]
+                        x = parent[x]
+                    return x
+
+                def _uf_union(a: str, b: str) -> None:
+                    ra_root, rb_root = _uf_find(a), _uf_find(b)
+                    if ra_root == rb_root or comp_size[ra_root] + comp_size[rb_root] > cluster_max_size:
+                        return
+                    parent[ra_root] = rb_root
+                    comp_size[rb_root] += comp_size[ra_root]
+
+                pair_sims: dict[tuple[str, str], float] = {}
+                for sim, ma, mb in sim_pairs:
+                    _uf_union(ma, mb)
+                    pair_sims[(ma, mb)] = sim
+                    pair_sims[(mb, ma)] = sim
+
+                row_map = {str(r["mem_id"]): r for r in cluster_cands}
+                buckets: dict[str, list[str]] = {}
+                for m in cmids:
+                    buckets.setdefault(_uf_find(m), []).append(m)
+
+                for members in sorted(buckets.values(), key=len, reverse=True):
+                    if len(members) < cluster_min_size:
+                        continue
+                    members.sort()
+                    sims = [
+                        pair_sims[(members[a], members[b])]
+                        for a in range(len(members))
+                        for b in range(a + 1, len(members))
+                        if (members[a], members[b]) in pair_sims
+                    ]
+                    avg_sim = sum(sims) / len(sims) if sims else cluster_sim_thresh
+                    vis = str(row_map[members[0]]["visibility"])
+                    titles = [str(row_map[m]["title"]).strip() for m in members]
+                    snippets = [str(row_map[m]["first_person_cue"] or row_map[m]["content"]).strip() for m in members]
+                    cid = "cls_" + hashlib.sha256(
+                        f"{role_id}|{audience_id}|{'|'.join(members)}".encode("utf-8")
+                    ).hexdigest()[:12]
+                    cluster_groups.append({
+                        "clusterId": cid,
+                        "roleId": role_id,
+                        "audienceId": audience_id,
+                        "visibility": vis,
+                        "memberMemIds": members,
+                        "avgSimilarity": round(avg_sim, 4),
+                        "suggestedTitle": f"归并摘要：{titles[0][:24]} 等 {len(members)} 条",
+                        "suggestedSummary": "；".join(dict.fromkeys(s[:80] for s in snippets if s))[:360],
+                    })
+                    if len(cluster_groups) >= 5:
+                        break
+
         return {
             "scannedCount": len(rows),
             "memoryUpdates": list(updates_by_mem.values()),
             "newConflicts": new_conflicts,
             "edgeIntents": edge_intents,
             "invalidateEdges": [],
+            "clusterGroups": cluster_groups,
             "stats": {
                 "reinforcedCount": reinforced_count,
                 "agedCount": aged_count,
                 "conflictCount": len(new_conflicts),
                 "supersededCount": superseded_count,
+                "clusterGroupCount": len(cluster_groups),
             },
         }
     finally:

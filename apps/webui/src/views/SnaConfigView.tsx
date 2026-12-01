@@ -279,7 +279,7 @@ export function SnaConfigView({ dataset, onApplyConfigAndRoutes }: Props) {
                       fontSize="9"
                       fill="#4A4C52"
                     >
-                      w={node.weight.toFixed(2)} · κ={node.meanKappaComp.toFixed(2)}
+                      {node.communityLabel ? `[${node.communityLabel}] ` : ''}w={node.weight.toFixed(2)} · κ={node.meanKappaComp.toFixed(2)}
                     </text>
                   </g>
                 );
@@ -298,17 +298,22 @@ export function SnaConfigView({ dataset, onApplyConfigAndRoutes }: Props) {
                       {selectedNode.fieldAffinity}
                     </span>
                   </div>
-                  <span
-                    className={`tag ${
-                      selectedNode.role === 'human_rival'
-                        ? 'tag-red'
-                        : selectedNode.role === 'ai_agent'
-                          ? 'tag-ink'
-                          : 'tag-cobalt-outline'
-                    }`}
-                  >
-                    {selectedNode.roleBadge}
-                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {selectedNode.communityLabel && (
+                      <span className="tag tag-cobalt">LOUVAIN {selectedNode.communityLabel}</span>
+                    )}
+                    <span
+                      className={`tag ${
+                        selectedNode.role === 'human_rival'
+                          ? 'tag-red'
+                          : selectedNode.role === 'ai_agent'
+                            ? 'tag-ink'
+                            : 'tag-cobalt-outline'
+                      }`}
+                    >
+                      {selectedNode.roleBadge}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="grid-12 mono" style={{ gap: 8, fontSize: 11 }}>
@@ -378,7 +383,14 @@ export function SnaConfigView({ dataset, onApplyConfigAndRoutes }: Props) {
                       onClick={() => setSelectedNodeId(n.id)}
                     >
                       <td>
-                        <div style={{ fontWeight: 600 }}>{n.label}</div>
+                        <div style={{ fontWeight: 600 }}>
+                          {n.label}{' '}
+                          {n.communityLabel && (
+                            <span className="tag tag-cobalt-outline" style={{ marginLeft: 4 }}>
+                              {n.communityLabel}
+                            </span>
+                          )}
+                        </div>
                         <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
                           w={n.weight.toFixed(2)} · gaze={n.audienceGaze.toFixed(2)}
                         </div>
@@ -824,6 +836,112 @@ export function SnaConfigView({ dataset, onApplyConfigAndRoutes }: Props) {
                       setDraftConfig({ ...draftConfig, sidecarBudgetMs: Number(e.target.value) || 250 })
                     }
                   />
+                </div>
+              </div>
+
+              {/* LivingMemory v2 Dual-Route / MMR / Channel Slot Controls */}
+              <div style={{ border: '1px solid var(--line-hair)', padding: 12 }} className="stack-sm">
+                <div className="label-micro">LIVINGMEMORY V2 · DUAL-ROUTE, MMR &amp; CHANNEL SLOTS</div>
+                <div className="grid-12" style={{ gap: 10 }}>
+                  <div className="col-4">
+                    <div className="label-micro" style={{ marginBottom: 4 }}>CHANNEL_MEMORY</div>
+                    <div className="seg-group">
+                      <button
+                        type="button"
+                        className={`seg-btn ${draftConfig.channelMemoryEnabled ? 'is-active' : ''}`}
+                        onClick={() => setDraftConfig({ ...draftConfig, channelMemoryEnabled: true })}
+                      >
+                        ON
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${!draftConfig.channelMemoryEnabled ? 'is-active' : ''}`}
+                        onClick={() => setDraftConfig({ ...draftConfig, channelMemoryEnabled: false })}
+                      >
+                        OFF
+                      </button>
+                    </div>
+                  </div>
+                  <div className="col-4">
+                    <div className="label-micro" style={{ marginBottom: 4 }}>DYNAMIC_WEIGHT</div>
+                    <div className="seg-group">
+                      <button
+                        type="button"
+                        className={`seg-btn ${draftConfig.dynamicRouteWeighting !== false ? 'is-active' : ''}`}
+                        onClick={() => setDraftConfig({ ...draftConfig, dynamicRouteWeighting: true })}
+                      >
+                        ON
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${draftConfig.dynamicRouteWeighting === false ? 'is-active' : ''}`}
+                        onClick={() => setDraftConfig({ ...draftConfig, dynamicRouteWeighting: false })}
+                      >
+                        OFF
+                      </button>
+                    </div>
+                  </div>
+                  <div className="col-4">
+                    <div className="label-micro" style={{ marginBottom: 4 }}>RECALL_TRACE</div>
+                    <div className="seg-group">
+                      <button
+                        type="button"
+                        className={`seg-btn ${draftConfig.recallTraceEnabled !== false ? 'is-active' : ''}`}
+                        onClick={() => setDraftConfig({ ...draftConfig, recallTraceEnabled: true })}
+                      >
+                        ON
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${draftConfig.recallTraceEnabled === false ? 'is-active' : ''}`}
+                        onClick={() => setDraftConfig({ ...draftConfig, recallTraceEnabled: false })}
+                      >
+                        OFF
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div className="grid-12" style={{ gap: 10 }}>
+                  <div className="col-4">
+                    <div className="label-micro" style={{ marginBottom: 4 }}>MMR_LAMBDA</div>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={1}
+                      step={0.05}
+                      className="swiss-input"
+                      value={draftConfig.mmrLambda ?? 0.7}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, mmrLambda: Number(e.target.value) || 0.7 })
+                      }
+                    />
+                  </div>
+                  <div className="col-4">
+                    <div className="label-micro" style={{ marginBottom: 4 }}>MIN_USER_SLOTS</div>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10}
+                      className="swiss-input"
+                      value={draftConfig.minUserSlots ?? 1}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, minUserSlots: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div className="col-4">
+                    <div className="label-micro" style={{ marginBottom: 4 }}>MIN_CHAN_SLOTS</div>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10}
+                      className="swiss-input"
+                      value={draftConfig.minChannelSlots ?? 1}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, minChannelSlots: Number(e.target.value) })
+                      }
+                    />
+                  </div>
                 </div>
               </div>
             </div>

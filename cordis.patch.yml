@@ -47,6 +47,12 @@
           idleFoldMinutes: 15
           sidecarBudgetMs: 250
           evolutionMode: 'observe'
+          channelMemoryEnabled: false
+          minUserSlots: 1
+          minChannelSlots: 1
+          mmrLambda: 0.7
+          dynamicRouteWeighting: true
+          recallTraceEnabled: true
         debounce:
           enabled: true
           minMs: 1500
