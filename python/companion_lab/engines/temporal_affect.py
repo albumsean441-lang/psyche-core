@@ -26,6 +26,8 @@ from typing import Any
 
 import numpy as np
 
+from ..empirical_priors import resolve_temporal_affect_priors
+
 
 def _clip01(x: float) -> float:
     return max(0.0, min(1.0, float(x)))
@@ -40,17 +42,20 @@ def update_aion_horizon(
     return_anchor: float,
     phase_regularity: float,
     closed_flag: bool,
-    tau_r_sec: float = 43_200.0,
+    field_type: str = "session_isolated",
+    tau_r_sec: float | None = None,
     eta_r: float = 0.35,
     w_arc: float = 0.45,
     w_ret: float = 0.40,
     w_reg: float = 0.15,
 ) -> dict[str, Any]:
     """Update Retention and freeze pre-gap Protention at turn end (anti-circularity)."""
+    priors = resolve_temporal_affect_priors(field_type)
+    eff_tau_r = float(tau_r_sec) if tau_r_sec is not None else priors["tau_r_sec"]
     dt = max(0.0, float(elapsed_sec))
     r_prev = _clip01(prev_retention)
     q_rel = _clip01(interaction_quality)
-    r_next = r_prev * math.exp(-dt / max(60.0, tau_r_sec)) + eta_r * (1.0 - r_prev) * q_rel
+    r_next = r_prev * math.exp(-dt / max(60.0, eff_tau_r)) + eta_r * (1.0 - r_prev) * q_rel
     r_next = _clip01(r_next)
 
     raw_pi = (
@@ -69,8 +74,17 @@ def update_aion_horizon(
 def evaluate_temporal_affect(payload: dict[str, Any]) -> dict[str, Any]:
     """Evaluate Temporal Affect under Chronos/Aion gating and discriminant validity."""
     mode = str(payload.get("mode", "chronos_aion_gated"))
+    field_type = str(payload.get("fieldType", "session_isolated"))
+    priors = resolve_temporal_affect_priors(field_type)
     elapsed_sec = max(0.0, float(payload.get("elapsedSec", 0.0)))
-    expected_return_sec = max(60.0, float(payload.get("expectedReturnSec", 3600.0)))
+    expected_return_sec = max(
+        60.0,
+        float(
+            payload["expectedReturnSec"]
+            if payload.get("expectedReturnSec") is not None
+            else priors["expectedReturnSec"]
+        ),
+    )
     channel_state = str(payload.get("channelState", "OPEN"))
     abrupt_opaque_cut = bool(payload.get("abruptOpaqueCut", False))
 
@@ -80,9 +94,13 @@ def evaluate_temporal_affect(payload: dict[str, Any]) -> dict[str, Any]:
     narrative_pol = max(-1.0, min(1.0, float(payload.get("narrativePolarity", 0.0))))
     transparency_score = _clip01(float(payload.get("transparencyScore", 0.5)))
 
-    theta_r = float(payload.get("thetaR", 0.15))
-    theta_pi = float(payload.get("thetaPi", 0.20))
-    min_gap_sec = float(payload.get("minChronosGapSec", 120.0))
+    theta_r = float(payload["thetaR"] if payload.get("thetaR") is not None else priors["thetaR"])
+    theta_pi = float(payload["thetaPi"] if payload.get("thetaPi") is not None else priors["thetaPi"])
+    min_gap_sec = float(
+        payload["minChronosGapSec"]
+        if payload.get("minChronosGapSec") is not None
+        else priors["minChronosGapSec"]
+    )
 
     # Strict independent observation pass-through (Refinement #2)
     indep = payload.get("independentObs") or {}

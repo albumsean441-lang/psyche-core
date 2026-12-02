@@ -111,11 +111,18 @@ export interface SpawnSidecarOptions {
   readonly port?: number;
   readonly authToken?: string;
   readonly externalAlgoDir?: string;
+  readonly startupTimeoutMs?: number;
+  readonly onUnexpectedExit?: (info: {
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+    readonly stderr: string;
+  }) => void;
 }
 
 export class SidecarProcessManager {
   private child: ChildProcess | null = null;
   private boundUrl = '';
+  private stopping = false;
 
   get url(): string {
     return this.boundUrl;
@@ -125,6 +132,8 @@ export class SidecarProcessManager {
     if (this.child !== null) return this.boundUrl;
     const host = opts.host ?? '127.0.0.1';
     const port = opts.port ?? 0;
+    const startupTimeoutMs = Math.max(500, opts.startupTimeoutMs ?? 10_000);
+    this.stopping = false;
 
     return await new Promise<string>((resolve, reject) => {
       const env: Record<string, string | undefined> = {
@@ -135,15 +144,26 @@ export class SidecarProcessManager {
       if (opts.authToken) env.COMPANION_SIDECAR_TOKEN = opts.authToken;
       if (opts.externalAlgoDir) env.COMPANION_EXTERNAL_ALGO_DIR = opts.externalAlgoDir;
 
-      const proc = spawn(
-        opts.pythonBin,
-        ['-m', 'companion_lab.server', '--host', host, '--port', String(port)],
-        {
-          cwd: opts.pythonRootDir,
-          env,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      );
+      let proc: ChildProcess;
+      try {
+        proc = spawn(
+          opts.pythonBin,
+          ['-m', 'companion_lab.server', '--host', host, '--port', String(port)],
+          {
+            cwd: opts.pythonRootDir,
+            env,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        reject(
+          new Error(
+            `Failed to spawn Python Sidecar (${opts.pythonBin}): ${msg} | 启动 Python Sidecar 失败，已自动降级为纯 TypeScript 引擎。`,
+          ),
+        );
+        return;
+      }
       this.child = proc;
 
       let settled = false;
@@ -154,9 +174,41 @@ export class SidecarProcessManager {
         if (!settled) {
           settled = true;
           this.stop();
-          reject(new Error(`Sidecar startup timed out. stderr=${stderrBuf}`));
+          reject(
+            new Error(
+              `Sidecar startup timed out after ${startupTimeoutMs}ms. stderr=${stderrBuf.trim().slice(0, 400)} | Python Sidecar 启动超时，已自动降级为纯 TypeScript 引擎。`,
+            ),
+          );
         }
-      }, 10_000);
+      }, startupTimeoutMs);
+
+      proc.on('error', (err: NodeJS.ErrnoException) => {
+        clearTimeout(startupTimer);
+        this.child = null;
+        this.boundUrl = '';
+        if (!settled) {
+          settled = true;
+          if (err.code === 'ENOENT') {
+            reject(
+              new Error(
+                `Python executable not found (${opts.pythonBin}, ENOENT). Install Python 3.10+ or set COMPANION_PYTHON_BIN. | 未检测到 Python 可执行文件 (${opts.pythonBin}, ENOENT)，已自动降级为纯 TypeScript 引擎。`,
+              ),
+            );
+          } else {
+            reject(
+              new Error(
+                `Sidecar process error (${opts.pythonBin}): ${err.message} | Python Sidecar 进程异常，已自动降级为纯 TypeScript 引擎。`,
+              ),
+            );
+          }
+        } else if (!this.stopping) {
+          opts.onUnexpectedExit?.({
+            code: null,
+            signal: null,
+            stderr: err.message,
+          });
+        }
+      });
 
       proc.stdout?.on('data', (chunk: Buffer) => {
         stdoutBuf += chunk.toString('utf-8');
@@ -164,31 +216,58 @@ export class SidecarProcessManager {
         if (idx >= 0 && !settled) {
           const line = stdoutBuf.slice(0, idx).trim();
           if (line.startsWith('READY ')) {
-            clearTimeout(startupTimer);
-            settled = true;
-            const info = JSON.parse(line.slice(6)) as { host: string; port: number };
-            this.boundUrl = `http://${info.host}:${info.port}`;
-            resolve(this.boundUrl);
+            try {
+              const info = JSON.parse(line.slice(6)) as { host: string; port: number };
+              clearTimeout(startupTimer);
+              settled = true;
+              this.boundUrl = `http://${info.host}:${info.port}`;
+              resolve(this.boundUrl);
+            } catch (parseErr) {
+              clearTimeout(startupTimer);
+              settled = true;
+              this.stop();
+              reject(
+                new Error(
+                  `Sidecar emitted malformed READY handshake: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+                ),
+              );
+            }
           }
         }
       });
 
       proc.stderr?.on('data', (chunk: Buffer) => {
-        stderrBuf += chunk.toString('utf-8');
+        if (stderrBuf.length < 4096) {
+          stderrBuf += chunk.toString('utf-8');
+        }
       });
 
-      proc.on('exit', (code) => {
-        if (!settled) {
-          clearTimeout(startupTimer);
-          settled = true;
-          reject(new Error(`Sidecar exited early (${code}): ${stderrBuf}`));
+      proc.on('exit', (code, signal) => {
+        clearTimeout(startupTimer);
+        if (this.child === proc) {
+          this.child = null;
         }
-        this.child = null;
+        this.boundUrl = '';
+        if (!settled) {
+          settled = true;
+          reject(
+            new Error(
+              `Sidecar exited early (code=${code}, signal=${signal}): ${stderrBuf.trim().slice(0, 400)}`,
+            ),
+          );
+        } else if (!this.stopping) {
+          opts.onUnexpectedExit?.({
+            code,
+            signal,
+            stderr: stderrBuf.trim().slice(0, 400),
+          });
+        }
       });
     });
   }
 
   stop(): void {
+    this.stopping = true;
     if (this.child !== null) {
       const proc = this.child;
       this.child = null;
@@ -205,6 +284,7 @@ export class SidecarProcessManager {
   }
 
   async stopGracefully(timeoutMs = 1500): Promise<void> {
+    this.stopping = true;
     if (this.child === null) {
       this.boundUrl = '';
       return;

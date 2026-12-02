@@ -16,9 +16,14 @@ export {
   type RealDshSessionLike,
 } from './compactor.ts';
 export {
+  DEFAULT_MULTI_BUBBLE_WINDOW_SEC,
+  coalesceMultiBubbleTurns,
+  coalesceSurfaceNodeBubbles,
   extractMemoriesFromTurns,
+  type CoalescedLogicalTurn,
   type ExtractMemoriesParams,
   type ExtractMemoriesResult,
+  type LogicalTurnInput,
 } from './extractor.ts';
 export {
   LocalHashEmbeddingProvider,

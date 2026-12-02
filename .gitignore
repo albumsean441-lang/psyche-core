@@ -1,5 +1,8 @@
-# Local simulation & shadow replay outputs
+# Local simulation, shadow replay outputs, release tarballs & local marketplace drafts
 runs/
+data/local_private/
+data/plugins/
+*.tgz
 
 # Node / TypeScript
 node_modules/

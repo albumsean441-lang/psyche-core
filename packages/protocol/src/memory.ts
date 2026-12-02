@@ -58,7 +58,11 @@ export type RecallObjectType =
   | 'life_journal'
   | 'turn_slice'
   | 'person_card'
-  | 'worker_report';
+  | 'worker_report'
+  | 'user_model'
+  | 'concept_crystal'
+  | 'procedural_policy'
+  | 'executable_skill';
 
 export type RecallEdgeType =
   | 'derived_from'
@@ -66,6 +70,10 @@ export type RecallEdgeType =
   | 'cooccur'
   | 'semantic'
   | 'supersedes'
+  | 'superseded_by'
+  | 'refines'
+  | 'verifies'
+  | 'distilled_from'
   | 'conflicts_with'
   | 'causal'
   | 'involves_person'

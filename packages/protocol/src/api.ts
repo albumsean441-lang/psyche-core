@@ -61,4 +61,9 @@ export interface WebUiRouteTable {
   };
   readonly 'GET /api/companion/tickets': readonly Readonly<Record<string, unknown>>[];
   readonly 'GET /api/companion/config': Readonly<Record<string, unknown>>;
+  readonly 'GET /api/companion/rsi/state': Readonly<Record<string, unknown>>;
+  readonly 'GET /api/companion/rsi/map-elites': readonly Readonly<Record<string, unknown>>[];
+  readonly 'GET /api/companion/cognitive/user-models': readonly Readonly<Record<string, unknown>>[];
+  readonly 'GET /api/companion/cognitive/crystals': readonly Readonly<Record<string, unknown>>[];
+  readonly 'GET /api/companion/cognitive/skills': readonly Readonly<Record<string, unknown>>[];
 }

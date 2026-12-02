@@ -17,6 +17,7 @@ import type {
   EpistemicKind,
   FactAtomStatus,
   FactAtomType,
+  FieldType,
   MemoryFactAtom,
   MemoryKind,
   MemorySourceRecord,
@@ -25,20 +26,21 @@ import type {
   RecallTraceRouteDiag,
   VisibilityPolicy,
 } from '../../protocol/src/index.ts';
+import {
+  PUBLIC_GROUP_LIVING_MEMORY_PRIORS,
+  STRUCTURAL_DEFAULT_LIVING_MEMORY_PRIORS,
+} from '../../protocol/src/empirical-priors.ts';
 import { tokenize, tokensToFtsDoc } from './tokenizer.ts';
 
 const MS_PER_DAY = 86_400_000;
 
 export const ATOM_TTL_DEFAULTS: Readonly<
   Record<FactAtomType, { readonly baseTtlDays: number; readonly decayType: AtomDecayType }>
-> = {
-  episodic: { baseTtlDays: 7, decayType: 'exponential' },
-  planned: { baseTtlDays: 2, decayType: 'step' },
-  factual: { baseTtlDays: 180, decayType: 'exponential' },
-  relational: { baseTtlDays: 90, decayType: 'linear' },
-  preference: { baseTtlDays: 60, decayType: 'exponential' },
-  unknown: { baseTtlDays: 30, decayType: 'exponential' },
-};
+> = STRUCTURAL_DEFAULT_LIVING_MEMORY_PRIORS.atomTtlDefaults;
+
+export const PUBLIC_GROUP_ATOM_TTL_DEFAULTS: Readonly<
+  Record<FactAtomType, { readonly baseTtlDays: number; readonly decayType: AtomDecayType }>
+> = PUBLIC_GROUP_LIVING_MEMORY_PRIORS.atomTtlDefaults;
 
 /**
  * Exact decay multiplier curve matching `astrbot_plugin_livingmemory/core/models/memory_atom.py`.
@@ -69,8 +71,12 @@ export function computeAtomTtl(params: {
   readonly reinforcementCount?: number;
   readonly eventAt?: string | null;
   readonly nowIso?: string;
+  readonly fieldType?: FieldType;
+  readonly visibility?: VisibilityPolicy;
 }): { readonly ttlDays: number; readonly decayType: AtomDecayType; readonly expiresAt: string } {
-  const cfg = ATOM_TTL_DEFAULTS[params.atomType] ?? ATOM_TTL_DEFAULTS.unknown;
+  const isPublicGroup = params.fieldType === 'public_group' || params.visibility === 'group_public';
+  const table = isPublicGroup ? PUBLIC_GROUP_ATOM_TTL_DEFAULTS : ATOM_TTL_DEFAULTS;
+  const cfg = table[params.atomType] ?? table.unknown;
   const nowMs = params.nowIso ? Date.parse(params.nowIso) || Date.now() : Date.now();
   let baseTtl = cfg.baseTtlDays;
 
@@ -177,6 +183,7 @@ export class LivingMemoryStore {
       reinforcementCount: 0,
       eventAt: input.eventAt ?? null,
       nowIso: input.nowIso,
+      visibility: input.visibility,
     });
     const ttlDays = input.ttlDays ?? computed.ttlDays;
     const decayType = input.decayType ?? computed.decayType;
@@ -628,6 +635,7 @@ export class LivingMemoryStore {
       readonly autoArchiveEnabled?: boolean;
       readonly autoArchiveDays?: number;
       readonly autoArchiveImportance?: number;
+      readonly fieldType?: FieldType;
       readonly forceDays?: number;
     } = {},
   ): MissedDaysDecayResult {
@@ -635,7 +643,7 @@ export class LivingMemoryStore {
     const dailyRate = Math.max(0, Math.min(0.25, opts.dailyDecayRate ?? 0.005));
     const protectThreshold = Math.max(0.5, Math.min(1.0, opts.protectImportanceThreshold ?? 0.85));
     const autoArchiveEnabled = opts.autoArchiveEnabled !== false;
-    const autoArchiveDays = Math.max(1, opts.autoArchiveDays ?? 120);
+    const explicitAutoArchiveDays = opts.autoArchiveDays !== undefined ? Math.max(1, opts.autoArchiveDays) : null;
     const autoArchiveImportance = Math.max(0.05, Math.min(0.8, opts.autoArchiveImportance ?? 0.25));
 
     return this.runAtomic((db) => {
@@ -662,11 +670,12 @@ export class LivingMemoryStore {
 
       const rows = db
         .prepare(
-          `SELECT mem_id, importance, active_access_count, essential, ingested_at, last_hit_at
+          `SELECT mem_id, visibility, importance, active_access_count, essential, ingested_at, last_hit_at
            FROM memories WHERE status IN ('active', 'adopted')`,
         )
         .all() as Array<{
         mem_id: string;
+        visibility: string;
         importance: number;
         active_access_count: number;
         essential: number;
@@ -701,7 +710,12 @@ export class LivingMemoryStore {
         if (autoArchiveEnabled && nextImp < autoArchiveImportance) {
           const refIso = r.last_hit_at ?? r.ingested_at;
           const ageDays = (nowMs - (Date.parse(refIso) || nowMs)) / MS_PER_DAY;
-          if (ageDays >= autoArchiveDays) {
+          const rowArchiveDays =
+            explicitAutoArchiveDays ??
+            (r.visibility === 'group_public' || opts.fieldType === 'public_group'
+              ? PUBLIC_GROUP_LIVING_MEMORY_PRIORS.autoArchiveDays
+              : STRUCTURAL_DEFAULT_LIVING_MEMORY_PRIORS.autoArchiveDays);
+          if (ageDays >= rowArchiveDays) {
             this.archiveMemory(
               r.mem_id,
               `auto_archive(age=${Math.round(ageDays)}d,imp=${nextImp.toFixed(2)})`,

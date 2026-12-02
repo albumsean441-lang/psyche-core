@@ -33,21 +33,58 @@ _DANGLING_FRAGMENT_RE = re.compile(
 )
 _TERMINAL_COMPLETE_RE = re.compile(r"[。！？!?]$")
 
+_STRUCTURED_CARD_RE = re.compile(
+    r"(?:\[(?:UNKNOWN_\d+消息|卡片消息|小程序|JSON消息|XML消息|合并转发|分享卡片|CQ:json|CQ:xml)\b|"
+    r"%7B%22(?:version|app|ver|meta)%22|\{\s*\"(?:app|ver|meta|prompt)\"\s*:|com\.tencent\.[a-z0-9_.]+|!\[img#\d+px\b)",
+    re.I,
+)
+_THIRD_PARTY_BOT_CMD_RE = re.compile(
+    r"^(?:(?:@[^\s]+\s+)?(?:/(?:recent|stats?|bp|cx|rank|bind|unbind|help|sign|jrrp|roll|dice|ping|status|map|ban|kick)\b|"
+    r"[!*#.](?:关闭切图|开启切图|切图|查战绩|战绩|查询|签到|绑定|jrrp|stats?|recent|bp|rank)\b)|"
+    r"(?:m|cx|kd|bp)\s+\d{1,4}(?:\s+.*)?$)",
+    re.I,
+)
+_THIRD_PARTY_BOT_RECEIPT_RE = re.compile(
+    r"(?:服务器【[^】]+】|(?:已开启|关闭)配置切图|如需关闭请使用\s*[*!/]|战绩查询|查询结果[:：]|"
+    r"场均(?:伤害|击杀)|胜率\s*[:：]?\s*\d+(?:\.\d+)?%|K/?D\s*[:：=]?\s*\d|签到成功|绑定成功|"
+    r"积分[:：]\s*\d+|(?:技能|指令)?冷却中|权限不足|-{5,}[\s\S]*[●○▪▫]\s*\d{1,2}\s)",
+    re.I,
+)
+
+
+def _detect_bot_or_card_noise(text: str, *, direct: bool = False, sender_is_bot: bool = False) -> tuple[float, str]:
+    clean = str(text or "").strip()
+    if sender_is_bot:
+        return 1.0, "third_party_bot_receipt"
+    if _STRUCTURED_CARD_RE.search(clean):
+        return 1.0, "structured_card"
+    if _THIRD_PARTY_BOT_RECEIPT_RE.search(clean):
+        return 1.0, "third_party_bot_receipt"
+    if not direct and _THIRD_PARTY_BOT_CMD_RE.match(clean):
+        return 0.9, "third_party_bot_cmd"
+    return 0.0, "none"
+
 
 def _sigmoid(x: float) -> float:
     x_clamped = max(-20.0, min(20.0, float(x)))
     return 1.0 / (1.0 + math.exp(-x_clamped))
 
 
-def _extract_group_features(payload: dict[str, Any]) -> list[float]:
+def _extract_group_features(payload: dict[str, Any]) -> tuple[list[float], str]:
     text = str(payload.get("text", "")).strip()
     weight = max(0.0, min(1.0, float(payload.get("interjectionWeight", 0.7))))
-    direct = 1.0 if (payload.get("directMentioned") or payload.get("quotedReplyToRole")) else 0.0
+    direct_flag = bool(payload.get("directMentioned") or payload.get("quotedReplyToRole"))
+    direct = 1.0 if direct_flag else 0.0
     refusal = 1.0 if _EXPLICIT_REFUSAL_RE.search(text) else 0.0
     noise = 1.0 if (not text or _BYSTANDER_NOISE_RE.match(text)) else 0.0
     question = 1.0 if _OPEN_QUESTION_RE.search(text) else 0.0
     len_norm = min(1.0, len(text) / 40.0)
-    return [direct, refusal, noise, question, len_norm, weight]
+    bot_card_noise, bot_card_cat = _detect_bot_or_card_noise(
+        text,
+        direct=direct_flag,
+        sender_is_bot=bool(payload.get("senderIsThirdPartyBot", False)),
+    )
+    return [direct, refusal, noise, question, len_norm, weight, bot_card_noise], bot_card_cat
 
 
 def _extract_debounce_features(payload: dict[str, Any]) -> list[float]:
@@ -112,8 +149,16 @@ def score_decision(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     # Default: group_reply_willingness
-    feats = _extract_group_features(payload)
-    direct, refusal, noise, question, len_norm, weight = feats
+    feats, bot_card_cat = _extract_group_features(payload)
+    direct, refusal, noise, question, len_norm, weight, bot_card_noise = feats
+    if bool(payload.get("senderIsThirdPartyBot", False)):
+        return {
+            "task": "group_reply_willingness",
+            "score": 0.04,
+            "shouldReply": False,
+            "runtimeMode": "calibrated_linear_fallback",
+            "reason": "third_party_bot_or_card_skip:third_party_bot_receipt",
+        }
     if direct >= 0.5:
         return {
             "task": "group_reply_willingness",
@@ -133,18 +178,30 @@ def score_decision(payload: dict[str, Any]) -> dict[str, Any]:
 
     onnx_score = _try_onnx_inference(str(model_path) if model_path else None, feats)
     if onnx_score is not None:
-        score = round(onnx_score, 4)
+        score = round(onnx_score * (1.0 - 0.75 * bot_card_noise), 4)
         runtime_mode = "onnxruntime"
     else:
-        logit = -1.10 - 2.20 * noise + 1.85 * question + 0.55 * len_norm + 0.85 * (weight - 0.5)
+        eff_question = 0.0 if bot_card_noise >= 0.5 else question
+        logit = (
+            -1.10
+            - 2.20 * noise
+            - 3.60 * bot_card_noise
+            + 1.85 * eff_question
+            + 0.55 * len_norm
+            + 0.85 * (weight - 0.5)
+        )
         score = round(_sigmoid(logit), 4)
         runtime_mode = "calibrated_linear_fallback"
 
-    should_reply = score >= 0.55
+    should_reply = score >= 0.60
     reason = (
-        "bystander_chatter_skip"
-        if noise >= 0.5
-        else ("open_group_hook" if should_reply else "low_willingness_skip")
+        f"third_party_bot_or_card_skip:{bot_card_cat}"
+        if bot_card_noise >= 0.5
+        else (
+            "bystander_chatter_skip"
+            if noise >= 0.5
+            else ("open_group_hook" if should_reply else "low_willingness_skip")
+        )
     )
     if not text:
         score = 0.0

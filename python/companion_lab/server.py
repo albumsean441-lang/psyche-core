@@ -24,6 +24,10 @@ METHOD_TO_SLOT = {
     "sna.analyze": "sna",
     "governance.audit": "governance",
     "decision.score": "decision",
+    "rsi.step": "rsi",
+    "distill.extract": "distillation",
+    "skill.verify": "skill_verify",
+    "skill.execute": "skill_execute",
 }
 
 

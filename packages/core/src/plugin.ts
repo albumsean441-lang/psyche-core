@@ -111,6 +111,10 @@ import {
   SuperAgentOutbox,
 } from './superagent-bus.ts';
 import { EngineeringTicketManager, type CompanionWorkerExecutor } from './ticket-worker.ts';
+import {
+  LivingCognitiveEngine,
+  type TurnCognitivePolicySelection,
+} from './living-cognitive-engine.ts';
 
 export interface DshContextLike {
   on(event: string, listener: (...args: any[]) => unknown): () => void;
@@ -242,6 +246,16 @@ function extractTextFromDshMessages(messages: readonly unknown[]): string {
   return texts.join('\n').trim();
 }
 
+export type SidecarRuntimeStatus = 'disabled' | 'starting' | 'ready' | 'degraded';
+
+export interface CompanionDegradationHint {
+  readonly component: 'sidecar' | 'embeddings' | 'onnx' | 'webui' | 'api_server';
+  readonly level: 'info' | 'warn';
+  readonly code: string;
+  readonly zh: string;
+  readonly en: string;
+}
+
 export class CompanionLabRuntime {
   readonly config: CompanionLabConfig;
   readonly storage: CompanionStorage;
@@ -265,11 +279,17 @@ export class CompanionLabRuntime {
   readonly tickets: EngineeringTicketManager;
   readonly decisionGate: DecisionGate;
   readonly profiles: ProfileManager;
+  readonly cognitive: LivingCognitiveEngine;
   private sidecarClient: SidecarClient | null;
   private sidecarProcess: SidecarProcessManager | null = null;
   private sidecarStartPromise: Promise<SidecarClient | null> | null = null;
+  private sidecarStatusValue: SidecarRuntimeStatus;
+  private sidecarLastErrorValue: string | null = null;
+  private sidecarRetryAfterMs = 0;
   private apiServerInstance: CompanionApiServer | null = null;
   private apiServerStartPromise: Promise<ApiServerAddressInfo | null> | null = null;
+  private apiServerLastErrorValue: string | null = null;
+  private readonly nowMsFn: () => number;
   private latestObservedSession: { readonly id?: string; readonly events: readonly unknown[] } | null = null;
   private closed = false;
   private readonly llm?: DshLlmLike;
@@ -312,6 +332,7 @@ export class CompanionLabRuntime {
     } = {},
   ) {
     this.config = cfg;
+    this.nowMsFn = deps.nowMs ?? (() => Date.now());
     this.storage = new CompanionStorage(cfg.dbPath);
     this.storage.open();
     this.ledger = new GovernanceLedger(this.storage);
@@ -360,7 +381,7 @@ export class CompanionLabRuntime {
         ...this.config.decision,
         backend: this.volatileExperiment.decisionBackend ?? this.config.decision?.backend ?? 'dsh_llm',
         groupReplyThreshold:
-          this.volatileExperiment.decisionGroupThreshold ?? this.config.decision?.groupReplyThreshold ?? 0.55,
+          this.volatileExperiment.decisionGroupThreshold ?? this.config.decision?.groupReplyThreshold ?? 0.6,
         debounceCompleteThreshold:
           this.volatileExperiment.decisionDebounceThreshold ?? this.config.decision?.debounceCompleteThreshold ?? 0.65,
         maxTokens: this.volatileExperiment.decisionMaxTokens ?? this.config.decision?.maxTokens ?? 48,
@@ -385,10 +406,47 @@ export class CompanionLabRuntime {
       (cfg.sidecar.enabled && cfg.sidecar.url
         ? new SidecarClient({ baseUrl: cfg.sidecar.url, authToken: cfg.sidecar.authToken })
         : null);
+    this.sidecarStatusValue = this.sidecarClient
+      ? 'ready'
+      : cfg.sidecar.enabled
+        ? 'starting'
+        : 'disabled';
+
+    this.cognitive = new LivingCognitiveEngine({
+      storage: this.storage,
+      getSidecar: async () =>
+        this.sidecarClient ?? (this.config.sidecar.enabled ? await this.ensureSidecarStarted() : null),
+      getGuardrailMode: () => this.guardrailMode,
+      getMaxCueChars: () => this.volatileExperiment.maxCueChars,
+      getPythonBin: () => this.config.sidecar.pythonBin ?? resolveDefaultPythonBin(),
+      getPythonRootDir: () => this.config.sidecar.pythonRootDir ?? resolveDefaultPythonRoot(),
+      onMemoryParamsCommitted: (params) => {
+        this.updateVolatileExperiment({
+          mmrLambda: params.mmrLambda,
+          idleFoldMinutes: params.idleFoldMinutes,
+        });
+      },
+    });
   }
 
   get sidecar(): SidecarClient | null {
     return this.sidecarClient;
+  }
+
+  get sidecarStatus(): SidecarRuntimeStatus {
+    return this.sidecarStatusValue;
+  }
+
+  get sidecarLastError(): string | null {
+    return this.sidecarLastErrorValue;
+  }
+
+  get apiServerLastError(): string | null {
+    return this.apiServerLastErrorValue;
+  }
+
+  resetSidecarBackoff(): void {
+    this.sidecarRetryAfterMs = 0;
   }
 
   get apiServer(): CompanionApiServer | null {
@@ -397,6 +455,73 @@ export class CompanionLabRuntime {
 
   get apiServerInfo(): ApiServerAddressInfo | null {
     return this.apiServerInstance?.addressInfo ?? null;
+  }
+
+  getDegradationHints(): CompanionDegradationHint[] {
+    const hints: CompanionDegradationHint[] = [];
+
+    if (!this.config.sidecar.enabled) {
+      hints.push({
+        component: 'sidecar',
+        level: 'info',
+        code: 'sidecar_disabled',
+        zh: 'Python Sidecar 已在配置中关闭；核心对话、LivingMemory 与七状态 RSI 正在内置纯 TypeScript 引擎下正常运行。',
+        en: 'Python Sidecar is disabled in config; core dialogue, LivingMemory, and 7-state RSI are running on built-in TypeScript engines.',
+      });
+    } else if (this.sidecarStatusValue === 'degraded') {
+      const reason = this.sidecarLastErrorValue ?? 'unavailable';
+      hints.push({
+        component: 'sidecar',
+        level: 'warn',
+        code: 'sidecar_degraded',
+        zh: `Python Sidecar 未就绪（${reason}）；已自动降级为纯 TypeScript 引擎（FTS5 + 本地向量 + TS RSI），不影响正常对话。安装 Python 3.10+ 或设置 COMPANION_PYTHON_BIN 可启用高级 Python 算法与 Tier-3 技能沙箱。`,
+        en: `Python Sidecar degraded (${reason}); running smoothly on built-in TypeScript fallbacks (FTS5 + local embeddings + TS RSI). Install Python 3.10+ or set COMPANION_PYTHON_BIN for Python engines and Tier-3 skill sandbox.`,
+      });
+    }
+
+    if (this.embedder.modelId.startsWith('local-ngram-hash')) {
+      hints.push({
+        component: 'embeddings',
+        level: 'info',
+        code: 'embeddings_local_fallback',
+        zh: `未配置远程 Embedding 接口，当前使用零依赖本地 CJK/Latin 哈希向量 (${this.embedder.modelId})；可在 embeddings.baseUrl 配置 OpenAI 兼容模型以提升语义召回精度。`,
+        en: `No remote embedding endpoint configured; using zero-dependency local CJK/Latin hash vectors (${this.embedder.modelId}). Configure embeddings.baseUrl for an OpenAI-compatible embedding model.`,
+      });
+    }
+
+    const decCfg = this.decisionGate.resolveEffectiveConfig();
+    if (decCfg.backend === 'local_onnx') {
+      const onnxPath = decCfg.onnxModelPath?.trim();
+      if (!onnxPath || !existsSync(onnxPath)) {
+        hints.push({
+          component: 'onnx',
+          level: 'warn',
+          code: 'onnx_weights_missing',
+          zh: '前置决策后端为 local_onnx，但未配置或未找到 ONNX 权重文件；已自动回退至校准线性评分器 / 规则网关，不影响群聊与防抖决策。',
+          en: 'DecisionGate backend is local_onnx, but ONNX model weights were not configured or not found; automatically using calibrated linear / rule fallback.',
+        });
+      }
+    }
+
+    if (this.config.apiServer?.enabled && this.apiServerLastErrorValue) {
+      hints.push({
+        component: 'api_server',
+        level: 'warn',
+        code: 'api_server_bind_failed',
+        zh: `WebUI/API 服务绑定失败（${this.apiServerLastErrorValue}），主对话功能不受影响；可调整 apiServer.port 或释放端口。`,
+        en: `WebUI/API server failed to bind (${this.apiServerLastErrorValue}); core dialogue is unaffected. Adjust apiServer.port or free the occupied port.`,
+      });
+    } else if (this.apiServerInstance?.addressInfo && !this.apiServerInstance.addressInfo.staticDir) {
+      hints.push({
+        component: 'webui',
+        level: 'info',
+        code: 'webui_static_missing',
+        zh: 'API 服务已启动，但未检测到 apps/webui/dist 静态页面（当前为仅 API 模式）；运行 npm run build:webui 即可启用可视化控制台。',
+        en: 'API server is running in API-only mode because apps/webui/dist was not found; run npm run build:webui to enable the WebUI console.',
+      });
+    }
+
+    return hints;
   }
 
   recordObservedSession(session: { readonly id?: string; readonly events: readonly unknown[] } | null | undefined): void {
@@ -430,8 +555,10 @@ export class CompanionLabRuntime {
           return null;
         }
         this.apiServerInstance = srv;
+        this.apiServerLastErrorValue = null;
         return info;
-      } catch {
+      } catch (err) {
+        this.apiServerLastErrorValue = err instanceof Error ? err.message : String(err);
         await srv.stop().catch(() => {});
         this.apiServerStartPromise = null;
         return null;
@@ -457,9 +584,16 @@ export class CompanionLabRuntime {
   async ensureSidecarStarted(): Promise<SidecarClient | null> {
     if (this.closed) return null;
     if (this.sidecarClient) return this.sidecarClient;
-    if (!this.config.sidecar.enabled) return null;
+    if (!this.config.sidecar.enabled) {
+      this.sidecarStatusValue = 'disabled';
+      return null;
+    }
     if (this.sidecarStartPromise) return this.sidecarStartPromise;
+    if (this.sidecarRetryAfterMs > 0 && this.nowMsFn() < this.sidecarRetryAfterMs) {
+      return null;
+    }
 
+    this.sidecarStatusValue = 'starting';
     this.sidecarStartPromise = (async () => {
       const proc = new SidecarProcessManager();
       try {
@@ -469,9 +603,18 @@ export class CompanionLabRuntime {
           host: this.config.sidecar.host ?? '127.0.0.1',
           port: this.config.sidecar.port ?? 0,
           authToken: this.config.sidecar.authToken,
+          onUnexpectedExit: (info) => {
+            if (this.closed) return;
+            this.sidecarClient = null;
+            this.sidecarProcess = null;
+            this.sidecarStartPromise = null;
+            this.sidecarStatusValue = 'degraded';
+            this.sidecarLastErrorValue = `Sidecar disconnected unexpectedly (code=${info.code}, signal=${info.signal})${info.stderr ? `: ${info.stderr}` : ''}`;
+            this.sidecarRetryAfterMs = this.nowMsFn() + 15_000;
+          },
         });
         if (this.closed) {
-          await proc.stop();
+          await proc.stopGracefully();
           return null;
         }
         this.sidecarProcess = proc;
@@ -479,10 +622,18 @@ export class CompanionLabRuntime {
           baseUrl: url,
           authToken: this.config.sidecar.authToken,
         });
+        this.sidecarStatusValue = 'ready';
+        this.sidecarLastErrorValue = null;
+        this.sidecarRetryAfterMs = 0;
         return this.sidecarClient;
-      } catch {
-        await proc.stop().catch(() => {});
+      } catch (err) {
+        await proc.stopGracefully().catch(() => {});
+        this.sidecarClient = null;
+        this.sidecarProcess = null;
         this.sidecarStartPromise = null;
+        this.sidecarStatusValue = 'degraded';
+        this.sidecarLastErrorValue = err instanceof Error ? err.message : String(err);
+        this.sidecarRetryAfterMs = this.nowMsFn() + 60_000;
         return null;
       }
     })();
@@ -775,6 +926,28 @@ export class CompanionLabRuntime {
     });
   }
 
+  async callRunDistilledSkill(
+    sessionId: string,
+    args: {
+      readonly toolName: string;
+      readonly args?: Readonly<Record<string, unknown>>;
+      readonly timeoutMs?: number;
+    },
+    nowIso = new Date().toISOString(),
+  ) {
+    this.ensureSessionBoundIfConfigured(sessionId, nowIso);
+    const scope = this.resolveAgenticScope(sessionId);
+    return this.cognitive.executeVerifiedSkill({
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      toolName: String(args?.toolName ?? ''),
+      args: args?.args && typeof args.args === 'object' ? args.args : {},
+      allowedVisibilities: scope.allowedVisibilities,
+      timeoutMs: args?.timeoutMs,
+      nowIso,
+    });
+  }
+
   /**
    * Handle DSH `session/created` fork inheritance automatically.
    * Supports both real DSH `SessionHeader` (`parentSession` + `seedLength`)
@@ -903,6 +1076,8 @@ export class CompanionLabRuntime {
     readonly recentTurnTexts?: readonly string[];
     readonly nowIso?: string;
     readonly directMentioned?: boolean;
+    readonly senderIsThirdPartyBot?: boolean;
+    readonly scenarioKey?: string;
   }) {
     const nowIso = params.nowIso ?? new Date().toISOString();
     // Initialize fresh shared AgenticRecallBudget for this turn
@@ -1034,6 +1209,7 @@ export class CompanionLabRuntime {
           recentTurns: params.recentTurnTexts,
           directMentioned,
           quotedReplyToRole: false,
+          senderIsThirdPartyBot: Boolean(params.senderIsThirdPartyBot),
           interjectionWeight: fastRes.ledgerWeight,
           config: {
             enabled: effective.decision.enabled,
@@ -1117,6 +1293,7 @@ export class CompanionLabRuntime {
           stateShiftMessage: null,
           retrievalResult: null,
           steerResult: null,
+          cognitivePolicy: null as TurnCognitivePolicySelection | null,
         };
       }
     }
@@ -1434,6 +1611,34 @@ export class CompanionLabRuntime {
       extraDirectives.push(profileBlock);
     }
 
+    // Living Cognitive Engine (v0.3.0): Lazy pointer to MAP-Elites / Canary policy & verified User Mind
+    // STRICT REDLINE: Never mutate L0 prefix; only surface compact lazy `recall_read(...)` pointer in L3!
+    const cognitivePolicy = this.cognitive.selectPolicyForTurn({
+      roleId: identity.roleId,
+      audienceId: identity.audienceId,
+      fieldType: identity.fieldType,
+      scenarioKey: params.scenarioKey ?? 'general',
+      seed: `${params.sessionId}:${params.turnNo}:${seed}`,
+      nowIso,
+    });
+    if (cognitivePolicy.mode === 'canary' && !cognitivePolicy.isBaseline && cognitivePolicy.patchSummary) {
+      extraDirectives.push(`[Canary策略 ${cognitivePolicy.nicheKey}] ${cognitivePolicy.patchSummary}`);
+    } else if (cognitivePolicy.mode === 'elite' && cognitivePolicy.recallHandle) {
+      extraDirectives.push(
+        `[策略记忆槽 ${cognitivePolicy.nicheKey}] 需展开细则可调用 recall_read(${cognitivePolicy.recallHandle})`,
+      );
+    }
+    const verifiedUserModel = this.storage.cognitive.getUserModel(
+      identity.roleId,
+      identity.audienceId,
+      identity.speakerPersonId,
+    );
+    if (verifiedUserModel && verifiedUserModel.status === 'verified' && extraDirectives.length < 6) {
+      extraDirectives.push(
+        `[个体认知模型 v${verifiedUserModel.version}] 需查阅概念词典/先验/红线可调用 recall_read(${verifiedUserModel.recallHandle})`,
+      );
+    }
+
     const cue = emitter.composeTurnCue({
       turnNo: params.turnNo,
       recallCards: retrievalResult?.data.cards ?? [],
@@ -1489,6 +1694,7 @@ export class CompanionLabRuntime {
       stateShiftMessage,
       retrievalResult,
       steerResult,
+      cognitivePolicy,
     };
   }
 
@@ -1563,20 +1769,45 @@ export class CompanionLabRuntime {
       limit: 10,
     });
     const decCfg = this.decisionGate.resolveEffectiveConfig();
+    const rsiSm = this.storage.cognitive.listStateMachines(scope.roleId).find((m) => m.audienceId === scope.audienceId);
+    const activeElites = this.storage.cognitive.listMapElites({
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      status: 'ELITE',
+    });
+    const verifiedCrystals = this.storage.cognitive.listConceptCrystals({
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      status: 'verified',
+    });
+    const verifiedSkills = this.storage.cognitive.listExecutableSkills({
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      status: 'verified',
+    });
 
     const lines = [
       `### Companion Runtime Status (${scope.roleId} · ${scope.fieldType})`,
       `- Scope: \`audience=${scope.audienceId}\`, \`person=${scope.speakerPersonId ?? 'none'}\`, \`vis=${scope.allowedVisibilities.join(',')}\``,
       `- Guardrails: mode=**${this.guardrailMode}**, strictPrivacyIsolation=**${this.strictPrivacyIsolation}**`,
       `- DecisionGate: backend=**${decCfg.backend}**, groupThreshold=${decCfg.groupReplyThreshold}, maxTokens=${decCfg.maxTokens} | Open Tickets: **${openTickets.length}**`,
+      `- Living Cognitive Engine (v0.3.0): rsiState=**${rsiSm?.state ?? 'OBSERVE'}**, elites=**${activeElites.length}**, verifiedCrystals=**${verifiedCrystals.length}**, verifiedSkills=**${verifiedSkills.length}**`,
       `- Role Life: **${state.sleepState}** | energy=**${state.energy}/100** | mood=**${state.moodDesc}** (joy=${state.joy}, anger=${state.anger}, sorrow=${state.sorrow}, fear=${state.fear}, V=${state.valence}, A=${state.arousal})`,
       `- Body Clock: sleepDebt=${state.sleepDebtMin}m, interruptions=${state.interruptions} (early=${state.earlyInterruptions}), workload24h=${state.workload24h}`,
       `- Active Calendar: ${cal.length > 0 ? cal.map((c) => `「${c.title}」(${c.startAt}..${c.endAt})`).join(', ') : 'none'}`,
       `- Proactive (${resolved.settings.proactive.mode}): pendingOutbox=${pendingOutbox.length}, activeFollowupReview=${followups.length}, pendingEffects=${this.storage.domain.countPendingEffects()}`,
       `- Relationship Lock: address=${lock.preferredAddress ?? 'default'}, relation=${lock.roleRelation ?? 'default'}, boundaries=${lock.boundaries.length}`,
       `- Group Habits Active: ${activeHabits.length} | Config Revisions: inst=${resolved.revisions.installation}, role=${resolved.revisions.role}, field=${resolved.revisions.field}, aud=${resolved.revisions.audience}, sess=${resolved.revisions.session}`,
-      `- WebUI / API Server: ${this.apiServerInfo ? `${this.apiServerInfo.url} (auth=${this.apiServerInfo.authRequired ? 'bearer' : 'open'})` : 'disabled'}`,
+      `- Runtime Backends: sidecar=**${this.sidecarStatusValue}**, embeddings=\`${this.embedder.modelId}\``,
+      `- WebUI / API Server: ${this.apiServerInfo ? `${this.apiServerInfo.url} (auth=${this.apiServerInfo.authRequired ? 'bearer' : 'open'}, webui=${this.apiServerInfo.staticDir ? 'ready' : 'api-only'})` : this.apiServerLastErrorValue ? `degraded (${this.apiServerLastErrorValue})` : 'disabled'}`,
     ];
+    const hints = this.getDegradationHints();
+    if (hints.length > 0) {
+      lines.push(`- Runtime Notes / 降级提示 (${hints.length}):`);
+      for (const h of hints) {
+        lines.push(`  - [${h.level.toUpperCase()}:${h.code}] ${h.zh} / ${h.en}`);
+      }
+    }
     return lines.join('\n');
   }
 
@@ -1587,6 +1818,7 @@ export class CompanionLabRuntime {
   async runConsolidation(params: {
     readonly roleId: string;
     readonly audienceId: string;
+    readonly fieldType?: 'public_group' | 'private_dm' | 'session_isolated';
     readonly nowIso: string;
     readonly traceId: string;
     readonly allowedVisibilities?: readonly VisibilityPolicy[];
@@ -1624,6 +1856,7 @@ export class CompanionLabRuntime {
       dbPath,
       roleId: params.roleId,
       audienceId: params.audienceId,
+      fieldType: params.fieldType,
       nowIso: params.nowIso,
       allowedVisibilities: params.allowedVisibilities,
       fadeMemAgeThreshold: params.fadeMemAgeThreshold,
@@ -1735,6 +1968,15 @@ export class CompanionLabRuntime {
     readonly enableLlmMutation?: boolean;
     readonly llm?: DshLlmLike;
     readonly thetaTemplate?: Omit<CreateThetaInput, 'roleId' | 'authorEffectiveAt'>;
+    readonly distillTurns?: readonly {
+      readonly role: 'user' | 'assistant';
+      readonly text: string;
+      readonly ts?: string;
+      readonly speakerId?: string;
+      readonly user_id?: string;
+    }[];
+    readonly scpPredictionError?: number;
+    readonly autoVerifyDistilledSkills?: boolean;
   }): Promise<{
     readonly memoryFolded: boolean;
     readonly extractedHandles: readonly string[];
@@ -1747,6 +1989,12 @@ export class CompanionLabRuntime {
       readonly lastDecayDate: string;
     };
     readonly embeddingFingerprint: { readonly changed: boolean; readonly previous: string | null };
+    readonly cognitiveFade: { readonly fadedPolicies: number; readonly fadedCrystals: number };
+    readonly distillation?: {
+      readonly userModelHandle: string | null;
+      readonly crystalHandles: readonly string[];
+      readonly skillHandles: readonly string[];
+    };
     readonly consolidation: {
       readonly response: ConsolidateResponse;
       readonly applied: ApplyConsolidationResult & { readonly clustersConsolidated?: number };
@@ -1849,7 +2097,9 @@ export class CompanionLabRuntime {
     // Step 2: LivingMemory consolidation (read-only Python -> transactional TS write-back)
     //         + Atom 3-stage TTL lifecycle + Missed-day catchup decay + Embedding fingerprint check
     const atomLifecycle = this.storage.living.runAtomLifecycle(params.nowIso);
-    const missedDaysDecay = this.storage.living.applyMissedDaysDecay(params.nowIso);
+    const missedDaysDecay = this.storage.living.applyMissedDaysDecay(params.nowIso, {
+      fieldType: params.fieldType,
+    });
     const embeddingFingerprint = this.storage.living.checkAndUpdateEmbeddingFingerprint(
       this.embedder.modelId,
       params.nowIso,
@@ -1857,10 +2107,38 @@ export class CompanionLabRuntime {
     const consolidation = await this.runConsolidation({
       roleId: params.roleId,
       audienceId: params.audienceId,
+      fieldType: params.fieldType,
       nowIso: params.nowIso,
       traceId: `${params.traceId}:consolidate`,
       allowedVisibilities: [visibility, 'role_shared'],
     });
+    const cognitiveFade = this.cognitive.applyFadeMemDecay(params.nowIso);
+    let distillationSummary:
+      | {
+          readonly userModelHandle: string | null;
+          readonly crystalHandles: readonly string[];
+          readonly skillHandles: readonly string[];
+        }
+      | undefined;
+    if (params.distillTurns && params.distillTurns.length > 0) {
+      const distRes = await this.cognitive.runCognitiveDistillation({
+        roleId: params.roleId,
+        audienceId: params.audienceId,
+        visibility,
+        personId: params.personId,
+        turns: params.distillTurns,
+        scpPredictionError: params.scpPredictionError ?? 0,
+        sourceHandles: extractedHandles,
+        autoVerifySkills: params.autoVerifyDistilledSkills,
+        nowIso: params.nowIso,
+        traceId: `${params.traceId}:distill`,
+      });
+      distillationSummary = {
+        userModelHandle: distRes.userModel?.recallHandle ?? null,
+        crystalHandles: distRes.crystals.map((c) => c.recallHandle),
+        skillHandles: distRes.skills.map((s) => s.recallHandle),
+      };
+    }
 
     // Step 3: Field-coupled quasi-RSI prompt evolution
     const guardrailMode = this.guardrailMode;
@@ -2097,6 +2375,8 @@ export class CompanionLabRuntime {
       atomLifecycle,
       missedDaysDecay,
       embeddingFingerprint,
+      cognitiveFade,
+      ...(distillationSummary ? { distillation: distillationSummary } : {}),
       consolidation,
       evolution,
       thetaHash,
@@ -2241,7 +2521,7 @@ export class CompanionLabRuntime {
       await this.sidecarStartPromise.catch(() => null);
     }
     if (this.sidecarProcess) {
-      await this.sidecarProcess.stop();
+      await this.sidecarProcess.stopGracefully();
       this.sidecarProcess = null;
     }
     this.sidecarClient = null;
@@ -2344,7 +2624,8 @@ const RECALL_READ_PARAMS_SCHEMA = {
   properties: {
     handle: {
       type: 'string',
-      description: 'Recall handle to inspect (e.g. mem/..., ep/..., slice/..., person/...)',
+      description:
+        'Recall handle to inspect (e.g. mem/..., ep/..., slice/..., person/..., mind/..., crystal/..., policy/..., skill/...)',
     },
     offset: {
       type: 'integer',
@@ -2465,6 +2746,27 @@ const UPDATE_PROFILE_PARAMS_SCHEMA = {
       description: 'Optional batch array of profile update candidates',
     },
   },
+  additionalProperties: false,
+};
+
+const RUN_DISTILLED_SKILL_PARAMS_SCHEMA = {
+  type: 'object',
+  properties: {
+    toolName: {
+      type: 'string',
+      description: 'Verified Tier-3 executable skill toolName from the distilled skill pool',
+    },
+    args: {
+      type: 'object',
+      additionalProperties: true,
+      description: 'JSON input arguments forwarded into the isolated Python skill sandbox',
+    },
+    timeoutMs: {
+      type: 'integer',
+      description: 'Optional execution timeout in milliseconds (250..4000, default 2000)',
+    },
+  },
+  required: ['toolName'],
   additionalProperties: false,
 };
 
@@ -2851,6 +3153,29 @@ export function mountCompanionLab(
         },
       }),
     );
+
+    // Living Cognitive Engine (v0.3.0): Statically mounted `run_distilled_skill` dispatcher
+    // Keeps `tools_hash` strictly constant (protecting KV Cache prefix) while dynamically invoking verified Tier 3 skills!
+    cleanups.push(
+      ctx.tools.register({
+        name: 'run_distilled_skill',
+        description:
+          'Invoke a sandbox-verified Tier-3 distilled executable skill (`status=verified` only) in an isolated Python subprocess without mutating tool schemas or breaking KV Cache.',
+        parameters: RUN_DISTILLED_SKILL_PARAMS_SCHEMA,
+        output: {
+          schema: GENERIC_OBJECT_OUTPUT_SCHEMA,
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value ?? {}, null, 2) }],
+        },
+        execute: async (
+          args: { toolName: string; args?: Record<string, unknown>; timeoutMs?: number },
+          execCtx: { agent?: { id?: string }; sessionId?: string },
+        ) => {
+          const sessionId = String(execCtx?.agent?.id ?? execCtx?.sessionId ?? '');
+          const res = await runtime.callRunDistilledSkill(sessionId, args, new Date().toISOString());
+          return stripUndefinedJson(res);
+        },
+      }),
+    );
   }
 
   // Register `/context` & `/companion` slash commands
@@ -3020,24 +3345,44 @@ export function mountCompanionLab(
     }),
   );
 
-  // Kick off background Python Sidecar startup if enabled without an explicit URL
+  // Kick off non-blocking background Python Sidecar startup if enabled without an explicit URL
   if (config.sidecar.enabled && !config.sidecar.url) {
-    void runtime.ensureSidecarStarted();
+    void runtime
+      .ensureSidecarStarted()
+      .then((client) => {
+        if (client) {
+          ctx.logger?.info?.(
+            `dsh-companion-lab Python Sidecar ready at ${client.url} (embeddings=${runtime.embedder.modelId})`,
+          );
+        } else if (runtime.sidecarLastError) {
+          ctx.logger?.warn?.(
+            `dsh-companion-lab Python Sidecar degraded — falling back to built-in TS engines / 已降级为纯 TypeScript 引擎: ${runtime.sidecarLastError}`,
+          );
+        }
+      })
+      .catch(() => {});
+  } else if (!config.sidecar.enabled) {
+    ctx.logger?.info?.(
+      `dsh-companion-lab running in pure-TypeScript mode (sidecar.enabled=false, embeddings=${runtime.embedder.modelId})`,
+    );
   }
 
-  // Start optional Companion API Server & WebUI console if enabled
+  // Start optional Companion API Server & WebUI console without blocking host startup
   if (config.apiServer?.enabled) {
-    void runtime.ensureApiServerStarted().then((info) => {
-      if (info) {
-        ctx.logger?.info?.(
-          `dsh-companion-lab api-server listening on ${info.url} (auth=${info.authRequired ? 'bearer' : 'open'}, webui=${info.staticDir ? 'ready' : 'api-only'})`,
-        );
-      } else {
-        ctx.logger?.warn?.(
-          `dsh-companion-lab api-server failed to bind ${config.apiServer?.host ?? '127.0.0.1'}:${config.apiServer?.port ?? 3789}`,
-        );
-      }
-    });
+    void runtime
+      .ensureApiServerStarted()
+      .then((info) => {
+        if (info) {
+          ctx.logger?.info?.(
+            `dsh-companion-lab WebUI/API ready at ${info.url} (auth=${info.authRequired ? 'bearer' : 'open'}, webui=${info.staticDir ? 'ready' : 'api-only'})`,
+          );
+        } else {
+          ctx.logger?.warn?.(
+            `dsh-companion-lab WebUI/API failed to bind ${config.apiServer?.host ?? '127.0.0.1'}:${config.apiServer?.port ?? 3789} (${runtime.apiServerLastError ?? 'port unavailable'}) — core chat remains unaffected / 主对话功能不受影响`,
+          );
+        }
+      })
+      .catch(() => {});
   }
 
   if (ctx.effect) {

@@ -35,7 +35,7 @@
           reasoningEffort: 'high'
           highThinkingMaxTokensFloor: 8192
           decisionBackend: 'dsh_llm'
-          decisionGroupThreshold: 0.55
+          decisionGroupThreshold: 0.6
           decisionDebounceThreshold: 0.65
           decisionMaxTokens: 48
           scpMode: 'scp_idiographic'
@@ -55,10 +55,8 @@
           recallTraceEnabled: true
         debounce:
           enabled: true
-          minMs: 1500
-          maxMs: 4000
-          totalCeilingMs: 8000
         fastGate:
           groupHighIntensityWindowSec: 120
-          groupHighIntensityThreshold: 4
+          groupHighIntensityThreshold: 8
           groupHighIntensityCooldownSec: 180
+          groupInterjectMaxDaily: 28

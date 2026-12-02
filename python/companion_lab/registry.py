@@ -9,11 +9,14 @@ from typing import Any, Callable
 
 from .engines.consolidation import consolidate_memories
 from .engines.decision_onnx import score_decision
+from .engines.distillation_engine import distill_cognitive_tiers
 from .engines.governance_audit import audit_p6_missingness
 from .engines.prompt_evolver import evaluate_prompt_evolution
 from .engines.recursive_obs import evaluate_recursive_observation
 from .engines.retrieval import retrieve_memories
+from .engines.rsi_engine import step_rsi_state_machine
 from .engines.scp_field import evaluate_scp_field
+from .engines.skill_sandbox import execute_skill_in_sandbox, verify_skill_in_sandbox
 from .engines.sna import Interaction, SNAConfig, build_privacy_payload
 from .engines.steering import steer_prompt
 from .engines.temporal_affect import evaluate_temporal_affect
@@ -35,6 +38,10 @@ class AlgorithmRegistry:
             "sna": {},
             "governance": {},
             "decision": {},
+            "rsi": {},
+            "distillation": {},
+            "skill_verify": {},
+            "skill_execute": {},
         }
         self._register_builtins()
 
@@ -67,6 +74,10 @@ class AlgorithmRegistry:
         self.register("sna", "baseline.hybrid_pagerank_v1", "1.0.0", self._handle_sna)
         self.register("governance", "baseline.p6_audit_v1", "1.0.0", self._handle_governance)
         self.register("decision", "baseline.decision_onnx_v1", "1.0.0", lambda p, _m: score_decision(p))
+        self.register("rsi", "baseline.living_rsi_v3", "3.0.0", lambda p, m: step_rsi_state_machine(p, m))
+        self.register("distillation", "baseline.three_tier_distill_v3", "3.0.0", lambda p, m: distill_cognitive_tiers(p, m))
+        self.register("skill_verify", "baseline.skill_sandbox_verify_v3", "3.0.0", lambda p, m: verify_skill_in_sandbox(p, m))
+        self.register("skill_execute", "baseline.skill_sandbox_exec_v3", "3.0.0", lambda p, m: execute_skill_in_sandbox(p, m))
 
     def _handle_sna(self, payload: dict[str, Any], _meta: dict[str, Any]) -> dict[str, Any]:
         interactions = [

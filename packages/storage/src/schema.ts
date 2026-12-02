@@ -6,7 +6,7 @@
  * - Datable Governance Ledger & P6 Structural Missingness views
  */
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const SCHEMA_DDL = `
 PRAGMA journal_mode = WAL;
@@ -160,7 +160,10 @@ CREATE TABLE IF NOT EXISTS memory_conflicts (
 
 CREATE TABLE IF NOT EXISTS recall_objects (
   handle            TEXT PRIMARY KEY,
-  object_type       TEXT NOT NULL CHECK (object_type IN ('memory', 'episode_digest', 'life_journal', 'turn_slice', 'person_card', 'worker_report')),
+  object_type       TEXT NOT NULL CHECK (object_type IN (
+                      'memory', 'episode_digest', 'life_journal', 'turn_slice', 'person_card', 'worker_report',
+                      'user_model', 'concept_crystal', 'procedural_policy', 'executable_skill'
+                    )),
   role_id           TEXT NOT NULL REFERENCES roles(role_id),
   audience_id       TEXT NOT NULL REFERENCES audiences(audience_id),
   visibility        TEXT NOT NULL CHECK (visibility IN ('private_only', 'group_public', 'role_shared', 'session_isolated')),
@@ -178,7 +181,8 @@ CREATE TABLE IF NOT EXISTS recall_edges (
   dst_handle        TEXT NOT NULL REFERENCES recall_objects(handle) ON DELETE CASCADE,
   edge_type         TEXT NOT NULL CHECK (edge_type IN (
                       'derived_from', 'episodic_anchor', 'cooccur', 'semantic',
-                      'supersedes', 'conflicts_with', 'causal', 'involves_person',
+                      'supersedes', 'superseded_by', 'refines', 'verifies', 'distilled_from',
+                      'conflicts_with', 'causal', 'involves_person',
                       'follow_up', 'worker_artifact'
                     )),
   weight            REAL NOT NULL DEFAULT 1.0,
@@ -861,4 +865,212 @@ CREATE TABLE IF NOT EXISTS decay_scheduler_state (
   value_json          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 );
+
+-- =========================================================================
+-- 11. Living Cognitive Engine (v0.3.0):
+--     7-State Frontier RSI State Machine, MAP-Elites QD Archive, TextGrad
+--     Candidates, Blacklist, 2nd-Order Meta-Evolution & 3-Tier Distillation
+-- =========================================================================
+CREATE TABLE IF NOT EXISTS rsi_state_machine (
+  role_id                   TEXT NOT NULL,
+  audience_id               TEXT NOT NULL,
+  state                     TEXT NOT NULL DEFAULT 'OBSERVE' CHECK (state IN (
+                              'OBSERVE', 'CAUSAL_DIAGNOSE', 'SYNTHESIZE', 'SHADOW_REPLAY',
+                              'CANARY', 'EVAL_DECIDE', 'META_EVOLVE', 'QUARANTINE'
+                            )),
+  active_cycle_id           TEXT,
+  signed_baseline_hash      TEXT NOT NULL DEFAULT 'baseline_genesis',
+  consecutive_rollbacks     INTEGER NOT NULL DEFAULT 0,
+  quarantine_threshold      INTEGER NOT NULL DEFAULT 3,
+  completed_eval_cycles     INTEGER NOT NULL DEFAULT 0,
+  meta_evolve_cadence       INTEGER NOT NULL DEFAULT 4,
+  quarantine_reason         TEXT,
+  quarantined_at            TEXT,
+  baseline_signals_json     TEXT,
+  active_memory_params_json TEXT NOT NULL DEFAULT '{"mmrLambda":0.7,"docWeightBias":0.0,"fadeMemAgeThreshold":0.18,"idleFoldMinutes":15,"clusterSimilarityThreshold":0.7}',
+  last_diagnosis_json       TEXT,
+  updated_at                TEXT NOT NULL,
+  PRIMARY KEY (role_id, audience_id)
+);
+
+CREATE TABLE IF NOT EXISTS rsi_transitions (
+  transition_id   TEXT PRIMARY KEY,
+  role_id         TEXT NOT NULL,
+  audience_id     TEXT NOT NULL,
+  cycle_id        TEXT,
+  from_state      TEXT NOT NULL,
+  to_state        TEXT NOT NULL,
+  trigger_reason  TEXT NOT NULL,
+  cause_class     TEXT,
+  signals_json    TEXT,
+  payload_json    TEXT NOT NULL DEFAULT '{}',
+  created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rsi_transitions_scope
+  ON rsi_transitions(role_id, audience_id, created_at);
+
+CREATE TABLE IF NOT EXISTS rsi_map_elites (
+  policy_id            TEXT PRIMARY KEY,
+  role_id              TEXT NOT NULL,
+  audience_id          TEXT NOT NULL,
+  field_type           TEXT NOT NULL CHECK (field_type IN ('public_group', 'private_dm', 'session_isolated')),
+  scenario_key         TEXT NOT NULL,
+  niche_key            TEXT NOT NULL,
+  target_layer         TEXT NOT NULL CHECK (target_layer IN ('L1', 'L3', 'MEMORY')),
+  patch_kind           TEXT NOT NULL CHECK (patch_kind IN ('L1_POLICY', 'L3_POLICY', 'MEMORY_PARAMS')),
+  patch_content        TEXT NOT NULL,
+  memory_params_json   TEXT,
+  fitness_vector_json  TEXT NOT NULL DEFAULT '{}',
+  qd_score             REAL NOT NULL DEFAULT 0.0,
+  signed_baseline_hash TEXT NOT NULL,
+  recall_handle        TEXT NOT NULL,
+  half_life_days       REAL NOT NULL DEFAULT 21.0,
+  active_access_count  REAL NOT NULL DEFAULT 0.0,
+  last_activated_at    TEXT NOT NULL,
+  status               TEXT NOT NULL DEFAULT 'ELITE' CHECK (status IN ('ELITE', 'ARCHIVED_FADED', 'ROLLED_BACK')),
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rsi_map_elites_niche
+  ON rsi_map_elites(role_id, audience_id, niche_key, status);
+
+CREATE TABLE IF NOT EXISTS rsi_candidates (
+  candidate_id        TEXT PRIMARY KEY,
+  cycle_id            TEXT NOT NULL,
+  role_id             TEXT NOT NULL,
+  audience_id         TEXT NOT NULL,
+  niche_key           TEXT NOT NULL,
+  operator_id         TEXT NOT NULL,
+  patch_kind          TEXT NOT NULL CHECK (patch_kind IN ('L1_POLICY', 'L3_POLICY', 'MEMORY_PARAMS')),
+  target_layer        TEXT NOT NULL CHECK (target_layer IN ('L1', 'L3', 'MEMORY')),
+  textual_gradient    TEXT NOT NULL DEFAULT '',
+  patch_content       TEXT NOT NULL,
+  memory_params_json  TEXT,
+  direction_hash      TEXT NOT NULL,
+  shadow_passed       INTEGER,
+  shadow_score        REAL,
+  shadow_report_json  TEXT,
+  thompson_alpha      REAL NOT NULL DEFAULT 1.0,
+  thompson_beta       REAL NOT NULL DEFAULT 1.0,
+  canary_samples      INTEGER NOT NULL DEFAULT 0,
+  sprt_llr            REAL NOT NULL DEFAULT 0.0,
+  sprt_verdict        TEXT,
+  status              TEXT NOT NULL DEFAULT 'SYNTHESIZED' CHECK (status IN (
+                        'SYNTHESIZED', 'SHADOW_PASSED', 'SHADOW_REJECTED',
+                        'CANARY_ACTIVE', 'COMMITTED', 'ROLLED_BACK', 'DISCARDED'
+                      )),
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rsi_candidates_cycle
+  ON rsi_candidates(role_id, audience_id, cycle_id, status);
+
+CREATE TABLE IF NOT EXISTS rsi_blacklist (
+  blacklist_id    TEXT PRIMARY KEY,
+  role_id         TEXT NOT NULL,
+  audience_id     TEXT NOT NULL,
+  niche_key       TEXT NOT NULL,
+  direction_hash  TEXT NOT NULL,
+  operator_id     TEXT NOT NULL,
+  pattern_summary TEXT NOT NULL,
+  rollback_reason TEXT NOT NULL,
+  expires_at      TEXT,
+  created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rsi_blacklist_lookup
+  ON rsi_blacklist(role_id, audience_id, niche_key, direction_hash);
+
+CREATE TABLE IF NOT EXISTS rsi_meta_operators (
+  operator_id  TEXT PRIMARY KEY,
+  kind         TEXT NOT NULL CHECK (kind IN ('mutation_operator', 'diagnosis_template', 'memory_strategy')),
+  weight       REAL NOT NULL DEFAULT 1.0,
+  wins         INTEGER NOT NULL DEFAULT 0,
+  losses       INTEGER NOT NULL DEFAULT 0,
+  rollbacks    INTEGER NOT NULL DEFAULT 0,
+  mean_delta   REAL NOT NULL DEFAULT 0.0,
+  status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'retired')),
+  config_json  TEXT NOT NULL DEFAULT '{}',
+  updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS idiographic_user_models (
+  model_id               TEXT PRIMARY KEY,
+  role_id                TEXT NOT NULL,
+  audience_id            TEXT NOT NULL,
+  person_id              TEXT NOT NULL DEFAULT '',
+  version                INTEGER NOT NULL DEFAULT 1,
+  model_json             TEXT NOT NULL DEFAULT '{"conceptVocabulary":[],"reasoningHabits":[],"implicitPriors":[],"aestheticRedlines":[],"frictionTriggers":[]}',
+  prediction_error_ema   REAL NOT NULL DEFAULT 0.0,
+  status                 TEXT NOT NULL DEFAULT 'hypothesis' CHECK (status IN ('hypothesis', 'verified')),
+  evidence_handles_json  TEXT NOT NULL DEFAULT '[]',
+  recall_handle          TEXT NOT NULL,
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL,
+  UNIQUE(role_id, audience_id, person_id)
+);
+
+CREATE TABLE IF NOT EXISTS concept_crystals (
+  crystal_id             TEXT PRIMARY KEY,
+  role_id                TEXT NOT NULL,
+  audience_id            TEXT NOT NULL,
+  visibility             TEXT NOT NULL CHECK (visibility IN ('private_only', 'group_public', 'role_shared', 'session_isolated')),
+  owner_person_id        TEXT,
+  kind                   TEXT NOT NULL CHECK (kind IN ('concept_crystal', 'reasoning_schema')),
+  name                   TEXT NOT NULL,
+  definition             TEXT NOT NULL,
+  boundaries             TEXT NOT NULL DEFAULT '',
+  counterexamples_json   TEXT NOT NULL DEFAULT '[]',
+  derivation_steps_json  TEXT NOT NULL DEFAULT '[]',
+  status                 TEXT NOT NULL DEFAULT 'hypothesis' CHECK (status IN ('hypothesis', 'verified', 'superseded', 'aged')),
+  confidence             REAL NOT NULL DEFAULT 0.5 CHECK (confidence BETWEEN 0.0 AND 1.0),
+  evidence_handles_json  TEXT NOT NULL DEFAULT '[]',
+  parent_crystal_id      TEXT,
+  superseded_by          TEXT,
+  recall_handle          TEXT NOT NULL,
+  half_life_days         REAL NOT NULL DEFAULT 45.0,
+  active_access_count    REAL NOT NULL DEFAULT 0.0,
+  last_activated_at      TEXT NOT NULL,
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_concept_crystals_scope
+  ON concept_crystals(role_id, audience_id, visibility, status);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS concept_crystals_fts USING fts5(
+  crystal_id UNINDEXED,
+  tokens
+);
+
+CREATE TABLE IF NOT EXISTS executable_skills (
+  skill_id            TEXT PRIMARY KEY,
+  role_id             TEXT NOT NULL,
+  audience_id         TEXT NOT NULL,
+  visibility          TEXT NOT NULL CHECK (visibility IN ('private_only', 'group_public', 'role_shared', 'session_isolated')),
+  name                TEXT NOT NULL,
+  description         TEXT NOT NULL,
+  tool_name           TEXT NOT NULL,
+  skill_kind          TEXT NOT NULL DEFAULT 'micro_tool' CHECK (skill_kind IN ('micro_tool', 'sidecar_hotpatch')),
+  input_schema_json   TEXT NOT NULL DEFAULT '{}',
+  output_schema_json  TEXT NOT NULL DEFAULT '{}',
+  python_code         TEXT NOT NULL,
+  unit_test_code      TEXT NOT NULL,
+  code_sha256         TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'hypothesis' CHECK (status IN ('hypothesis', 'verified', 'rejected', 'disabled')),
+  sandbox_report_json TEXT,
+  recall_handle       TEXT NOT NULL,
+  half_life_days      REAL NOT NULL DEFAULT 60.0,
+  active_access_count REAL NOT NULL DEFAULT 0.0,
+  last_activated_at   TEXT NOT NULL,
+  verified_at         TEXT,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_executable_skills_scope
+  ON executable_skills(role_id, audience_id, visibility, status);
 `;

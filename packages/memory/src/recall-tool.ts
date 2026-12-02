@@ -72,11 +72,21 @@ export function executeRecallRead(
 
   // STRICT ACTIVE-ONLY ACCESS REINFORCEMENT (page 0 ONLY so cursor pagination never double-counts!)
   let reinforcedOnPage0 = false;
-  if (found.object.targetTable === 'memories' && offset === 0) {
-    reinforcedOnPage0 = storage.living.reinforceMemoryExplicit(
-      found.object.targetPk,
-      nowIso ?? new Date().toISOString(),
-    );
+  if (offset === 0) {
+    const ts = nowIso ?? new Date().toISOString();
+    if (found.object.targetTable === 'memories') {
+      reinforcedOnPage0 = storage.living.reinforceMemoryExplicit(found.object.targetPk, ts);
+    } else if (
+      found.object.targetTable === 'rsi_map_elites' ||
+      found.object.targetTable === 'concept_crystals' ||
+      found.object.targetTable === 'executable_skills'
+    ) {
+      reinforcedOnPage0 = storage.cognitive.reinforceCognitiveObject(
+        found.object.targetTable,
+        found.object.targetPk,
+        ts,
+      );
+    }
   }
 
   const linked: RecallLinkedHandle[] = [];
@@ -145,6 +155,49 @@ export function executeRecallRead(
         personId: found.detail.person_id,
         canonicalName: found.detail.canonical_name,
         updatedAt: found.detail.updated_at,
+      };
+    } else if (found.object.targetTable === 'idiographic_user_models') {
+      metadata = {
+        modelId: found.detail.model_id,
+        version: found.detail.version,
+        status: found.detail.status,
+        predictionErrorEma: found.detail.prediction_error_ema,
+        updatedAt: found.detail.updated_at,
+      };
+    } else if (found.object.targetTable === 'concept_crystals') {
+      metadata = {
+        crystalId: found.detail.crystal_id,
+        kind: found.detail.kind,
+        name: found.detail.name,
+        status: found.detail.status,
+        confidence: found.detail.confidence,
+        parentCrystalId: found.detail.parent_crystal_id,
+        supersededBy: found.detail.superseded_by,
+        halfLifeDays: found.detail.half_life_days,
+        activeAccessCount: Number(found.detail.active_access_count ?? 0) + (reinforcedOnPage0 ? 1 : 0),
+      };
+    } else if (found.object.targetTable === 'rsi_map_elites') {
+      metadata = {
+        policyId: found.detail.policy_id,
+        nicheKey: found.detail.niche_key,
+        targetLayer: found.detail.target_layer,
+        patchKind: found.detail.patch_kind,
+        status: found.detail.status,
+        qdScore: found.detail.qd_score,
+        signedBaselineHash: found.detail.signed_baseline_hash,
+        halfLifeDays: found.detail.half_life_days,
+        activeAccessCount: Number(found.detail.active_access_count ?? 0) + (reinforcedOnPage0 ? 1 : 0),
+      };
+    } else if (found.object.targetTable === 'executable_skills') {
+      metadata = {
+        skillId: found.detail.skill_id,
+        toolName: found.detail.tool_name,
+        skillKind: found.detail.skill_kind,
+        status: found.detail.status,
+        codeSha256: found.detail.code_sha256,
+        verifiedAt: found.detail.verified_at,
+        halfLifeDays: found.detail.half_life_days,
+        activeAccessCount: Number(found.detail.active_access_count ?? 0) + (reinforcedOnPage0 ? 1 : 0),
       };
     }
   }

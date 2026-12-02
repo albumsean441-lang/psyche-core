@@ -23,6 +23,8 @@ from typing import Any
 
 import numpy as np
 
+from ..empirical_priors import resolve_living_memory_priors
+
 
 BASE_HALF_LIFE_BY_KIND: dict[str, float] = {
     "relational_bond": 90.0,
@@ -134,8 +136,28 @@ def consolidate_memories(payload: dict[str, Any]) -> dict[str, Any]:
     now_dt = _parse_iso(now_iso) or datetime.now(timezone.utc)
 
     allowed_vis = [str(v) for v in (payload.get("allowedVisibilities") or [])]
-    fade_threshold = float(payload.get("fadeMemAgeThreshold", 0.18))
-    cooldown_days = float(payload.get("fadeMemCooldownDays", 14.0))
+    explicit_field = str(payload.get("fieldType", "") or "").strip()
+    if explicit_field:
+        field_type = explicit_field
+    elif "group_public" in allowed_vis and "private_only" not in allowed_vis:
+        field_type = "public_group"
+    elif "private_only" in allowed_vis:
+        field_type = "private_dm"
+    else:
+        field_type = "session_isolated"
+
+    lm_priors = resolve_living_memory_priors(field_type)
+    half_life_table: dict[str, float] = lm_priors["BASE_HALF_LIFE_BY_KIND"]
+    fade_threshold = float(
+        payload["fadeMemAgeThreshold"]
+        if payload.get("fadeMemAgeThreshold") is not None
+        else lm_priors["fadeMemAgeThreshold"]
+    )
+    cooldown_days = float(
+        payload["fadeMemCooldownDays"]
+        if payload.get("fadeMemCooldownDays") is not None
+        else lm_priors["fadeMemCooldownDays"]
+    )
     max_conflicts = max(1, int(payload.get("maxConflictsPerCycle", 12)))
     auto_supersede_conf = float(payload.get("autoSupersedeConfidence", 0.75))
 
@@ -204,7 +226,7 @@ def consolidate_memories(payload: dict[str, Any]) -> dict[str, Any]:
             last_dt = _last_activity_timestamp(row)
             elapsed_days = max(0.0, (now_dt - last_dt).total_seconds() / 86400.0)
 
-            base_h = BASE_HALF_LIFE_BY_KIND.get(kind, 28.0)
+            base_h = half_life_table.get(kind, BASE_HALF_LIFE_BY_KIND.get(kind, 28.0))
             evidence_mult = (
                 1.0
                 + 0.30 * math.log1p(hit_count)

@@ -4,13 +4,16 @@ import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   ChannelObservation,
+  ConceptCrystalKind,
   DecisionBackendKind,
   EvolvedConstraintStatus,
+  ExecutableSkillKind,
   FactAtomStatus,
   FactAtomType,
   FieldType,
   GovernanceSnapshotTheta,
   GuardrailMode,
+  MapElitesStatus,
   MemoryAtom,
   MemoryConflictIntent,
   ProfileDocument,
@@ -370,7 +373,7 @@ export class CompanionApiServer {
     this.staticDir = resolveDefaultWebuiDistDir(options.staticDir);
     this.allowCors = options.allowCors !== false;
     this.maxBodyBytes = Math.max(64 * 1024, options.maxBodyBytes ?? 4 * 1024 * 1024);
-    this.version = options.version ?? '0.2.0';
+    this.version = options.version ?? '0.3.0';
     this.getLatestSession = options.getLatestSession;
   }
 
@@ -558,6 +561,9 @@ export class CompanionApiServer {
       version: this.version,
       uptimeSec: Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000)),
       sidecarReady: this.runtime.sidecar !== null,
+      sidecarStatus: this.runtime.sidecarStatus,
+      sidecarLastError: this.runtime.sidecarLastError,
+      embeddingModelId: this.runtime.embedder.modelId,
       authRequired: this.authToken !== null,
       guardrailMode: this.runtime.guardrailMode,
       strictPrivacyIsolation: this.runtime.strictPrivacyIsolation,
@@ -566,6 +572,7 @@ export class CompanionApiServer {
       defaultRoleId: this.runtime.config.roleId ?? 'companion-default',
       dbKind: dbPath === ':memory:' ? 'memory' : 'file',
       staticReady: this.staticDir !== null,
+      degradationHints: this.runtime.getDegradationHints(),
     };
   }
 
@@ -1412,6 +1419,7 @@ export class CompanionApiServer {
       const snaGraph = await this.querySnaGraph(params);
       const tickets = this.queryTickets(params);
       const config = this.queryConfig(params);
+      const cognitiveSummary = this.queryCognitiveSummary(params);
       this.sendJson(res, 200, {
         health,
         roles,
@@ -1433,6 +1441,7 @@ export class CompanionApiServer {
         snaGraph,
         tickets,
         config,
+        cognitiveSummary,
       });
       return;
     }
@@ -1865,7 +1874,162 @@ export class CompanionApiServer {
       return;
     }
 
+    // Living Cognitive Engine (v0.3.0) Read-Only RSI & 3-Tier Distillation Endpoints
+    if (method === 'GET' && pathname === '/api/companion/rsi/state') {
+      this.sendJson(res, 200, this.queryRsiState(params));
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/companion/rsi/map-elites') {
+      const statusRaw = params.get('status')?.trim();
+      const elites = this.runtime.storage.cognitive.listMapElites({
+        roleId: params.get('roleId')?.trim() || undefined,
+        audienceId: params.get('audienceId')?.trim() || undefined,
+        status: statusRaw && statusRaw !== 'ALL' ? (statusRaw as MapElitesStatus) : undefined,
+        limit: Number(params.get('limit') ?? 80) || 80,
+      });
+      this.sendJson(res, 200, elites);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/companion/cognitive/user-models') {
+      const models = this.runtime.storage.cognitive.listUserModels({
+        roleId: params.get('roleId')?.trim() || undefined,
+        audienceId: params.get('audienceId')?.trim() || undefined,
+        limit: Number(params.get('limit') ?? 50) || 50,
+      });
+      this.sendJson(res, 200, models);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/companion/cognitive/crystals') {
+      const statusRaw = params.get('status')?.trim();
+      const kindRaw = params.get('kind')?.trim();
+      const crystals = this.runtime.storage.cognitive.listConceptCrystals({
+        roleId: params.get('roleId')?.trim() || undefined,
+        audienceId: params.get('audienceId')?.trim() || undefined,
+        status:
+          statusRaw && statusRaw !== 'ALL'
+            ? (statusRaw as 'hypothesis' | 'verified' | 'superseded' | 'aged')
+            : undefined,
+        kind: kindRaw && kindRaw !== 'ALL' ? (kindRaw as ConceptCrystalKind) : undefined,
+        limit: Number(params.get('limit') ?? 80) || 80,
+      });
+      this.sendJson(res, 200, crystals);
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/companion/cognitive/skills') {
+      const statusRaw = params.get('status')?.trim();
+      const kindRaw = params.get('skillKind')?.trim();
+      const skills = this.runtime.storage.cognitive.listExecutableSkills({
+        roleId: params.get('roleId')?.trim() || undefined,
+        audienceId: params.get('audienceId')?.trim() || undefined,
+        status:
+          statusRaw && statusRaw !== 'ALL'
+            ? (statusRaw as 'hypothesis' | 'verified' | 'rejected' | 'disabled')
+            : undefined,
+        skillKind: kindRaw && kindRaw !== 'ALL' ? (kindRaw as ExecutableSkillKind) : undefined,
+        limit: Number(params.get('limit') ?? 80) || 80,
+      });
+      this.sendJson(res, 200, skills);
+      return;
+    }
+
     this.sendJson(res, 404, { error: 'not_found', path: pathname });
+  }
+
+  private queryRsiState(params: URLSearchParams) {
+    const roleId = params.get('roleId')?.trim() || undefined;
+    const audienceId = params.get('audienceId')?.trim() || undefined;
+    const limit = Math.max(1, Math.min(200, Number(params.get('limit') ?? 60) || 60));
+
+    let stateMachines = this.runtime.storage.cognitive.listStateMachines(roleId);
+    if (audienceId && audienceId !== 'ALL') {
+      stateMachines = stateMachines.filter((m) => m.audienceId === audienceId);
+    }
+    const transitions = this.runtime.storage.cognitive.listTransitions({
+      roleId,
+      audienceId,
+      limit,
+    });
+    const candidates = this.runtime.storage.cognitive.listCandidates({
+      roleId,
+      audienceId,
+      limit,
+    });
+    const metaOperators = this.runtime.storage.cognitive.listMetaOperators();
+
+    const db = this.runtime.storage.connection;
+    let blkSql = 'SELECT * FROM rsi_blacklist WHERE 1 = 1';
+    const blkArgs: unknown[] = [];
+    if (roleId && roleId !== 'ALL') {
+      blkSql += ' AND role_id = ?';
+      blkArgs.push(roleId);
+    }
+    if (audienceId && audienceId !== 'ALL') {
+      blkSql += ' AND audience_id = ?';
+      blkArgs.push(audienceId);
+    }
+    blkSql += ' ORDER BY created_at DESC LIMIT ?';
+    blkArgs.push(limit);
+    const blkRows = db.prepare(blkSql).all(...(blkArgs as any[])) as Record<string, unknown>[];
+    const blacklist = blkRows.map((r) => ({
+      blacklistId: String(r.blacklist_id),
+      roleId: String(r.role_id),
+      audienceId: String(r.audience_id),
+      nicheKey: String(r.niche_key),
+      directionHash: String(r.direction_hash),
+      operatorId: String(r.operator_id),
+      patternSummary: String(r.pattern_summary),
+      rollbackReason: String(r.rollback_reason),
+      expiresAt: r.expires_at == null ? null : String(r.expires_at),
+      createdAt: String(r.created_at),
+    }));
+
+    return {
+      stateMachines,
+      transitions,
+      candidates,
+      blacklist,
+      metaOperators,
+    };
+  }
+
+  private queryCognitiveSummary(params: URLSearchParams) {
+    const roleId = params.get('roleId')?.trim() || undefined;
+    const audienceId = params.get('audienceId')?.trim() || undefined;
+    const stateMachines = this.runtime.storage.cognitive
+      .listStateMachines(roleId)
+      .filter((m) => !audienceId || audienceId === 'ALL' || m.audienceId === audienceId);
+    const elites = this.runtime.storage.cognitive.listMapElites({ roleId, audienceId, limit: 200 });
+    const userModels = this.runtime.storage.cognitive.listUserModels({ roleId, audienceId, limit: 100 });
+    const crystals = this.runtime.storage.cognitive.listConceptCrystals({ roleId, audienceId, limit: 200 });
+    const skills = this.runtime.storage.cognitive.listExecutableSkills({ roleId, audienceId, limit: 200 });
+    const metaOperators = this.runtime.storage.cognitive.listMetaOperators();
+
+    return {
+      stateMachineCount: stateMachines.length,
+      quarantinedCount: stateMachines.filter((m) => m.state === 'QUARANTINE').length,
+      states: stateMachines.map((m) => ({
+        roleId: m.roleId,
+        audienceId: m.audienceId,
+        state: m.state,
+        completedEvalCycles: m.completedEvalCycles,
+        consecutiveRollbacks: m.consecutiveRollbacks,
+      })),
+      activeElitesCount: elites.filter((e) => e.status === 'ELITE').length,
+      totalElitesCount: elites.length,
+      userModelsCount: userModels.length,
+      verifiedUserModelsCount: userModels.filter((u) => u.status === 'verified').length,
+      crystalsCount: crystals.length,
+      verifiedCrystalsCount: crystals.filter((c) => c.status === 'verified').length,
+      hypothesisCrystalsCount: crystals.filter((c) => c.status === 'hypothesis').length,
+      skillsCount: skills.length,
+      verifiedSkillsCount: skills.filter((s) => s.status === 'verified').length,
+      rejectedSkillsCount: skills.filter((s) => s.status === 'rejected').length,
+      activeMetaOperatorsCount: metaOperators.filter((o) => o.status === 'active').length,
+    };
   }
 
   private serveStaticAsset(pathname: string, headOnly: boolean, res: ServerResponse): void {

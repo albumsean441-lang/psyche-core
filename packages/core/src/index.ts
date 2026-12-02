@@ -32,9 +32,12 @@ export {
 export { IdentityBindingResolver, type EnvelopeSpeakerHint } from './identity-resolver.ts';
 export {
   DEFAULT_DEBOUNCE_POLICY,
+  PRIVATE_DM_DEBOUNCE_POLICY,
+  PUBLIC_GROUP_DEBOUNCE_POLICY,
   InputDebouncer,
   computeQuietWindowMs,
   computeSemanticQuietWindowMs,
+  resolveDebouncePolicyForField,
   type DebouncePolicy,
   type DebouncePushInput,
   type DebouncedBatch,
@@ -44,11 +47,13 @@ export {
 export {
   DEFAULT_DECISION_GATE_CONFIG,
   DecisionGate,
+  detectThirdPartyBotOrCardNoise,
   scoreDebounceCompletenessRuleOnly,
   scoreGroupWillingnessRuleOnly,
   type DebounceCompletenessDecision,
   type DecisionGateConfig,
   type GroupWillingnessDecision,
+  type ThirdPartyBotOrCardNoiseResult,
 } from './decision-gate.ts';
 export {
   EngineeringTicketManager,
@@ -122,12 +127,26 @@ export {
   type HarassmentEvalResult,
 } from './social-governance.ts';
 export {
+  LivingCognitiveEngine,
+  computeObjectiveScalarReward,
+  computeObjectiveVector,
+  computeReplyShannonEntropy,
+  loadGoldenReplayTrajectories,
+  resolveDefaultGoldenSlicesPath,
+  selectCanaryArmThompson,
+  type LivingCognitiveEngineDeps,
+  type RsiStepExecutionResult,
+  type TurnCognitivePolicySelection,
+} from './living-cognitive-engine.ts';
+export {
   CompanionLabRuntime,
   apply,
   getCompanionRuntime,
   inject,
   mountCompanionLab,
   name,
+  type CompanionDegradationHint,
   type DshAgentLike,
   type DshContextLike,
+  type SidecarRuntimeStatus,
 } from './plugin.ts';

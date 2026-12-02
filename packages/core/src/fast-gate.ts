@@ -1,4 +1,8 @@
 import type { DeliveryOutcomeCode } from '../../protocol/src/index.ts';
+import {
+  PRIVATE_DM_STRUCTURAL_CLOSING_WINDOW_SEC,
+  PUBLIC_GROUP_GATE_PRIORS,
+} from '../../protocol/src/empirical-priors.ts';
 import type { CompanionStorage, GroupInterjectionLedgerRow } from '../../storage/src/index.ts';
 
 export const INTERJECTION_WEIGHT_START = 0.7;
@@ -30,12 +34,12 @@ export interface FastGateConfig {
 }
 
 export const DEFAULT_FAST_GATE_CONFIG: FastGateConfig = {
-  privateClosingWindowSec: 300,
-  groupHighIntensityWindowSec: 120,
-  groupHighIntensityThreshold: 4,
-  groupHighIntensityCooldownSec: 180,
-  groupInterjectMinIntervalSec: 30,
-  groupInterjectMaxDaily: 12,
+  privateClosingWindowSec: PRIVATE_DM_STRUCTURAL_CLOSING_WINDOW_SEC,
+  groupHighIntensityWindowSec: PUBLIC_GROUP_GATE_PRIORS.groupHighIntensityWindowSec,
+  groupHighIntensityThreshold: PUBLIC_GROUP_GATE_PRIORS.groupHighIntensityThreshold,
+  groupHighIntensityCooldownSec: PUBLIC_GROUP_GATE_PRIORS.groupHighIntensityCooldownSec,
+  groupInterjectMinIntervalSec: PUBLIC_GROUP_GATE_PRIORS.groupInterjectMinIntervalSec,
+  groupInterjectMaxDaily: PUBLIC_GROUP_GATE_PRIORS.groupInterjectMaxDaily,
   groupFeedbackWindowSec: 600,
   groupFeedbackIgnoreTurns: 3,
 };

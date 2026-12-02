@@ -146,7 +146,7 @@ describe('Minimal Runtime Loop: Debounce, 0ms Fast Gate & Idle Evolution', () =>
 
     // 2. Group high-intensity breaker + mention bypass + interjection feedback ledger
     const baseMs = Date.parse('2026-12-01T01:00:00Z');
-    for (let i = 0; i < 4; i += 1) {
+    for (let i = 0; i < 8; i += 1) {
       runtime.fastGate.recordGroupDeliveredReply({
         roleId: 'psyche',
         audienceId: 'aud_grp',
@@ -162,7 +162,7 @@ describe('Minimal Runtime Loop: Debounce, 0ms Fast Gate & Idle Evolution', () =>
       text: '谁懂啊怎么又报错了',
       directMentioned: false,
       quotedReplyToRole: false,
-      nowMs: baseMs + 25000,
+      nowMs: baseMs + 45000,
     });
     assert.equal(flooded.allow, false);
     assert.equal(flooded.floodTriggered, true);

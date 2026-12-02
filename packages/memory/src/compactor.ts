@@ -23,6 +23,8 @@ export interface DshSurfaceNodeView {
   readonly sourceKind?: string;
   readonly text: string;
   readonly hasToolCalls?: boolean;
+  readonly speakerId?: string;
+  readonly ts?: string;
 }
 
 export interface DshSurfaceSessionLike {

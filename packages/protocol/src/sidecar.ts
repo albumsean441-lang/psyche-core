@@ -26,7 +26,11 @@ export type SidecarMethod =
   | 'sna.analyze'
   | 'governance.audit'
   | 'memory.consolidate'
-  | 'decision.score';
+  | 'decision.score'
+  | 'rsi.step'
+  | 'distill.extract'
+  | 'skill.verify'
+  | 'skill.execute';
 
 export interface SidecarMeta {
   readonly traceId: string;
@@ -171,8 +175,10 @@ export interface ScpEvaluatePayload {
 
 export interface TemporalEvaluatePayload {
   readonly mode: TemporalMode;
+  readonly fieldType?: FieldType;
   readonly elapsedSec: number;
-  readonly expectedReturnSec: number;
+  readonly expectedReturnSec?: number;
+  readonly minChronosGapSec?: number;
   readonly channelState: 'OPEN' | 'SEVERED';
   readonly abruptOpaqueCut: boolean;
   readonly retention: number;
@@ -335,6 +341,7 @@ export interface ConsolidatePayload {
   readonly dbPath: string;
   readonly roleId: string;
   readonly audienceId: string;
+  readonly fieldType?: FieldType;
   readonly nowIso: string;
   readonly allowedVisibilities?: readonly VisibilityPolicy[];
   readonly fadeMemAgeThreshold?: number;
@@ -424,6 +431,7 @@ export interface DecisionScorePayload {
   readonly interjectionWeight?: number;
   readonly directMentioned?: boolean;
   readonly quotedReplyToRole?: boolean;
+  readonly senderIsThirdPartyBot?: boolean;
   readonly partsCount?: number;
   readonly onnxModelPath?: string | null;
 }

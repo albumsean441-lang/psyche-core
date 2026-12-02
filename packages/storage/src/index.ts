@@ -37,6 +37,7 @@ export {
 } from './companion-records.ts';
 export {
   ATOM_TTL_DEFAULTS,
+  PUBLIC_GROUP_ATOM_TTL_DEFAULTS,
   LivingMemoryStore,
   classifyFactAtomType,
   computeAtomDecayScore,
@@ -45,6 +46,12 @@ export {
   type InsertFactAtomInput,
   type MissedDaysDecayResult,
 } from './living-memory-store.ts';
+export {
+  CognitiveStore,
+  DEFAULT_MEMORY_TUNING_PARAMS,
+  DEFAULT_META_OPERATORS,
+  buildNicheKey,
+} from './cognitive-store.ts';
 export { SCHEMA_DDL, SCHEMA_VERSION } from './schema.ts';
 export {
   TOKENIZER_VERSION,

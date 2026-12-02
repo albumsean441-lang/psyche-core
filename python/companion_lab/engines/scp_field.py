@@ -26,6 +26,8 @@ from typing import Any
 
 import numpy as np
 
+from ..empirical_priors import resolve_scp_var1_priors
+
 
 STATE_DIM = 4  # [maintenance, engagement_depth, criterion_alignment, adverse_hostility]
 EXOG_DIM = 3   # [audience_gaze, rule_switch, narrative_polarity]
@@ -288,10 +290,26 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     exog_vec = np.array([gaze, rule_switch, narrative_pol], dtype=np.float64)
+    field_priors = resolve_scp_var1_priors(field_type)
+    eff_forgetting = float(
+        payload["forgettingFactor"]
+        if payload.get("forgettingFactor") is not None
+        else field_priors["forgettingFactor"]
+    )
+    eff_ridge = float(
+        payload["ridgeLambda"]
+        if payload.get("ridgeLambda") is not None
+        else field_priors["ridgeLambda"]
+    )
+    eff_diag = float(
+        payload["diagPrior"]
+        if payload.get("diagPrior") is not None
+        else field_priors["diagPrior"]
+    )
     var = RidgeRLSVAR1(
-        forgetting_factor=float(payload.get("forgettingFactor", 0.98)),
-        ridge_lambda=float(payload.get("ridgeLambda", 2.0)),
-        diag_prior=float(payload.get("diagPrior", 0.25)),
+        forgetting_factor=eff_forgetting,
+        ridge_lambda=eff_ridge,
+        diag_prior=eff_diag,
         state=payload.get("prevVarState"),
     )
     var_metrics = var.update(effectiveness, exog_vec)
@@ -327,5 +345,10 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
         "p5DiscontinuityNorm": p5_discontinuity,
         "phiMatrix": [[round(float(v), 6) for v in row] for row in var.phi_matrix()],
         "nextVarState": var.to_dict(),
+        "effectiveVarPriors": {
+            "forgettingFactor": eff_forgetting,
+            "ridgeLambda": eff_ridge,
+            "diagPrior": eff_diag,
+        },
         "steeringHint": steering_hint,
     }

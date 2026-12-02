@@ -3,6 +3,12 @@
  * Supports injectable clock/scheduler so unit tests and virtual sandboxes run at 0ms wall time.
  */
 
+import type { FieldType } from '../../protocol/src/index.ts';
+import {
+  PRIVATE_DM_STRUCTURAL_DEBOUNCE_PRIORS,
+  PUBLIC_GROUP_DEBOUNCE_PRIORS,
+} from '../../protocol/src/empirical-priors.ts';
+
 export interface DebouncePolicy {
   readonly enabled: boolean;
   readonly minMs: number;
@@ -11,18 +17,39 @@ export interface DebouncePolicy {
   readonly maxMergedChars: number;
 }
 
-export const DEFAULT_DEBOUNCE_POLICY: DebouncePolicy = {
+/** Structural uncalibrated default (retained strictly for `private_dm` & `session_isolated`). */
+export const PRIVATE_DM_DEBOUNCE_POLICY: DebouncePolicy = {
   enabled: true,
-  minMs: 1500,
-  maxMs: 4000,
-  totalCeilingMs: 8000,
+  minMs: PRIVATE_DM_STRUCTURAL_DEBOUNCE_PRIORS.minMs,
+  maxMs: PRIVATE_DM_STRUCTURAL_DEBOUNCE_PRIORS.maxMs,
+  totalCeilingMs: PRIVATE_DM_STRUCTURAL_DEBOUNCE_PRIORS.totalCeilingMs,
   maxMergedChars: 8000,
 };
+
+/** Empirically calibrated `public_group` debounce window (`2500 / 6000 / 11000 ms`). */
+export const PUBLIC_GROUP_DEBOUNCE_POLICY: DebouncePolicy = {
+  enabled: true,
+  minMs: PUBLIC_GROUP_DEBOUNCE_PRIORS.minMs,
+  maxMs: PUBLIC_GROUP_DEBOUNCE_PRIORS.maxMs,
+  totalCeilingMs: PUBLIC_GROUP_DEBOUNCE_PRIORS.totalCeilingMs,
+  maxMergedChars: 8000,
+};
+
+export const DEFAULT_DEBOUNCE_POLICY: DebouncePolicy = PRIVATE_DM_DEBOUNCE_POLICY;
+
+export function resolveDebouncePolicyForField(
+  fieldType: FieldType,
+  override?: Partial<DebouncePolicy>,
+): DebouncePolicy {
+  const base = fieldType === 'public_group' ? PUBLIC_GROUP_DEBOUNCE_POLICY : PRIVATE_DM_DEBOUNCE_POLICY;
+  return { ...base, ...(override ?? {}) };
+}
 
 export interface DebouncePushInput {
   readonly key: string;
   readonly speakerId: string;
   readonly text: string;
+  readonly fieldType?: FieldType;
   readonly urgent?: boolean;
   readonly bypass?: boolean;
 }
@@ -110,6 +137,7 @@ interface PendingBucket {
 
 export class InputDebouncer {
   private readonly policy: DebouncePolicy;
+  private readonly hasExplicitWindowOverride: boolean;
   private readonly nowMs: () => number;
   private readonly scheduler: TimerScheduler;
   private readonly buckets = new Map<string, PendingBucket>();
@@ -119,13 +147,27 @@ export class InputDebouncer {
     opts: { readonly nowMs?: () => number; readonly scheduler?: TimerScheduler } = {},
   ) {
     this.policy = { ...DEFAULT_DEBOUNCE_POLICY, ...policy };
+    this.hasExplicitWindowOverride =
+      policy.minMs !== undefined || policy.maxMs !== undefined || policy.totalCeilingMs !== undefined;
     this.nowMs = opts.nowMs ?? (() => Date.now());
     this.scheduler = opts.scheduler ?? DEFAULT_SCHEDULER;
   }
 
+  private effectivePolicyFor(fieldType?: FieldType): DebouncePolicy {
+    if (fieldType === 'public_group' && !this.hasExplicitWindowOverride) {
+      return {
+        ...PUBLIC_GROUP_DEBOUNCE_POLICY,
+        enabled: this.policy.enabled,
+        maxMergedChars: this.policy.maxMergedChars,
+      };
+    }
+    return this.policy;
+  }
+
   push(input: DebouncePushInput): Promise<DebouncedBatch | null> {
     const now = this.nowMs();
-    if (!this.policy.enabled || input.bypass || input.urgent) {
+    const effPolicy = this.effectivePolicyFor(input.fieldType);
+    if (!effPolicy.enabled || input.bypass || input.urgent) {
       const existing = this.buckets.get(input.key);
       if (existing && existing.speakerId === input.speakerId) {
         existing.parts.push(input.text);
@@ -147,7 +189,7 @@ export class InputDebouncer {
         firstAtMs: now,
         sealedAtMs: now,
         waitMs: 0,
-        reason: !this.policy.enabled ? 'disabled' : 'bypass_urgent',
+        reason: !effPolicy.enabled ? 'disabled' : 'bypass_urgent',
       });
     }
 
@@ -176,17 +218,17 @@ export class InputDebouncer {
 
     bucket.parts.push(input.text);
     const mergedLen = bucket.parts.join('\n').length;
-    if (mergedLen >= this.policy.maxMergedChars) {
+    if (mergedLen >= effPolicy.maxMergedChars) {
       return Promise.resolve(this.sealBucket(input.key, 'char_cap'));
     }
 
     const elapsed = Math.max(0, now - bucket.firstAtMs);
-    const remainingCeiling = Math.max(0, this.policy.totalCeilingMs - elapsed);
+    const remainingCeiling = Math.max(0, effPolicy.totalCeilingMs - elapsed);
     if (remainingCeiling === 0) {
       return Promise.resolve(this.sealBucket(input.key, 'total_ceiling'));
     }
 
-    const quiet = computeQuietWindowMs(input.text, this.policy);
+    const quiet = computeQuietWindowMs(input.text, effPolicy);
     const delayMs = Math.min(quiet, remainingCeiling);
     const sealReason: DebouncedBatch['reason'] =
       delayMs === remainingCeiling && quiet > remainingCeiling ? 'total_ceiling' : 'quiet_window';
