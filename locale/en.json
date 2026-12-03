@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Psyche Core (LivingMemory & cognitive companion)",
+    "description": "Channel-agnostic LivingMemory v2 and Living Cognitive Engine for DeepSeek Harness with 7-state RSI, 3-tier cognitive distillation, Super-Agent cross-window continuity, and a built-in WebUI console (http://127.0.0.1:3789). Currently in developer internal beta."
+  }
+}

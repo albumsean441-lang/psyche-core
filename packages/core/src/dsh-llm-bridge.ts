@@ -27,10 +27,28 @@ export interface DshStreamChunkLike {
     readonly cacheReadTokens?: number;
     readonly reasoningTokens?: number;
   };
-  readonly reason?: { readonly kind?: string };
+  readonly reason?: {
+    readonly kind?: string;
+    readonly failure?: {
+      readonly message?: string;
+      readonly code?: string;
+    };
+  };
+}
+
+export interface DshResolvedModelInfoLike {
+  readonly reasoning?: {
+    readonly efforts?: readonly { readonly id: string }[];
+    readonly defaultEffort?: string;
+  };
 }
 
 export interface DshNativeLlmServiceLike {
+  resolveModelInfo?(
+    provider: string,
+    model: string,
+    signal?: AbortSignal,
+  ): Promise<DshResolvedModelInfoLike | null | undefined>;
   stream(options: {
     readonly provider: string;
     readonly model: string;
@@ -45,7 +63,7 @@ export interface DshNativeLlmServiceLike {
     }[];
     readonly temperature?: number;
     readonly maxTokens?: number;
-    readonly reasoningEffort?: ReasoningEffort | null;
+    readonly reasoningEffort?: string;
     readonly thinking?: { readonly type: 'disabled' | 'enabled' };
     readonly enableThinking?: boolean;
     readonly signal?: AbortSignal;
@@ -139,17 +157,58 @@ export function resolveReasoningTokenBudget(
   };
 }
 
+async function negotiateSupportedReasoningEffort(
+  llm: DshNativeLlmServiceLike,
+  route: DshLlmRoute,
+  budget: ResolvedTokenBudget,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (typeof llm.resolveModelInfo !== 'function') {
+    // DSH 0.2.x rejects `reasoningEffort: null` with UNSUPPORTED_REASONING_EFFORT;
+    // omit the field when disabled instead of passing null.
+    return budget.disableThinking ? undefined : (budget.reasoningEffort ?? undefined);
+  }
+  try {
+    const info = await llm.resolveModelInfo(route.provider, route.model, signal);
+    const efforts = info?.reasoning?.efforts ?? [];
+    if (!info?.reasoning || efforts.length === 0) {
+      return undefined;
+    }
+    const effortIds = efforts.map((e) => e.id);
+    if (budget.disableThinking) {
+      for (const offCandidate of ['none', 'off', 'disabled']) {
+        if (effortIds.includes(offCandidate)) return offCandidate;
+      }
+      return undefined;
+    }
+    if (budget.reasoningEffort && effortIds.includes(budget.reasoningEffort)) {
+      return budget.reasoningEffort;
+    }
+    if (budget.reasoningEffort === 'max' && effortIds.includes('high')) {
+      return 'high';
+    }
+    return info.reasoning.defaultEffort && effortIds.includes(info.reasoning.defaultEffort)
+      ? info.reasoning.defaultEffort
+      : undefined;
+  } catch {
+    return budget.disableThinking ? undefined : (budget.reasoningEffort ?? undefined);
+  }
+}
+
 async function consumeDshStream(
   llm: DshNativeLlmServiceLike,
   route: DshLlmRoute,
   req: DshLlmRequest,
   budget: ResolvedTokenBudget,
   maxTokens: number,
+  effectiveReasoningEffort: string | undefined,
   signal?: AbortSignal,
 ): Promise<{
   readonly text: string;
   readonly reasoningText: string;
   readonly finishKind: string | null;
+  readonly failureCode?: string;
+  readonly failureMessage?: string;
   readonly usage?: DshLlmResponse['usage'];
 }> {
   const messages: Array<{
@@ -192,6 +251,8 @@ async function consumeDshStream(
   let text = '';
   let reasoningText = '';
   let finishKind: string | null = null;
+  let failureCode: string | undefined;
+  let failureMessage: string | undefined;
   let usage: DshLlmResponse['usage'];
 
   const streamOpts: Parameters<DshNativeLlmServiceLike['stream']>[0] = {
@@ -201,11 +262,10 @@ async function consumeDshStream(
     messages,
     temperature: req.temperature,
     maxTokens,
+    ...(effectiveReasoningEffort !== undefined ? { reasoningEffort: effectiveReasoningEffort } : {}),
     ...(budget.disableThinking
-      ? { reasoningEffort: null, thinking: { type: 'disabled' as const }, enableThinking: false }
-      : budget.reasoningEffort
-        ? { reasoningEffort: budget.reasoningEffort }
-        : {}),
+      ? { thinking: { type: 'disabled' as const }, enableThinking: false }
+      : {}),
     signal,
   };
 
@@ -225,10 +285,24 @@ async function consumeDshStream(
       };
     } else if (chunk.type === 'finish' && chunk.reason?.kind) {
       finishKind = chunk.reason.kind;
+      if (chunk.reason.failure) {
+        failureCode = chunk.reason.failure.code;
+        failureMessage = chunk.reason.failure.message;
+      }
     }
   }
 
-  return { text, reasoningText, finishKind, usage };
+  return { text, reasoningText, finishKind, failureCode, failureMessage, usage };
+}
+
+function isUnsupportedReasoningError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; message?: unknown };
+  return (
+    rec.code === 'UNSUPPORTED_REASONING_EFFORT' ||
+    (typeof rec.message === 'string' && rec.message.includes('UNSUPPORTED_REASONING_EFFORT')) ||
+    (typeof rec.message === 'string' && rec.message.includes('does not support reasoning effort'))
+  );
 }
 
 export function createDshLlmBridge(
@@ -256,14 +330,44 @@ export function createDshLlmBridge(
         highThinkingMaxTokensFloor: opts.highThinkingMaxTokensFloor,
       });
 
-      let result = await consumeDshStream(
-        nativeLlm,
-        route,
-        req,
-        budget,
-        budget.initialMaxTokens,
-        opts.signal,
-      );
+      let effectiveEffort = await negotiateSupportedReasoningEffort(nativeLlm, route, budget, opts.signal);
+
+      const runStreamWithEffortFallback = async (maxTokens: number) => {
+        try {
+          const res = await consumeDshStream(
+            nativeLlm,
+            route,
+            req,
+            budget,
+            maxTokens,
+            effectiveEffort,
+            opts.signal,
+          );
+          if (
+            res.finishKind === 'error' &&
+            res.failureCode === 'UNSUPPORTED_REASONING_EFFORT' &&
+            effectiveEffort !== undefined
+          ) {
+            effectiveEffort = undefined;
+            return await consumeDshStream(nativeLlm, route, req, budget, maxTokens, undefined, opts.signal);
+          }
+          return res;
+        } catch (err) {
+          if (effectiveEffort !== undefined && isUnsupportedReasoningError(err)) {
+            effectiveEffort = undefined;
+            return await consumeDshStream(nativeLlm, route, req, budget, maxTokens, undefined, opts.signal);
+          }
+          throw err;
+        }
+      };
+
+      let result = await runStreamWithEffortFallback(budget.initialMaxTokens);
+      if (result.finishKind === 'error' && result.text.trim().length === 0) {
+        throw new Error(
+          `dsh-llm-bridge stream error (${result.failureCode ?? 'ERROR'}): ${result.failureMessage ?? 'provider error'}`,
+        );
+      }
+
       let retriedForEmptyContent = false;
       let totalReasoningTokens = Number(
         result.usage?.reasoningTokens ??
@@ -278,14 +382,7 @@ export function createDshLlmBridge(
         budget.retryMaxTokens > budget.initialMaxTokens
       ) {
         retriedForEmptyContent = true;
-        result = await consumeDshStream(
-          nativeLlm,
-          route,
-          req,
-          budget,
-          budget.retryMaxTokens,
-          opts.signal,
-        );
+        result = await runStreamWithEffortFallback(budget.retryMaxTokens);
         totalReasoningTokens += Number(
           result.usage?.reasoningTokens ??
             (result.reasoningText.length > 0 ? Math.ceil(result.reasoningText.length / 2) : 0),

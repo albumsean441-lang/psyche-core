@@ -24,7 +24,9 @@ import type {
   CompanionLayerPatch,
   CompanionLabRuntime,
   DshAgentLike,
+  DshInspectableSessionLike,
 } from '../../core/src/index.ts';
+import { readDshSessionEvents } from '../../memory/src/index.ts';
 import {
   inspectSessionEvents,
   type ContextBudgetReport,
@@ -39,7 +41,7 @@ export interface CompanionApiServerOptions {
   readonly allowCors?: boolean;
   readonly maxBodyBytes?: number;
   readonly version?: string;
-  readonly getLatestSession?: () => { readonly id?: string; readonly events: readonly unknown[] } | null;
+  readonly getLatestSession?: () => DshInspectableSessionLike | null;
 }
 
 export interface ApiServerAddressInfo {
@@ -359,7 +361,7 @@ export class CompanionApiServer {
   private readonly allowCors: boolean;
   private readonly maxBodyBytes: number;
   private readonly version: string;
-  private readonly getLatestSession?: () => { readonly id?: string; readonly events: readonly unknown[] } | null;
+  private readonly getLatestSession?: () => DshInspectableSessionLike | null;
   private readonly startedAtMs = Date.now();
   private server: Server | null = null;
   private boundAddress: ApiServerAddressInfo | null = null;
@@ -1021,7 +1023,7 @@ export class CompanionApiServer {
 
   private queryContextReport(): ContextBudgetReport {
     const liveSession = this.getLatestSession?.();
-    if (liveSession && Array.isArray(liveSession.events) && liveSession.events.length > 0) {
+    if (liveSession && readDshSessionEvents(liveSession).length > 0) {
       return this.runtime.inspectSessionContext(liveSession);
     }
     if (this.lastInspectedContext) {

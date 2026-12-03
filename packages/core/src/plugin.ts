@@ -56,6 +56,7 @@ import {
   executeRecallRead,
   executeUpdateUserProfile,
   extractMemoriesFromTurns,
+  readDshSessionEvents,
   type AgenticScope,
   type DshSurfaceNodeView,
   type DshSurfaceSessionLike,
@@ -134,8 +135,21 @@ export interface DshContextLike {
     flush?(session: unknown): Promise<void>;
   };
   systemPrompt?: {
-    section(spec: { name: string; order: number; text: string | ((ctx: any) => string) }): () => void;
-    context(spec: { name: string; order: number; text: (ctx: any) => string }): () => void;
+    getSectionOrder?(name: string): number;
+    section(spec: {
+      name: string;
+      order: number;
+      interpolate?: boolean;
+      retirement?: string;
+      text: string | ((ctx: any) => string);
+    }): () => void;
+    context(spec: {
+      name: string;
+      order: number;
+      interpolate?: boolean;
+      required?: boolean;
+      text: (ctx: any) => string;
+    }): () => void;
   };
   tools?: {
     register(tool: {
@@ -151,6 +165,7 @@ export interface DshContextLike {
   };
   commands?: {
     register(command: {
+      definitionId?: string;
       name: string;
       description: string;
       handler: (invocation: any) => Promise<{ kind: 'success' | 'error'; text: string }>;
@@ -158,10 +173,21 @@ export interface DshContextLike {
   };
 }
 
+export interface DshInspectableSessionLike {
+  readonly id?: string;
+  readonly seq?: number;
+  readonly events?: readonly unknown[];
+  eventAt?(seq: number): unknown;
+  snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly unknown[];
+}
+
 export interface DshAgentLike {
   readonly id: string;
   readonly session: RealDshSessionLike & {
     requestHeader?(): { readonly config?: { readonly provider?: string; readonly model?: string } } | null | undefined;
+  };
+  readonly model?: {
+    current?(): { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string } | null | undefined;
   };
   readonly options?: { readonly provider?: string; readonly model?: string };
   runMaintenance?<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T>;
@@ -290,7 +316,7 @@ export class CompanionLabRuntime {
   private apiServerStartPromise: Promise<ApiServerAddressInfo | null> | null = null;
   private apiServerLastErrorValue: string | null = null;
   private readonly nowMsFn: () => number;
-  private latestObservedSession: { readonly id?: string; readonly events: readonly unknown[] } | null = null;
+  private latestObservedSession: DshInspectableSessionLike | null = null;
   private closed = false;
   private readonly llm?: DshLlmLike;
   private readonly decisionLlm?: DshLlmLike;
@@ -524,8 +550,13 @@ export class CompanionLabRuntime {
     return hints;
   }
 
-  recordObservedSession(session: { readonly id?: string; readonly events: readonly unknown[] } | null | undefined): void {
-    if (session && Array.isArray(session.events)) {
+  recordObservedSession(session: DshInspectableSessionLike | null | undefined): void {
+    if (
+      session &&
+      (typeof session.snapshotEvents === 'function' ||
+        typeof session.eventAt === 'function' ||
+        Array.isArray(session.events))
+    ) {
       this.latestObservedSession = session;
     }
   }
@@ -950,12 +981,13 @@ export class CompanionLabRuntime {
 
   /**
    * Handle DSH `session/created` fork inheritance automatically.
-   * Supports both real DSH `SessionHeader` (`parentSession` + `seedLength`)
-   * and legacy test mocks (`isSeeded` + `parentSession` + `inheritedEventCount`).
+   * Supports DSH 0.2.x (`session.header.isSeeded` + `session.header.parentSession` + `session.inheritedEventCount`),
+   * DSH 0.1.x (`header.parentSession` + `header.seedLength`), and unit-test mocks.
    */
   onSessionCreated(
     session: {
       readonly id: string;
+      readonly inheritedEventCount?: number;
       readonly header?: {
         readonly isSeeded?: boolean;
         readonly parentSession?: string;
@@ -966,20 +998,16 @@ export class CompanionLabRuntime {
     nowIso: string,
   ): void {
     const parentId = session.header?.parentSession;
-    const isForked = Boolean(
-      parentId &&
-        (session.header?.isSeeded ||
-          (typeof session.header?.seedLength === 'number' && session.header.seedLength > 0)),
-    );
+    const forkSeq =
+      session.inheritedEventCount ??
+      session.header?.seedLength ??
+      session.header?.inheritedEventCount ??
+      0;
+    const isForked = Boolean(parentId && (session.header?.isSeeded || forkSeq > 0));
     if (isForked && parentId) {
       const parentBinding = this.storage.getSessionBinding(parentId);
       if (parentBinding) {
-        this.storage.forkSessionBinding(
-          parentId,
-          session.id,
-          session.header?.seedLength ?? session.header?.inheritedEventCount ?? 0,
-          { nowIso },
-        );
+        this.storage.forkSessionBinding(parentId, session.id, forkSeq, { nowIso });
         // Clone parent's in-memory emitter handles so child won't re-inject already-in-prefix cards
         const parentEmitter = this.emitters.get(parentId);
         if (parentEmitter) {
@@ -2499,8 +2527,8 @@ export class CompanionLabRuntime {
     }
   }
 
-  inspectSessionContext(session: { readonly id?: string; readonly events: readonly unknown[] }): ContextBudgetReport {
-    return inspectSessionEvents(session.events, {
+  inspectSessionContext(session: DshInspectableSessionLike): ContextBudgetReport {
+    return inspectSessionEvents(readDshSessionEvents(session), {
       sessionId: session.id ?? null,
       expectedL0Text: this.activeL0TextValue || null,
     });
@@ -2890,10 +2918,15 @@ export function mountCompanionLab(
   const cleanups: (() => void)[] = [];
 
   if (ctx.systemPrompt) {
+    const l0Order =
+      typeof ctx.systemPrompt.getSectionOrder === 'function'
+        ? ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX') + 10
+        : 10;
     cleanups.push(
       ctx.systemPrompt.section({
         name: 'companion-l0-frozen',
-        order: 10,
+        order: l0Order,
+        interpolate: false,
         text: () => runtime.activeL0Text,
       }),
     );
@@ -3182,6 +3215,7 @@ export function mountCompanionLab(
   const registerContextCommand = (commandsSvc: NonNullable<DshContextLike['commands']>) => {
     cleanups.push(
       commandsSvc.register({
+        definitionId: 'dsh-companion-lab:context',
         name: 'context',
         description: 'Inspect Companion Lab context budget (Frozen L0, L1/L3 injections, tools, conversation, compactions)',
         handler: async (invocation: { agent?: DshAgentLike }) => {
@@ -3198,6 +3232,7 @@ export function mountCompanionLab(
     );
     cleanups.push(
       commandsSvc.register({
+        definitionId: 'dsh-companion-lab:companion',
         name: 'companion',
         description: 'Inspect live RoleLifeState, multi-role config layers, Super-Agent outbox, and relationship authority lock',
         handler: async (invocation: { agent?: DshAgentLike }) => {
@@ -3228,17 +3263,27 @@ export function mountCompanionLab(
     }),
   );
 
-  // Active context takeover in DSH `agent/pre-step` waterfall
+  // Active context takeover in DSH `agent/pre-step` waterfall (DSH 0.1.x & 0.2.x compatible)
   cleanups.push(
     ctx.on('agent/pre-step', async (payload: any, next: any) => {
+      if (payload?.signal?.aborted) {
+        return typeof next === 'function' ? next() : { kind: 'reject' };
+      }
+
       const agent = payload?.agent as DshAgentLike | undefined;
       const messages = Array.isArray(payload?.messages) ? payload.messages : [];
       const turn = Number(payload?.turn ?? 1);
       const step = Number(payload?.step ?? 1);
 
-      // Capture routed provider/model so internal ctx.llm auxiliary calls match the active session
+      // Capture routed provider/model: DSH 0.2.x passes `payload.modelSelection` and `agent.model.current()`
+      const stepSel = payload?.modelSelection as { provider?: string; model?: string } | undefined;
+      const agentModelSel = agent?.model?.current?.();
       const hdrCfg = agent?.session?.requestHeader?.()?.config;
-      if (hdrCfg?.provider && hdrCfg?.model) {
+      if (stepSel?.provider && stepSel?.model) {
+        lastObservedRoute = { provider: stepSel.provider, model: stepSel.model };
+      } else if (agentModelSel?.provider && agentModelSel?.model) {
+        lastObservedRoute = { provider: agentModelSel.provider, model: agentModelSel.model };
+      } else if (hdrCfg?.provider && hdrCfg?.model) {
         lastObservedRoute = { provider: hdrCfg.provider, model: hdrCfg.model };
       } else if (agent?.options?.provider && agent?.options?.model) {
         lastObservedRoute = { provider: agent.options.provider, model: agent.options.model };
@@ -3295,7 +3340,9 @@ export function mountCompanionLab(
         }
 
         if (appended.length > 0) {
+          // DSH 0.2.x contract: spread `decision` so upstream fields such as `startsRequestSeries` survive
           return {
+            ...decision,
             kind: 'enter',
             messages: [...(decision.messages ?? []), ...appended],
           };
@@ -3319,14 +3366,14 @@ export function mountCompanionLab(
           guardrailMode: payload?.guardrailMode ?? runtime.guardrailMode,
         });
       }
-      // Real DSH host payload: { agent, turn, signal }
+      // Real DSH host payload: { agent, turn, signal } (supports both DSH 0.2.x snapshotEvents/eventAt and 0.1.x events[])
       const agent = payload?.agent as DshAgentLike | undefined;
       const turn = Number(payload?.turn ?? -1);
-      if (!agent?.session?.events || !agent.id) return undefined;
-      const events = agent.session.events;
+      if (!agent?.session || !agent.id) return undefined;
+      const events = readDshSessionEvents(agent.session);
       for (let i = events.length - 1; i >= 0; i -= 1) {
-        const ev = events[i];
-        if (ev.type !== 'assistant/message') continue;
+        const ev = events[i] as { readonly type?: string; readonly data?: unknown } | undefined;
+        if (!ev || ev.type !== 'assistant/message') continue;
         const data = ev.data as Record<string, unknown> | undefined;
         if (turn >= 0 && Number(data?.turn ?? -1) !== turn) continue;
         const msg = data?.message as Record<string, unknown> | undefined;

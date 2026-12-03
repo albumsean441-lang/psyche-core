@@ -42,14 +42,25 @@ export interface DshSurfaceSessionLike {
   ): number;
 }
 
+export type DshSessionSurfaceOp =
+  | 'append'
+  | { readonly op: 'replace'; readonly startSeq: number; readonly endSeq: number }
+  | { readonly op: 'replace'; readonly start: number; readonly end: number };
+
+export interface DshSessionEventLike {
+  readonly seq: number;
+  readonly type: string;
+  readonly data?: unknown;
+  readonly surfaceOp?: DshSessionSurfaceOp;
+}
+
 export interface RealDshSessionLike {
   readonly id: string;
-  readonly events: readonly {
-    readonly seq: number;
-    readonly type: string;
-    readonly data?: unknown;
-    readonly surfaceOp?: 'append' | { readonly op: 'replace'; readonly start: number; readonly end: number };
-  }[];
+  readonly header?: { readonly version?: number };
+  readonly seq?: number;
+  readonly events?: readonly DshSessionEventLike[];
+  eventAt?(seq: number): DshSessionEventLike | undefined;
+  snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly DshSessionEventLike[];
   readonly surface: {
     readonly nodes: readonly number[];
     readonly replaceGeneration?: number;
@@ -68,10 +79,66 @@ export interface RealDshSessionLike {
       };
     },
     intent: {
-      readonly surfaceOp: { readonly op: 'replace'; readonly start: number; readonly end: number };
+      readonly surfaceOp:
+        | { readonly op: 'replace'; readonly startSeq: number; readonly endSeq: number }
+        | { readonly op: 'replace'; readonly start: number; readonly end: number };
       readonly sourceEventSeqs: number[];
     },
   ): { readonly seq: number } | number;
+}
+
+/**
+ * Read a single session event across both DSH 0.2.x (`session.eventAt(seq)` / `snapshotEvents()`)
+ * and legacy DSH 0.1.x (`session.events[seq]`).
+ */
+export function readDshSessionEventAt(
+  session: {
+    readonly events?: readonly DshSessionEventLike[];
+    eventAt?(seq: number): DshSessionEventLike | undefined;
+    snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly DshSessionEventLike[];
+  } | null | undefined,
+  seq: number,
+): DshSessionEventLike | undefined {
+  if (!session) return undefined;
+  if (typeof session.eventAt === 'function') {
+    return session.eventAt(seq);
+  }
+  if (typeof session.snapshotEvents === 'function') {
+    const slice = session.snapshotEvents(seq, seq + 1);
+    if (slice.length > 0) return slice[0];
+    return session.snapshotEvents()[seq];
+  }
+  return Array.isArray(session.events) ? session.events[seq] : undefined;
+}
+
+/**
+ * Snapshot all session events across both DSH 0.2.x (`snapshotEvents()` / `seq + eventAt()`)
+ * and legacy DSH 0.1.x (`events[]`).
+ */
+export function readDshSessionEvents(
+  session: {
+    readonly seq?: number;
+    readonly events?: readonly unknown[];
+    eventAt?(seq: number): unknown;
+    snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly unknown[];
+  } | null | undefined,
+): readonly unknown[] {
+  if (!session) return [];
+  if (typeof session.snapshotEvents === 'function') {
+    return session.snapshotEvents();
+  }
+  if (Array.isArray(session.events)) {
+    return session.events;
+  }
+  if (typeof session.eventAt === 'function' && typeof session.seq === 'number' && session.seq > 0) {
+    const out: unknown[] = [];
+    for (let i = 0; i < session.seq; i += 1) {
+      const ev = session.eventAt(i);
+      if (ev !== undefined) out.push(ev);
+    }
+    return out;
+  }
+  return [];
 }
 
 export interface FoldPlan {
@@ -108,8 +175,8 @@ function classifyDshEventSource(
   const source = data.source as Record<string, unknown> | undefined;
   if (!source) return 'user';
   if (source.kind === 'compact-checkpoint') return 'compact-checkpoint';
-  if (source.kind === 'plugin') {
-    if (source.plugin === 'dsh-companion-lab') {
+  if (source.kind === 'plugin' || source.kind === 'dsh-companion-lab') {
+    if (source.kind === 'dsh-companion-lab' || source.plugin === 'dsh-companion-lab') {
       if (text.startsWith('<cue')) return 'companion-cue';
       if (text.startsWith('<state-shift')) return 'companion-state-shift';
       if (text.startsWith('[Episode digest') || text === '[expired turn cue]') {
@@ -125,7 +192,7 @@ function classifyDshEventSource(
 export function projectDshSessionSurface(session: RealDshSessionLike): DshSurfaceNodeView[] {
   const views: DshSurfaceNodeView[] = [];
   for (const seq of session.surface.nodes) {
-    const ev = session.events[seq];
+    const ev = readDshSessionEventAt(session, seq);
     if (!ev) continue;
     const data = ev.data && typeof ev.data === 'object' ? (ev.data as Record<string, unknown>) : undefined;
     if (ev.type === 'user/message') {
@@ -161,17 +228,25 @@ export function projectDshSessionSurface(session: RealDshSessionLike): DshSurfac
 export function isRealDshSession(
   session: DshSurfaceSessionLike | RealDshSessionLike,
 ): session is RealDshSessionLike {
+  if (typeof session !== 'object' || session === null || !('surface' in session)) return false;
+  const candidate = session as RealDshSessionLike;
   return (
-    typeof session === 'object' &&
-    session !== null &&
-    'surface' in session &&
-    typeof (session as RealDshSessionLike).surface === 'object' &&
-    Array.isArray((session as RealDshSessionLike).surface?.nodes) &&
-    Array.isArray((session as RealDshSessionLike).events)
+    typeof candidate.surface === 'object' &&
+    Array.isArray(candidate.surface?.nodes) &&
+    (typeof candidate.eventAt === 'function' ||
+      typeof candidate.snapshotEvents === 'function' ||
+      Array.isArray(candidate.events))
   );
 }
 
 export function adaptDshSessionForCompactor(dshSession: RealDshSessionLike): DshSurfaceSessionLike {
+  // DSH 0.2.x (Session Format v4) exposes eventAt()/snapshotEvents() and requires `{ op: 'replace', startSeq, endSeq }`;
+  // legacy DSH 0.1.x sessions expose only `events[]` and `{ op: 'replace', start, end }`.
+  const usesV4SurfaceOp =
+    (typeof dshSession.header?.version === 'number' && dshSession.header.version >= 4) ||
+    typeof dshSession.eventAt === 'function' ||
+    typeof dshSession.snapshotEvents === 'function';
+
   return {
     get id(): string {
       return dshSession.id;
@@ -194,12 +269,19 @@ export function adaptDshSessionForCompactor(dshSession: RealDshSessionLike): Dsh
           summary,
         }),
       });
+      const surfaceOp = usesV4SurfaceOp
+        ? {
+            op: 'replace' as const,
+            startSeq: data.surfaceOp.startSeq,
+            endSeq: data.surfaceOp.endSeq,
+          }
+        : {
+            op: 'replace' as const,
+            start: data.surfaceOp.startSeq,
+            end: data.surfaceOp.endSeq,
+          };
       const res = dshSession.append('user/message', msg, {
-        surfaceOp: {
-          op: 'replace',
-          start: data.surfaceOp.startSeq,
-          end: data.surfaceOp.endSeq,
-        },
+        surfaceOp,
         sourceEventSeqs: [...data.sourceEventSeqs],
       });
       return typeof res === 'number' ? res : res.seq;

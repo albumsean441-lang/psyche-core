@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Psyche Core（活记忆与认知陪伴引擎）",
+    "description": "面向 DeepSeek Harness 的渠道无关 LivingMemory v2 与活认知引擎插件，集成七状态递归自改进（RSI）、三阶认知蒸馏、Super-Agent 跨窗协作与内置 WebUI 控制台（http://127.0.0.1:3789）。当前处于开发者内部测试阶段。"
+  }
+}

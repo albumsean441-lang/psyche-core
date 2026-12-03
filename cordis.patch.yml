@@ -1,9 +1,12 @@
-# DSH Companion Lab Bundle Patch (aligned with @deepseek-ai/dsh-base 0.1.0-rc.5)
+# DSH Companion Lab Bundle Patch (compatible with @deepseek-ai/dsh-base 0.1.0-rc.5 .. 0.2.x)
 #
 # Mounts the channel-agnostic Companion Lab host plugin (`dsh-companion-lab`)
 # onto DSH core pipelines (`ctx.systemPrompt`, `ctx.llm`, `ctx.tools`, `ctx.commands`,
-# `agent/pre-step`, `agent/turn-stopping`, `session/created`, native `surfaceOp: replace`),
-# and disables default `compaction-basic` so Companion Lab owns cold-cache folding.
+# `agent/pre-step`, `agent/turn-stopping`, `session/created`, native Session v4 `surfaceOp: replace`),
+# and disables root `compaction-basic` / `command-compact` so Companion Lab owns cold-cache folding.
+# Note: in DSH 0.2.x Web profiles where agent presets (`preset-standard`, etc.) mount preset-scoped
+# compaction groups, root registrations inherit cleanly into every preset; override a preset row only
+# if you also want to disable preset-internal compaction.
 
 - id: compaction-basic
   disabled: true

@@ -26,6 +26,7 @@ export {
   type DshLlmBridgeOptions,
   type DshLlmRoute,
   type DshNativeLlmServiceLike,
+  type DshResolvedModelInfoLike,
   type DshStreamChunkLike,
   type ResolvedTokenBudget,
 } from './dsh-llm-bridge.ts';
@@ -148,5 +149,6 @@ export {
   type CompanionDegradationHint,
   type DshAgentLike,
   type DshContextLike,
+  type DshInspectableSessionLike,
   type SidecarRuntimeStatus,
 } from './plugin.ts';
