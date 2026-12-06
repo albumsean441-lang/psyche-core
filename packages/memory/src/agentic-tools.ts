@@ -88,8 +88,10 @@ export class AgenticRecallBudget {
     return Math.max(0, this.maxCalls - this.callsUsed);
   }
 
-  elapsedMs(nowMs = Date.now()): number {
-    return Math.max(this.workElapsedMs, Math.max(0, nowMs - this.startedAtMs));
+  elapsedMs(_nowMs = Date.now()): number {
+    // Track actual recall tool execution work rather than turn wall-clock elapsed time,
+    // because LLM thinking & user reading pauses between turns should not exhaust the tool budget.
+    return this.workElapsedMs;
   }
 
   remainingMs(nowMs = Date.now()): number {

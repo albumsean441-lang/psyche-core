@@ -21,15 +21,21 @@ export function resolveDefaultPythonBin(): string {
 export interface SidecarClientOptions {
   readonly baseUrl: string;
   readonly authToken?: string;
+  readonly onTransportError?: (errMsg: string) => void;
+  readonly onTransportSuccess?: () => void;
 }
 
 export class SidecarClient {
   private readonly baseUrl: string;
   private readonly authToken: string;
+  private readonly onTransportError?: (errMsg: string) => void;
+  private readonly onTransportSuccess?: () => void;
 
   constructor(opts: SidecarClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.authToken = opts.authToken ?? '';
+    this.onTransportError = opts.onTransportError;
+    this.onTransportSuccess = opts.onTransportSuccess;
   }
 
   get url(): string {
@@ -81,10 +87,12 @@ export class SidecarClient {
       if (!decoded.result) {
         throw new Error('Sidecar returned empty result');
       }
+      this.onTransportSuccess?.();
       return decoded.result;
     } catch (error) {
       const elapsed = Math.round((performance.now() - t0) * 1000) / 1000;
       const errMsg = error instanceof Error ? error.message : String(error);
+      this.onTransportError?.(errMsg);
       return {
         data: fallbackFn(errMsg),
         provenance: {
@@ -126,6 +134,10 @@ export class SidecarProcessManager {
 
   get url(): string {
     return this.boundUrl;
+  }
+
+  isAlive(): boolean {
+    return this.child !== null && this.child.exitCode === null && !this.child.killed;
   }
 
   async start(opts: SpawnSidecarOptions): Promise<string> {

@@ -859,6 +859,152 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
           </div>
         </div>
       </section>
+
+      {/* Section 04: Living Cognitive Engine (v0.3.0) — 7-State RSI, MAP-Elites & 3-Tier Distillation */}
+      <section className="swiss-panel">
+        <div className="panel-head">
+          <div>
+            <div className="section-index">SECTION 04 · LIVING COGNITIVE ENGINE (v0.3.0)</div>
+            <h2 className="section-title">七状态前沿 RSI 状态机 · MAP-Elites 档案库 · 三阶认知蒸馏</h2>
+          </div>
+          <span className="tag tag-cobalt">
+            SM={dataset.cognitive?.stateMachines?.length ?? 0} · ELITES={dataset.cognitive?.summary?.elitesCount ?? dataset.cognitive?.elites?.length ?? 0} · SKILLS={dataset.cognitive?.summary?.skillsCount ?? dataset.cognitive?.skills?.length ?? 0}
+          </span>
+        </div>
+
+        <div className="panel-body stack-md">
+          <div className="grid-12" style={{ gap: 12 }}>
+            <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
+              <div className="label-micro">RSI MACHINES</div>
+              <div className="sub-figure" style={{ marginTop: 6 }}>
+                {dataset.cognitive?.summary?.stateMachinesCount ?? dataset.cognitive?.stateMachines?.length ?? 0}
+              </div>
+            </div>
+            <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
+              <div className="label-micro">ACTIVE CANARIES</div>
+              <div className="sub-figure" style={{ marginTop: 6 }}>
+                {dataset.cognitive?.summary?.activeCanariesCount ?? 0}
+              </div>
+            </div>
+            <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
+              <div className="label-micro">MAP-ELITES</div>
+              <div className="sub-figure" style={{ marginTop: 6 }}>
+                {dataset.cognitive?.summary?.elitesCount ?? dataset.cognitive?.elites?.length ?? 0}
+              </div>
+            </div>
+            <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
+              <div className="label-micro">USER MINDS (T1)</div>
+              <div className="sub-figure" style={{ marginTop: 6 }}>
+                {dataset.cognitive?.summary?.userModelsCount ?? dataset.cognitive?.userModels?.length ?? 0}
+              </div>
+            </div>
+            <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
+              <div className="label-micro">CONCEPTS (T2)</div>
+              <div className="sub-figure" style={{ marginTop: 6 }}>
+                {dataset.cognitive?.summary?.crystalsCount ?? dataset.cognitive?.crystals?.length ?? 0}
+              </div>
+            </div>
+            <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
+              <div className="label-micro">SKILLS (T3)</div>
+              <div className="sub-figure" style={{ marginTop: 6 }}>
+                {dataset.cognitive?.summary?.skillsCount ?? dataset.cognitive?.skills?.length ?? 0}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid-12" style={{ gap: 16 }}>
+            <div className="col-6" style={{ border: '1px solid var(--line-hair)', padding: 12 }}>
+              <div className="label-micro" style={{ marginBottom: 8 }}>
+                7-STATE RSI STATE MACHINES ({dataset.cognitive?.stateMachines?.length ?? 0})
+              </div>
+              {dataset.cognitive?.stateMachines && dataset.cognitive.stateMachines.length > 0 ? (
+                <div className="stack-sm">
+                  {dataset.cognitive.stateMachines.map((sm) => (
+                    <div
+                      key={sm.smId}
+                      style={{ border: '1px solid var(--line-hair)', padding: 8, background: 'var(--bg-canvas)' }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span className="mono" style={{ fontSize: 11, fontWeight: 700 }}>
+                          {sm.audienceId}
+                        </span>
+                        <span className={`tag ${sm.state === 'ROLLBACK' ? 'tag-red' : 'tag-ink'}`}>
+                          {sm.state}
+                        </span>
+                      </div>
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--ink-secondary)', marginTop: 4 }}>
+                        CANARY: {sm.activeCanaryNiche ?? 'none'} (rem={sm.canaryTurnsRemaining}) · ROLLBACKS={sm.rollbackCount} · CAUSE={sm.lastDiagnosisCause ?? 'none'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                  OBSERVE STEADY STATE · IDLE MAINTENANCE WILL INITIALIZE PER-AUDIENCE RSI MACHINES WHEN TURNS ACCUMULATE
+                </div>
+              )}
+            </div>
+
+            <div className="col-6" style={{ border: '1px solid var(--line-hair)', padding: 12 }}>
+              <div className="label-micro" style={{ marginBottom: 8 }}>
+                MAP-ELITES NICHE ARCHIVE & DISTILLED COGNITION ({dataset.cognitive?.elites?.length ?? 0} ELITES · {dataset.cognitive?.crystals?.length ?? 0} CRYSTALS · {dataset.cognitive?.skills?.length ?? 0} SKILLS)
+              </div>
+              {dataset.cognitive?.elites && dataset.cognitive.elites.length > 0 ? (
+                <div className="stack-sm">
+                  {dataset.cognitive.elites.slice(0, 6).map((el) => (
+                    <div
+                      key={el.eliteId}
+                      style={{ border: '1px solid var(--line-hair)', padding: 8, background: 'var(--bg-canvas)' }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span className="mono" style={{ fontSize: 11, fontWeight: 700 }}>
+                          {el.nicheKey} ({el.targetLayer})
+                        </span>
+                        <span className="tag tag-cobalt">
+                          {el.status} · P={el.paretoScore.toFixed(2)}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12, marginTop: 4 }}>{el.patchSummary}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                  0 MAP-ELITES PATCHES ARCHIVED YET
+                </div>
+              )}
+
+              {dataset.cognitive?.crystals && dataset.cognitive.crystals.length > 0 && (
+                <div className="stack-sm" style={{ marginTop: 10 }}>
+                  {dataset.cognitive.crystals.slice(0, 4).map((cr) => (
+                    <div key={cr.crystalId} style={{ borderTop: '1px dashed var(--line-hair)', paddingTop: 6 }}>
+                      <span className="tag tag-ink" style={{ marginRight: 6 }}>{cr.status}</span>
+                      <strong style={{ fontSize: 12 }}>{cr.canonicalName}</strong>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--ink-secondary)', marginLeft: 8 }}>
+                        {cr.recallHandle}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {dataset.cognitive?.skills && dataset.cognitive.skills.length > 0 && (
+                <div className="stack-sm" style={{ marginTop: 10 }}>
+                  {dataset.cognitive.skills.slice(0, 4).map((sk) => (
+                    <div key={sk.skillId} style={{ borderTop: '1px dashed var(--line-hair)', paddingTop: 6 }}>
+                      <span className="tag tag-cobalt" style={{ marginRight: 6 }}>{sk.status}</span>
+                      <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>{sk.toolName}</span>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--ink-secondary)', marginLeft: 8 }}>
+                        pass={(sk.passRate * 100).toFixed(0)}% ({sk.executionCount}x)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

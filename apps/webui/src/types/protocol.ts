@@ -832,6 +832,75 @@ export interface WebUiRouteTable {
   readonly 'GET /api/companion/tickets': readonly EngineeringTicketRecord[];
 }
 
+export interface LivingCognitiveDataset {
+  readonly summary?: {
+    readonly stateMachinesCount: number;
+    readonly activeCanariesCount: number;
+    readonly elitesCount: number;
+    readonly userModelsCount: number;
+    readonly crystalsCount: number;
+    readonly skillsCount: number;
+  };
+  readonly stateMachines: readonly {
+    readonly smId: string;
+    readonly roleId: string;
+    readonly audienceId: string;
+    readonly state: string;
+    readonly activeCandidateId: string | null;
+    readonly activeCanaryNiche: string | null;
+    readonly canaryTurnsRemaining: number;
+    readonly rollbackCount: number;
+    readonly lastDiagnosisCause: string | null;
+    readonly updatedAt: string;
+  }[];
+  readonly elites: readonly {
+    readonly eliteId: string;
+    readonly nicheKey: string;
+    readonly fieldType: string;
+    readonly scenarioKey: string;
+    readonly status: string;
+    readonly targetLayer: string;
+    readonly generation: number;
+    readonly paretoScore: number;
+    readonly qualityScore: number;
+    readonly diversityScore: number;
+    readonly patchSummary: string;
+    readonly recallHandle: string | null;
+    readonly canaryPasses: number;
+    readonly canaryTotal: number;
+  }[];
+  readonly userModels: readonly {
+    readonly modelId: string;
+    readonly roleId: string;
+    readonly audienceId: string;
+    readonly personId: string | null;
+    readonly version: number;
+    readonly status: string;
+    readonly mentalModelSummary: string;
+    readonly recallHandle: string;
+    readonly updatedAt: string;
+  }[];
+  readonly crystals: readonly {
+    readonly crystalId: string;
+    readonly crystalKind: string;
+    readonly status: string;
+    readonly canonicalName: string;
+    readonly definitionText: string;
+    readonly confidence: number;
+    readonly recallHandle: string;
+  }[];
+  readonly skills: readonly {
+    readonly skillId: string;
+    readonly toolName: string;
+    readonly skillKind: string;
+    readonly status: string;
+    readonly description: string;
+    readonly passRate: number;
+    readonly executionCount: number;
+    readonly recallHandle: string;
+  }[];
+}
+
 // ─── Unified Workspace Dataset for Frontend Console ──────────────────────────
 
 export interface ResearchDataset {
@@ -861,4 +930,5 @@ export interface ResearchDataset {
   readonly telemetrySummary: TelemetrySummary;
   readonly experimentConfig: VolatileExperimentConfig;
   readonly modelRoutes: readonly LaneModelRoute[];
+  readonly cognitive?: LivingCognitiveDataset;
 }

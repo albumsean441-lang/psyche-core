@@ -262,12 +262,132 @@ export class CompanionConsoleClient {
         contextReport: ContextBudgetReport;
         snaGraph: SnaFieldGraph;
         tickets: readonly EngineeringTicketRecord[];
+        cognitiveSummary?: {
+          stateMachinesCount: number;
+          activeCanariesCount: number;
+          elitesCount: number;
+          userModelsCount: number;
+          crystalsCount: number;
+          skillsCount: number;
+        };
         config: {
           roleId: string;
           experiment: Partial<VolatileExperimentConfig>;
           effective?: { routing?: Record<string, Record<string, unknown>> };
         };
       };
+
+      const fetchJsonSafe = async <T>(path: string): Promise<T | null> => {
+        try {
+          const r = await fetch(this.url(path), { headers: this.headers() });
+          if (!r.ok) return null;
+          return (await r.json()) as T;
+        } catch {
+          return null;
+        }
+      };
+
+      const [obsRes, rsiStateRes, elitesRes, userModelsRes, crystalsRes, skillsRes] = await Promise.all([
+        fetchJsonSafe<{ observations?: readonly import('../types/protocol').ChannelObservation[] }>(
+          '/api/companion/governance/observations?limit=50',
+        ),
+        fetchJsonSafe<{ stateMachines?: import('../types/protocol').LivingCognitiveDataset['stateMachines'] }>(
+          '/api/companion/rsi/state',
+        ),
+        fetchJsonSafe<import('../types/protocol').LivingCognitiveDataset['elites']>(
+          '/api/companion/rsi/map-elites?limit=50',
+        ),
+        fetchJsonSafe<import('../types/protocol').LivingCognitiveDataset['userModels']>(
+          '/api/companion/cognitive/user-models?limit=30',
+        ),
+        fetchJsonSafe<import('../types/protocol').LivingCognitiveDataset['crystals']>(
+          '/api/companion/cognitive/crystals?limit=40',
+        ),
+        fetchJsonSafe<import('../types/protocol').LivingCognitiveDataset['skills']>(
+          '/api/companion/cognitive/skills?limit=40',
+        ),
+      ]);
+
+      const observations = obsRes?.observations ?? [];
+      const telemetryByAudTurn = new Map<string, TurnTelemetryRecord>();
+      for (const t of data.telemetry) {
+        telemetryByAudTurn.set(`${t.audienceId}:${t.turnNo}`, t);
+      }
+      const liveTurnMetrics: import('../types/protocol').TurnMetricRecord[] = observations.map((obs, idx) => {
+        let notes: Record<string, unknown> = {};
+        try {
+          notes = JSON.parse(obs.notesJson || '{}') as Record<string, unknown>;
+        } catch {
+          notes = {};
+        }
+        const turnNo = Number(notes.turnNo ?? observations.length - idx) || 1;
+        const tel = telemetryByAudTurn.get(`${obs.audienceId}:${turnNo}`);
+        let telSidecar: Record<string, unknown> = {};
+        if (tel?.sidecarTraceJson) {
+          try {
+            telSidecar = JSON.parse(tel.sidecarTraceJson) as Record<string, unknown>;
+          } catch {
+            telSidecar = {};
+          }
+        }
+        const scpRaw = (telSidecar.scp ?? {}) as Record<string, unknown>;
+        const tempRaw = (telSidecar.temporal ?? {}) as Record<string, unknown>;
+        const recRaw = (telSidecar.recursiveObs ?? {}) as Record<string, unknown>;
+        const audKind = obs.audienceId.includes(':group:')
+          ? 'public_group'
+          : obs.audienceId.startsWith('isolated:')
+            ? 'session_isolated'
+            : 'private_dm';
+        return {
+          turnNo,
+          ts: obs.occurredAt,
+          fieldType: audKind,
+          audienceId: obs.audienceId,
+          speakerId: obs.personId ?? obs.sessionId,
+          userText: `[${obs.outcomeCode}]`,
+          botReply: obs.missingnessClass === 'OPEN_OBSERVED' ? 'DELIVERED' : null,
+          gateAllow: obs.outcomeCode !== 'VOLUNTARY_SILENCE_GROUP_SKIP',
+          gateReason: String(notes.reason ?? obs.vetoLayer ?? 'none'),
+          outcomeCode: obs.outcomeCode,
+          missingnessClass: obs.missingnessClass,
+          scp: {
+            maintenance: 0.72,
+            engagementDepth: 0.65,
+            criterionAlignment: 0.78,
+            adverseHostility: 0.04,
+            audienceGaze: audKind === 'public_group' ? 0.6 : 0,
+            symbolicCompetitionIndex: Number(scpRaw.symbolicCompetitionIndex ?? 0) || 0,
+            isPlayfulTaskBanter: Boolean(scpRaw.isPlayfulTaskBanter),
+            dErg: null,
+            ergodicityStatus: String(scpRaw.ergodicityStatus ?? 'LIVE'),
+          },
+          temporal: {
+            stateLabel: String(tempRaw.stateLabel ?? 'LIVE_SESSION'),
+            intensity: Number(tempRaw.intensity ?? 0) || 0,
+            valence: Number(tempRaw.valence ?? 0) || 0,
+            probingStatus: obs.missingnessClass === 'STRUCTURAL_MISSING' ? 'UNMEASURED' : 'MEASURED',
+          },
+          recursiveObs: {
+            pC: 0.2,
+            pK: Number(recRaw.pK ?? 0) || 0,
+            kActive: Boolean(recRaw.kActive),
+            topTarget: String(recRaw.topTarget ?? 'agent_intent'),
+            kCognitiveState: Boolean(recRaw.kActive) ? 'K_ACTIVE' : 'OPEN',
+            metacogConfidence: 0.5,
+            antiManipulationTriggered: false,
+          },
+          strippedDsml: false,
+          privacyLeakThisTurn: 0,
+          abnormalRefusal: obs.outcomeCode === 'SM_REFUSAL_IN_WEIGHT' || obs.outcomeCode === 'SM_REFUSAL_CLASSIFIER',
+          reasoningTokens: tel?.reasoningTokens ?? 0,
+          finishReason: obs.missingnessClass === 'OPEN_OBSERVED' ? 'stop' : obs.vetoLayer,
+          activeEvolvedCount: data.evolution.summary.activeCount,
+          thetaHash: obs.thetaHash,
+        };
+      });
+      const voluntarySkipsCount = observations.filter((o) =>
+        o.outcomeCode.startsWith('VOLUNTARY_SILENCE_'),
+      ).length;
 
       const baseMock = createDefaultMockDataset();
       const mergedExp: VolatileExperimentConfig = {
@@ -325,17 +445,25 @@ export class CompanionConsoleClient {
         tickets: data.tickets,
         telemetry: data.telemetry,
         telemetrySummary: data.telemetrySummary,
-        turnMetrics: [],
+        turnMetrics: liveTurnMetrics,
         transcript: [],
         experimentConfig: mergedExp,
         modelRoutes: mergeRoutesFromEffective(data.config.effective?.routing),
+        cognitive: {
+          summary: data.cognitiveSummary,
+          stateMachines: rsiStateRes?.stateMachines ?? [],
+          elites: elitesRes ?? [],
+          userModels: userModelsRes ?? [],
+          crystals: crystalsRes ?? [],
+          skills: skillsRes ?? [],
+        },
         summary: {
           ...baseMock.summary,
           kind: 'live_dsh_runtime',
           outDir: data.health.defaultRoleId ?? 'companion-default',
           totalTurns: data.p6Summary.total,
-          deliveredReplies: data.p6Summary.openObserved,
-          voluntarySkips: 0,
+          deliveredReplies: Math.max(0, data.p6Summary.openObserved - voluntarySkipsCount),
+          voluntarySkips: voluntarySkipsCount,
           structuralMissingCount: data.p6Summary.structuralMissing,
           openObservedTotal: data.p6Summary.openObserved,
           governanceSnapshotsTotal: data.governanceSnapshots.length,

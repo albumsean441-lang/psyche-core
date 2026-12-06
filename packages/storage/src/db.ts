@@ -379,6 +379,65 @@ export class CompanionStorage {
     return this.atomic(fn);
   }
 
+  ensureScopeEntitiesInTx(
+    db: DatabaseSync,
+    params: {
+      readonly roleId: string;
+      readonly audienceId: string;
+      readonly visibility?: VisibilityPolicy;
+      readonly ownerPersonId?: string | null;
+      readonly nowIso: string;
+    },
+  ): void {
+    const nowIso = params.nowIso || new Date().toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO roles(role_id, display_name, active_l0_rev, config_json, created_at, updated_at)
+       VALUES (?, ?, 1, '{}', ?, ?)`,
+    ).run(params.roleId, params.roleId, nowIso, nowIso);
+
+    const ownerPersonId = params.ownerPersonId?.trim() || null;
+    if (ownerPersonId) {
+      const privacyHash = createHash('sha256').update(`person:${ownerPersonId}`).digest('hex');
+      db.prepare(
+        `INSERT OR IGNORE INTO persons(person_id, privacy_hash, canonical_name, profile_json, created_at, updated_at)
+         VALUES (?, ?, ?, '{}', ?, ?)`,
+      ).run(ownerPersonId, privacyHash, ownerPersonId, nowIso, nowIso);
+    }
+
+    const vis: VisibilityPolicy =
+      params.visibility ??
+      (params.audienceId.startsWith('isolated:') ? 'session_isolated' : 'private_only');
+    const audKind: AudienceRecord['kind'] =
+      params.audienceId.startsWith('isolated:') || vis === 'session_isolated'
+        ? 'session_isolated'
+        : vis === 'group_public'
+          ? 'group'
+          : vis === 'role_shared'
+            ? 'role_self'
+            : 'private';
+
+    db.prepare(
+      `INSERT OR IGNORE INTO audiences(
+        audience_id, role_id, kind, visibility_policy, default_person_id, external_scope, address_rules_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, NULL, '{}', ?)`,
+    ).run(params.audienceId, params.roleId, audKind, vis, ownerPersonId, nowIso);
+  }
+
+  ensureScopeEntities(params: {
+    readonly roleId: string;
+    readonly audienceId: string;
+    readonly visibility?: VisibilityPolicy;
+    readonly ownerPersonId?: string | null;
+    readonly nowIso?: string;
+  }): void {
+    this.transaction((db) => {
+      this.ensureScopeEntitiesInTx(db, {
+        ...params,
+        nowIso: params.nowIso ?? new Date().toISOString(),
+      });
+    });
+  }
+
   upsertRole(role: RoleSpec): void {
     this.connection.prepare(
       `INSERT INTO roles(role_id, display_name, active_l0_rev, config_json, created_at, updated_at)
@@ -627,6 +686,14 @@ export class CompanionStorage {
   insertMemory(input: InsertMemoryInput): string {
     const handle = `mem/${input.memId}`;
     this.transaction((db) => {
+      this.ensureScopeEntitiesInTx(db, {
+        roleId: input.roleId,
+        audienceId: input.audienceId,
+        visibility: input.visibility,
+        ownerPersonId: input.ownerPersonId ?? null,
+        nowIso: input.ingestedAt,
+      });
+
       const existing = db
         .prepare('SELECT mem_id FROM memories WHERE mem_id = ?')
         .get(input.memId) as { mem_id?: string } | undefined;
@@ -739,6 +806,14 @@ export class CompanionStorage {
         .digest('hex');
 
     this.transaction((db) => {
+      this.ensureScopeEntitiesInTx(db, {
+        roleId: input.roleId,
+        audienceId: input.audienceId,
+        visibility: input.visibility,
+        ownerPersonId: input.ownerPersonId ?? null,
+        nowIso: input.nowIso,
+      });
+
       const existing = db
         .prepare('SELECT mem_id FROM memories WHERE mem_id = ?')
         .get(memId) as { mem_id?: string } | undefined;

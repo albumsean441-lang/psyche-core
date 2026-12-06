@@ -239,8 +239,9 @@ export class EngineeringTicketManager {
   private collectBillionContextSnippets(ticket: EngineeringTicketRow): string[] {
     if (!ticket.attachBillionContext) return [];
     const strictPrivacy = this.getStrictPrivacy ? this.getStrictPrivacy() : true;
-    const visList: VisibilityPolicy[] = strictPrivacy
-      ? ['private_only', 'group_public', 'role_shared']
+    const isIsolatedAudience = ticket.audienceId.startsWith('isolated:');
+    const visList: VisibilityPolicy[] = isIsolatedAudience
+      ? ['session_isolated', 'private_only', 'group_public', 'role_shared']
       : ['private_only', 'group_public', 'role_shared'];
     const ph = visList.map(() => '?').join(',');
     const rows = (

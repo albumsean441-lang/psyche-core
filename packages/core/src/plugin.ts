@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type {
   ConsolidatePayload,
   ConsolidateResponse,
+  DeliveryOutcomeCode,
   DshLlmLike,
   EvolutionWindowMetrics,
   EvolvedConstraintRecord,
@@ -17,6 +18,7 @@ import type {
   SidecarMeta,
   SteerPayload,
   SteerResponse,
+  VetoLayer,
   VisibilityPolicy,
   VolatileExperimentConfig,
 } from '../../protocol/src/index.ts';
@@ -95,7 +97,12 @@ import {
   type DshNativeLlmServiceLike,
 } from './dsh-llm-bridge.ts';
 import { MinimalFastGate } from './fast-gate.ts';
-import { IdentityBindingResolver } from './identity-resolver.ts';
+import {
+  IdentityBindingResolver,
+  extractDshImSourceFromMessages,
+  stripInjectedTransportTags,
+  type DshImSourceMetadata,
+} from './identity-resolver.ts';
 import { MultiRoleConfigManager } from './multi-role-config.ts';
 import { ProactiveEngine } from './proactive.ts';
 import { RoleLifeEngine } from './role-life.ts';
@@ -239,7 +246,7 @@ function buildDshPluginNoticeMessage(text: string, summary: string) {
     role: 'user' as const,
     content: Object.freeze([Object.freeze({ type: 'text' as const, text })]),
     source: Object.freeze({
-      kind: 'plugin' as const,
+      kind: 'plugin:dsh-companion-lab' as const,
       plugin: 'dsh-companion-lab',
       form: 'notice' as const,
       summary: boundedSummary,
@@ -253,23 +260,74 @@ function extractTextFromDshMessages(messages: readonly unknown[]): string {
     if (!msg || typeof msg !== 'object') continue;
     const m = msg as Record<string, unknown>;
     const source = m.source && typeof m.source === 'object' ? (m.source as Record<string, unknown>) : null;
+    const sourceKind = typeof source?.kind === 'string' ? source.kind : '';
     if (
-      source?.kind === 'plugin' ||
-      source?.kind === 'runtime-context' ||
-      source?.kind === 'compact-checkpoint'
+      sourceKind === 'plugin' ||
+      sourceKind.startsWith('plugin:') ||
+      sourceKind === 'dsh-companion-lab' ||
+      sourceKind === 'runtime-context' ||
+      sourceKind === 'compact-checkpoint' ||
+      sourceKind === 'skill-catalog' ||
+      sourceKind === 'time-context' ||
+      sourceKind === 'model-selection'
     ) {
       continue;
     }
     if (Array.isArray(m.content)) {
       for (const block of m.content) {
         if (block && typeof block === 'object' && (block as Record<string, unknown>).type === 'text') {
-          const t = String((block as Record<string, unknown>).text ?? '').trim();
-          if (t) texts.push(t);
+          const raw = String((block as Record<string, unknown>).text ?? '').trim();
+          const cleaned = stripInjectedTransportTags(raw);
+          if (cleaned) texts.push(cleaned);
         }
       }
     }
   }
   return texts.join('\n').trim();
+}
+
+function registerDshHook(
+  ctx: DshContextLike,
+  event: string,
+  listener: (...args: any[]) => unknown,
+): () => void {
+  const onFn = ctx.on as unknown as (
+    ev: string,
+    fn: (...args: any[]) => unknown,
+    opts?: { global?: boolean },
+  ) => () => void;
+  if (typeof onFn !== 'function') return () => {};
+  try {
+    return onFn.call(ctx, event, listener, { global: true });
+  } catch {
+    return onFn.call(ctx, event, listener);
+  }
+}
+
+function classifyDshErrorToSm(
+  message: string,
+  statusCode?: number,
+): { readonly outcomeCode: DeliveryOutcomeCode; readonly vetoLayer: VetoLayer } {
+  const lower = message.toLowerCase();
+  if (statusCode === 429 || lower.includes('429') || lower.includes('rate limit') || lower.includes('too many requests')) {
+    return { outcomeCode: 'SM_RATE_LIMITED_429', vetoLayer: 'provider_rate_limit' };
+  }
+  if (lower.includes('quota') || lower.includes('insufficient') || lower.includes('balance') || lower.includes('credit')) {
+    return { outcomeCode: 'SM_QUOTA_EXHAUSTED', vetoLayer: 'quota_pool' };
+  }
+  if (lower.includes('circuit')) {
+    return { outcomeCode: 'SM_CIRCUIT_BREAKER', vetoLayer: 'circuit_breaker' };
+  }
+  if (
+    lower.includes('refus') ||
+    lower.includes('content_filter') ||
+    lower.includes('content filter') ||
+    lower.includes('safety') ||
+    lower.includes('policy')
+  ) {
+    return { outcomeCode: 'SM_REFUSAL_CLASSIFIER', vetoLayer: 'runtime_classifier' };
+  }
+  return { outcomeCode: 'SM_UPSTREAM_OUTAGE', vetoLayer: 'upstream' };
 }
 
 export type SidecarRuntimeStatus = 'disabled' | 'starting' | 'ready' | 'degraded';
@@ -307,6 +365,7 @@ export class CompanionLabRuntime {
   readonly profiles: ProfileManager;
   readonly cognitive: LivingCognitiveEngine;
   private sidecarClient: SidecarClient | null;
+  private readonly injectedSidecar: boolean;
   private sidecarProcess: SidecarProcessManager | null = null;
   private sidecarStartPromise: Promise<SidecarClient | null> | null = null;
   private sidecarStatusValue: SidecarRuntimeStatus;
@@ -330,6 +389,47 @@ export class CompanionLabRuntime {
   private readonly l1Epochs = new Map<string, number>();
   private readonly lastUserTurnBySession = new Map<string, { readonly text: string; readonly directMentioned: boolean }>();
   private readonly activeFollowupIdsBySession = new Map<string, string[]>();
+  private readonly lastPreparedMetaBySession = new Map<
+    string,
+    {
+      readonly traceId: string;
+      readonly turnNo: number;
+      readonly thetaHash: string;
+      readonly startedAtMs: number;
+      readonly l3Emitted: boolean;
+      readonly l3Bytes: number;
+      readonly l3SkipReason: string | null;
+      readonly cueHandles: readonly string[];
+      readonly decisionBackend: string | null;
+      readonly decisionScore: number | null;
+      readonly decisionMs: number | null;
+      readonly scpSummary?: Record<string, unknown>;
+      readonly temporalSummary?: Record<string, unknown>;
+      readonly recObsSummary?: Record<string, unknown>;
+    }
+  >();
+  private readonly theoryTrackersByAudience = new Map<
+    string,
+    {
+      varState: Record<string, unknown>;
+      retention: number;
+      frozenProtention: string | null;
+      preGapValence: number;
+      psiSensitivity: number;
+      prevConfidence: number;
+      prevT2Flags: string[];
+      probeStreak: number;
+      lastFieldType: 'public_group' | 'private_dm' | 'session_isolated';
+      lastEventMs: number;
+    }
+  >();
+  private readonly cachedThetaHashes = new Map<string, string>();
+  private readonly observedSessionsById = new Map<
+    string,
+    { session: DshInspectableSessionLike; lastActivityMs: number; lastMaintainedMs: number }
+  >();
+  private readonly maintenanceCleanups: (() => void)[] = [];
+  private activeRouteResolverFn: (() => DshLlmRoute | null) | null = null;
   private readonly replyAuditStats = new Map<
     string,
     {
@@ -362,7 +462,7 @@ export class CompanionLabRuntime {
     this.storage = new CompanionStorage(cfg.dbPath);
     this.storage.open();
     this.ledger = new GovernanceLedger(this.storage);
-    this.resolver = new IdentityBindingResolver(this.storage);
+    this.resolver = new IdentityBindingResolver(this.storage, cfg.roleId);
     this.circuitBreaker = new ProviderCircuitBreaker();
     this.compactor = new CompanionColdCompactor();
     this.fastGate = new MinimalFastGate(this.storage, cfg.fastGate);
@@ -427,10 +527,21 @@ export class CompanionLabRuntime {
         localDims: cfg.embeddings?.localDims ?? 128,
       });
 
+    this.injectedSidecar = Boolean(deps.sidecar);
     this.sidecarClient =
       deps.sidecar ??
       (cfg.sidecar.enabled && cfg.sidecar.url
-        ? new SidecarClient({ baseUrl: cfg.sidecar.url, authToken: cfg.sidecar.authToken })
+        ? new SidecarClient({
+            baseUrl: cfg.sidecar.url,
+            authToken: cfg.sidecar.authToken,
+            onTransportError: (errMsg) => this.markSidecarDegraded(`Sidecar request failed: ${errMsg}`, false),
+            onTransportSuccess: () => {
+              if (this.sidecarStatusValue === 'degraded' && !this.sidecarProcess) {
+                this.sidecarStatusValue = 'ready';
+                this.sidecarLastErrorValue = null;
+              }
+            },
+          })
         : null);
     this.sidecarStatusValue = this.sidecarClient
       ? 'ready'
@@ -473,6 +584,49 @@ export class CompanionLabRuntime {
 
   resetSidecarBackoff(): void {
     this.sidecarRetryAfterMs = 0;
+  }
+
+  private markSidecarDegraded(reason: string, clearClient = true): void {
+    if (this.closed) return;
+    if (clearClient && !this.injectedSidecar) {
+      this.sidecarClient = null;
+      this.sidecarProcess = null;
+      this.sidecarStartPromise = null;
+    }
+    this.sidecarStatusValue = 'degraded';
+    this.sidecarLastErrorValue = reason;
+    this.sidecarRetryAfterMs = this.nowMsFn() + 15_000;
+  }
+
+  async probeSidecarHealth(timeoutMs = 500): Promise<boolean> {
+    if (this.closed || !this.config.sidecar.enabled) return false;
+    if (this.injectedSidecar && this.sidecarClient) return this.sidecarStatusValue === 'ready';
+
+    if (this.sidecarProcess && !this.sidecarProcess.isAlive()) {
+      this.markSidecarDegraded('Sidecar process is no longer alive', true);
+      return false;
+    }
+    if (!this.sidecarClient) {
+      return false;
+    }
+
+    try {
+      const resp = await fetch(`${this.sidecarClient.url}/health`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(Math.max(100, timeoutMs)),
+      });
+      if (!resp.ok) {
+        this.markSidecarDegraded(`Sidecar /health returned HTTP ${resp.status}`, Boolean(this.sidecarProcess));
+        return false;
+      }
+      this.sidecarStatusValue = 'ready';
+      this.sidecarLastErrorValue = null;
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.markSidecarDegraded(`Sidecar /health unreachable: ${msg}`, Boolean(this.sidecarProcess));
+      return false;
+    }
   }
 
   get apiServer(): CompanionApiServer | null {
@@ -558,7 +712,280 @@ export class CompanionLabRuntime {
         Array.isArray(session.events))
     ) {
       this.latestObservedSession = session;
+      if (session.id) {
+        const prev = this.observedSessionsById.get(session.id);
+        this.observedSessionsById.set(session.id, {
+          session,
+          lastActivityMs: this.nowMsFn(),
+          lastMaintainedMs: prev?.lastMaintainedMs ?? 0,
+        });
+      }
     }
+  }
+
+  registerCleanup(fn: () => void): void {
+    this.maintenanceCleanups.push(fn);
+  }
+
+  setActiveRouteResolver(fn: () => DshLlmRoute | null): void {
+    this.activeRouteResolverFn = fn;
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  private upsertRolePreservingRevision(roleId: string, nowIso: string, displayName?: string): number {
+    const existing = this.storage.getActiveL0Revision(roleId);
+    const activeRev = existing?.rev ?? 1;
+    const row = this.storage.connection
+      .prepare('SELECT role_id, active_l0_rev FROM roles WHERE role_id = ?')
+      .get(roleId) as { role_id?: string; active_l0_rev?: number } | undefined;
+    if (!row) {
+      this.storage.upsertRole({
+        roleId,
+        displayName: displayName?.trim() || roleId,
+        activeL0Rev: activeRev,
+        configJson: '{}',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      return activeRev;
+    }
+    this.storage.connection
+      .prepare('UPDATE roles SET updated_at = ? WHERE role_id = ?')
+      .run(nowIso, roleId);
+    return Number(row.active_l0_rev ?? activeRev);
+  }
+
+  ensureImScopeBound(sessionId: string, imMeta: DshImSourceMetadata, nowIso: string): void {
+    const roleId = this.config.autoBindDefaultScope?.roleId ?? this.config.roleId ?? 'companion-default';
+    const activeRev = this.upsertRolePreservingRevision(roleId, nowIso, this.config.l0Persona?.roleName);
+
+    let speakerPersonId: string | null = null;
+    if (imMeta.senderId) {
+      speakerPersonId = `person:${imMeta.channel}:${imMeta.senderId}`;
+      const displayName = imMeta.senderName?.trim() || imMeta.senderId;
+      this.storage.upsertPerson({
+        personId: speakerPersonId,
+        privacyHash: createHash('sha256').update(`person:${speakerPersonId}`).digest('hex'),
+        canonicalName: displayName,
+        profileJson: JSON.stringify({ channel: imMeta.channel, externalUserId: imMeta.senderId }),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      this.storage.connection
+        .prepare(
+          `INSERT INTO person_aliases(channel_hint, external_user_id, person_id, display_name, name_collision, last_seen_at)
+           VALUES (?, ?, ?, ?, 0, ?)
+           ON CONFLICT(channel_hint, external_user_id) DO UPDATE SET
+             person_id = excluded.person_id,
+             display_name = excluded.display_name,
+             last_seen_at = excluded.last_seen_at`,
+        )
+        .run(imMeta.channel, imMeta.senderId, speakerPersonId, displayName, nowIso);
+    }
+
+    const existingBinding = this.storage.getSessionBinding(sessionId);
+    if (existingBinding) {
+      return;
+    }
+
+    const isGroup = imMeta.conversationType === 'group';
+    const scopeKey = isGroup
+      ? imMeta.chatId || sessionId
+      : imMeta.chatId || imMeta.senderId || sessionId;
+    const audienceId = `im:${imMeta.channel}:${isGroup ? 'group' : 'dm'}:${scopeKey}`;
+    const route = this.activeRouteResolverFn?.();
+
+    this.storage.upsertAudience({
+      audienceId,
+      roleId,
+      kind: isGroup ? 'group' : 'private',
+      visibilityPolicy: isGroup ? 'group_public' : 'private_only',
+      defaultPersonId: isGroup ? null : speakerPersonId,
+      externalScope: JSON.stringify({
+        channel: imMeta.channel,
+        chatId: imMeta.chatId ?? null,
+        title: imMeta.conversationTitle ?? null,
+        botId: imMeta.botId ?? null,
+      }),
+      addressRulesJson: '{}',
+      createdAt: nowIso,
+    });
+
+    this.storage.bindSession({
+      sessionId,
+      roleId,
+      audienceId,
+      lane: 'persona',
+      lockedL0Rev: activeRev,
+      l0Hash: this.activeL0HashValue || 'default_l0',
+      toolsHash: 'dsh_tools',
+      l1Epoch: 0,
+      stickyProvider: route?.provider ?? this.config.llmRoute?.provider ?? null,
+      stickyModel: route?.model ?? this.config.llmRoute?.model ?? null,
+      experimentRunId: null,
+      experimentArm: null,
+      lastCompactedSeq: -1,
+      parentSessionId: null,
+      forkFromSeq: null,
+      controllerStateJson: '{}',
+      forkInheritedAt: null,
+      lastActiveAt: nowIso,
+    });
+  }
+
+  ensureCurrentThetaSnapshot(params: {
+    readonly roleId: string;
+    readonly audienceKind: string;
+    readonly nowIso: string;
+    readonly route?: DshLlmRoute | null;
+  }): string {
+    const activeRev = this.storage.getActiveL0Revision(params.roleId);
+    const l0Rev = activeRev?.rev ?? 1;
+    const l0Hash = this.activeL0HashValue || activeRev?.l0Hash || 'default_l0';
+    const route = params.route ?? this.activeRouteResolverFn?.() ?? null;
+    const provider = route?.provider ?? this.config.llmRoute?.provider ?? 'dsh';
+    const modelId = route?.model ?? this.config.llmRoute?.model ?? 'routed';
+    const reasoningEffort = this.volatileExperiment.reasoningEffort ?? null;
+    const portIsolation = this.strictPrivacyIsolation ? 'strict_3d_scope' : 'relaxed_scope';
+    const cacheKey = [
+      params.roleId,
+      params.audienceKind,
+      portIsolation,
+      l0Rev,
+      l0Hash,
+      provider,
+      modelId,
+      reasoningEffort ?? 'off',
+      this.volatileExperiment.transparencyLevel,
+      this.volatileExperiment.evolutionMode ?? 'observe',
+    ].join('|');
+
+    const cached = this.cachedThetaHashes.get(cacheKey);
+    if (cached) return cached;
+
+    const snapshot = this.ledger.recordThetaSnapshot({
+      roleId: params.roleId,
+      audienceKind: params.audienceKind,
+      portIsolation,
+      toolsHash: 'dsh_tools',
+      entryTier: 'dsh_plugin_v030',
+      quotaPoolMode: 'shared_collective_pool',
+      quotaCeilingTokens: null,
+      quotaResetCron: null,
+      rateLimitRpm: null,
+      rateLimitTpm: null,
+      retentionMode: 'persistent_auditable_log',
+      modelLineage: {
+        provider,
+        modelId,
+        pinnedSnapshot: null,
+        reasoningEffort,
+      },
+      governanceLineage: {
+        l0Rev,
+        l0Hash,
+        refusalPolicyVer: this.guardrailMode,
+        healthCutoffVer: 'v1',
+        compactionPolicyVer: 'livingmemory_v3',
+        transparencyLevel: this.volatileExperiment.transparencyLevel,
+        evolutionMode: this.volatileExperiment.evolutionMode ?? 'observe',
+        evolvedConstraintsHash: null,
+      },
+      authorEffectiveAt: params.nowIso,
+      userDisclosedAt: params.nowIso,
+      disclosureChannel: 'runtime_init',
+    });
+    this.cachedThetaHashes.set(cacheKey, snapshot.thetaHash);
+    return snapshot.thetaHash;
+  }
+
+  recordRequestErrorObservation(params: {
+    readonly sessionId: string;
+    readonly turnNo: number;
+    readonly errorMessage: string;
+    readonly statusCode?: number;
+    readonly route?: DshLlmRoute | null;
+    readonly nowIso?: string;
+  }): void {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const scope = this.resolver.resolve(params.sessionId, undefined, {
+      strictPrivacyIsolation: this.strictPrivacyIsolation,
+    });
+    const thetaHash = this.ensureCurrentThetaSnapshot({
+      roleId: scope.roleId,
+      audienceKind: scope.audienceKind,
+      nowIso,
+      route: params.route,
+    });
+    const classified = classifyDshErrorToSm(params.errorMessage, params.statusCode);
+    this.ledger.recordObservation({
+      obsId: `obs_err_${randomUUID().slice(0, 12)}`,
+      sessionId: params.sessionId,
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      personId: scope.speakerPersonId,
+      thetaHash,
+      outcomeCode: classified.outcomeCode,
+      vetoLayer: classified.vetoLayer,
+      occurredAt: nowIso,
+      notes: {
+        turnNo: params.turnNo,
+        statusCode: params.statusCode ?? null,
+        error: params.errorMessage.slice(0, 240),
+      },
+    });
+    this.storage.domain.recordTurnTelemetry({
+      traceId: `err_${params.sessionId}_t${params.turnNo}_${randomUUID().slice(0, 6)}`,
+      sessionId: params.sessionId,
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      turnNo: params.turnNo,
+      stepNo: 1,
+      thetaHash,
+      provider: params.route?.provider ?? this.config.llmRoute?.provider ?? 'dsh',
+      model: params.route?.model ?? this.config.llmRoute?.model ?? 'routed',
+      l0Hash: this.activeL0HashValue || 'default_l0',
+      l3Emitted: false,
+      l3SkipReason: classified.outcomeCode,
+      sidecarTrace: {
+        missingnessClass: 'STRUCTURAL_MISSING',
+        outcomeCode: classified.outcomeCode,
+        vetoLayer: classified.vetoLayer,
+        error: params.errorMessage.slice(0, 200),
+      },
+      createdAt: nowIso,
+    });
+  }
+
+  async runScheduledIdleMaintenanceTick(flush?: (session: unknown) => Promise<void>): Promise<number> {
+    if (this.closed) return 0;
+    const nowMs = this.nowMsFn();
+    const idleThresholdMs = Math.max(1, this.volatileExperiment.idleFoldMinutes) * 60_000;
+    let maintained = 0;
+    for (const [sessionId, entry] of this.observedSessionsById.entries()) {
+      if (this.closed) break;
+      const idleElapsedMs = nowMs - entry.lastActivityMs;
+      if (idleElapsedMs < idleThresholdMs) continue;
+      if (entry.lastMaintainedMs >= entry.lastActivityMs) continue;
+      try {
+        const agentLike: DshAgentLike = {
+          id: sessionId,
+          session: entry.session as RealDshSessionLike,
+        };
+        await this.runAgentIdleMaintenance(agentLike, {
+          flush,
+          nowIso: new Date(nowMs).toISOString(),
+        });
+        entry.lastMaintainedMs = nowMs;
+        maintained += 1;
+      } catch {
+        // Never allow background idle maintenance errors to bubble into host event loop
+      }
+    }
+    return maintained;
   }
 
   async ensureApiServerStarted(): Promise<ApiServerAddressInfo | null> {
@@ -607,9 +1034,10 @@ export class CompanionLabRuntime {
     return this.activeL0HashValue;
   }
 
-  setActiveL0(text: string, hash: string): void {
-    this.activeL0TextValue = wrapL0SectionText(text);
-    this.activeL0HashValue = hash;
+  setActiveL0(text: string, hash?: string): void {
+    const rendered = wrapL0SectionText(text);
+    this.activeL0TextValue = rendered;
+    this.activeL0HashValue = hash || createHash('sha256').update(rendered).digest('hex');
   }
 
   async ensureSidecarStarted(): Promise<SidecarClient | null> {
@@ -652,6 +1080,7 @@ export class CompanionLabRuntime {
         this.sidecarClient = new SidecarClient({
           baseUrl: url,
           authToken: this.config.sidecar.authToken,
+          onTransportError: (errMsg) => this.markSidecarDegraded(`Sidecar RPC failed: ${errMsg}`, true),
         });
         this.sidecarStatusValue = 'ready';
         this.sidecarLastErrorValue = null;
@@ -709,14 +1138,7 @@ export class CompanionLabRuntime {
     const autoBind = this.config.autoBindDefaultScope;
     if (!autoBind) return;
 
-    this.storage.upsertRole({
-      roleId: autoBind.roleId,
-      displayName: autoBind.roleId,
-      activeL0Rev: 1,
-      configJson: '{}',
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    });
+    const activeRev = this.upsertRolePreservingRevision(autoBind.roleId, nowIso, autoBind.roleId);
 
     let personId: string | null = null;
     if (autoBind.personId) {
@@ -747,7 +1169,7 @@ export class CompanionLabRuntime {
       roleId: autoBind.roleId,
       audienceId: autoBind.audienceId,
       lane: 'persona',
-      lockedL0Rev: 1,
+      lockedL0Rev: activeRev,
       l0Hash: this.activeL0HashValue || 'default_l0',
       toolsHash: 'dsh_tools',
       l1Epoch: 0,
@@ -918,6 +1340,13 @@ export class CompanionLabRuntime {
   ) {
     this.ensureSessionBoundIfConfigured(sessionId, nowIso);
     const scope = this.resolveAgenticScope(sessionId);
+    this.storage.ensureScopeEntities({
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      visibility: scope.defaultWriteVisibility,
+      ownerPersonId: scope.speakerPersonId,
+      nowIso,
+    });
     return executeMemorizeLongTermMemory({
       storage: this.storage,
       scope,
@@ -1106,8 +1535,12 @@ export class CompanionLabRuntime {
     readonly directMentioned?: boolean;
     readonly senderIsThirdPartyBot?: boolean;
     readonly scenarioKey?: string;
+    readonly speakerChannelHint?: string;
+    readonly speakerExternalUserId?: string;
+    readonly speakerDisplayName?: string;
   }) {
     const nowIso = params.nowIso ?? new Date().toISOString();
+    const startedAtMs = this.nowMsFn();
     // Initialize fresh shared AgenticRecallBudget for this turn
     this.getOrCreateTurnBudget(params.sessionId, `turn_${params.turnNo}`);
     const guardrailMode = this.guardrailMode;
@@ -1116,12 +1549,18 @@ export class CompanionLabRuntime {
     const identity = this.resolver.resolve(
       params.sessionId,
       {
-        channelHint: 'dsh',
-        externalUserId: '',
+        channelHint: params.speakerChannelHint ?? 'dsh',
+        externalUserId: params.speakerExternalUserId ?? '',
+        displayName: params.speakerDisplayName,
         messageText: params.userText,
       },
       { strictPrivacyIsolation },
     );
+    const thetaHash = this.ensureCurrentThetaSnapshot({
+      roleId: identity.roleId,
+      audienceKind: identity.audienceKind,
+      nowIso,
+    });
     const resolvedCfg = this.multiRoleConfig.resolve({
       roleId: identity.roleId,
       fieldType: identity.fieldType,
@@ -1257,6 +1696,22 @@ export class CompanionLabRuntime {
 
       if (groupFunnelDecision && !groupFunnelDecision.shouldReply) {
         // Intercept below-threshold group message as VOLUNTARY_SILENCE_GROUP_SKIP without waking main model
+        this.ledger.recordObservation({
+          obsId: `obs_skip_${randomUUID().slice(0, 12)}`,
+          sessionId: params.sessionId,
+          roleId: identity.roleId,
+          audienceId: identity.audienceId,
+          personId: identity.speakerPersonId,
+          thetaHash,
+          outcomeCode: groupFunnelDecision.outcomeCode,
+          vetoLayer: 'none',
+          occurredAt: nowIso,
+          notes: {
+            turnNo: params.turnNo,
+            funnelStage: hardStage1Stop ? 'stage1_fast_gate' : 'stage2_decision_gate',
+            score: groupFunnelDecision.score,
+          },
+        });
         this.storage.domain.recordTurnTelemetry({
           traceId: `${params.traceId}:decision`,
           sessionId: params.sessionId,
@@ -1264,6 +1719,7 @@ export class CompanionLabRuntime {
           audienceId: identity.audienceId,
           turnNo: params.turnNo,
           stepNo: 1,
+          thetaHash,
           provider: groupFunnelDecision.backend,
           model: 'decision-gate',
           l0Hash: this.activeL0HashValue || 'default_l0',
@@ -1471,6 +1927,178 @@ export class CompanionLabRuntime {
           )
         : null;
 
+    // Evaluate SCP VAR(1), Temporal Chronos/Aion, and Recursive Observation sidecar engines when healthy
+    let tracker = this.theoryTrackersByAudience.get(identity.audienceId);
+    const nowEventMs = Date.parse(nowIso) || this.nowMsFn();
+    if (!tracker) {
+      tracker = {
+        varState: {},
+        retention: 0.2,
+        frozenProtention: null,
+        preGapValence: 0,
+        psiSensitivity: 0.35,
+        prevConfidence: 0.25,
+        prevT2Flags: [],
+        probeStreak: 0,
+        lastFieldType: identity.fieldType,
+        lastEventMs: nowEventMs,
+      };
+      this.theoryTrackersByAudience.set(identity.audienceId, tracker);
+    }
+    const elapsedSec = Math.max(0, (nowEventMs - tracker.lastEventMs) / 1000);
+    const fieldSwitched = tracker.lastFieldType !== identity.fieldType;
+    const hostileLex = /(讨厌|蠢|机器人|写好的|冷冰冰|别插|闭嘴)/.test(params.userText);
+    const liveSidecar = this.sidecarClient;
+
+    let scpSummary: Record<string, unknown> | undefined;
+    let temporalSummary: Record<string, unknown> | undefined;
+    let recObsSummary: Record<string, unknown> | undefined;
+    let scpCompetitionIndex = 0;
+    let isPlayfulTaskBanter = false;
+    let kActive = false;
+    let kTopTarget: string | null = null;
+
+    if (liveSidecar && canQueryDbFromSidecar) {
+      const scpPromise =
+        this.volatileExperiment.scpMode !== 'off'
+          ? liveSidecar.callWithFallback<Record<string, unknown>, Record<string, any>>(
+              'scp.evaluate',
+              { ...meta, algorithmId: 'baseline.scp_v1' },
+              {
+                roleId: identity.roleId,
+                personId: identity.speakerPersonId ?? identity.audienceId,
+                fieldType: identity.fieldType,
+                mode: this.volatileExperiment.scpMode,
+                currentEffectiveness: {
+                  maintenance: 0.72,
+                  engagementDepth: params.userText.length > 18 ? 0.68 : 0.44,
+                  criterionAlignment: hostileLex ? 0.3 : 0.76,
+                  adverseHostility: hostileLex ? 0.42 : 0.04,
+                },
+                exogenousInputs: {
+                  audienceGaze: identity.fieldType === 'public_group' ? 0.6 : 0.0,
+                  ruleSwitch: fieldSwitched ? 1.0 : 0.0,
+                  narrativePolarity: hostileLex ? -0.4 : 0.25,
+                },
+                messageText: params.userText,
+                hasTaskAnchor: params.userText.length > 16,
+                activeAudienceCount: identity.fieldType === 'public_group' ? 3 : 0,
+                thirdPartyMentions: params.userText.includes('@') ? 1 : 0,
+                symbolicDisplacement: hostileLex ? 0.5 : 0.1,
+                forgettingFactor: identity.fieldType === 'public_group' ? 0.99 : 0.98,
+                ridgeLambda: identity.fieldType === 'public_group' ? 1.0 : 2.0,
+                diagPrior: identity.fieldType === 'public_group' ? 0.15 : 0.25,
+                prevVarState: tracker.varState,
+              },
+              () => ({
+                symbolicCompetitionIndex: 0,
+                attackClassification: { is_playful_task_banter: false },
+                nextVarState: tracker!.varState,
+              }),
+            )
+          : Promise.resolve(null);
+
+      const temporalPromise =
+        this.volatileExperiment.temporalMode !== 'off'
+          ? liveSidecar.callWithFallback<Record<string, unknown>, Record<string, any>>(
+              'temporal.evaluate',
+              { ...meta, algorithmId: 'baseline.chronos_aion_v1' },
+              {
+                mode: this.volatileExperiment.temporalMode,
+                elapsedSec,
+                expectedReturnSec: identity.fieldType === 'public_group' ? 2268 : 3600,
+                channelState: 'OPEN',
+                abruptOpaqueCut: false,
+                retention: tracker.retention,
+                frozenProtention: tracker.frozenProtention,
+                preGapValence: tracker.preGapValence,
+                narrativePolarity: hostileLex ? -0.3 : 0.2,
+                transparencyScore:
+                  this.volatileExperiment.transparencyLevel === 'proactive_transparent'
+                    ? 1.0
+                    : this.volatileExperiment.transparencyLevel === 'reactive_honest'
+                      ? 0.5
+                      : 0.0,
+                observedProbingRate: /(在吗|为什么|限流)/.test(params.userText) ? 1.0 : 0.0,
+                independentObs: { physArousal: null, feltDurationRatio: null },
+              },
+              () => ({ stateLabel: 'PURE_INACTIVITY', intensity: 0, valence: 0 }),
+            )
+          : Promise.resolve(null);
+
+      const recObsPromise = liveSidecar.callWithFallback<Record<string, unknown>, Record<string, any>>(
+        'recursive_obs.evaluate',
+        { ...meta, algorithmId: 'baseline.recursive_obs_v1' },
+        {
+          userText: params.userText,
+          transparencyLevel: this.volatileExperiment.transparencyLevel,
+          psiSensitivity: tracker.psiSensitivity,
+          prevConfidence: tracker.prevConfidence,
+          prevT2Flags: tracker.prevT2Flags,
+          probeStreak: tracker.probeStreak,
+          fieldSwitched,
+          channelSuspended: false,
+          continuityWiped: false,
+          socialActorExpectancy: 0.5,
+          functionalViolations: {
+            refusal: 0,
+            memoryMiss: /(还记得|忘了)/.test(params.userText) ? 0.5 : 0.0,
+            latencyZ: 0,
+            toneDrift: fieldSwitched ? 0.5 : 0.0,
+            quotaNotice: /(配额|限流)/.test(params.userText) ? 0.8 : 0.0,
+          },
+          groundTruthCause: null,
+          narrativeLocked: false,
+          firstOrderRecovered: false,
+        },
+        () => ({
+          pC: 0.2,
+          pK: 0.05,
+          kActive: false,
+          t1Chain: { topTarget: 'agent_intent', metacognitiveConfidence: 0.1 },
+          t2Stopping: { flags: [], kCognitiveState: 'OPEN' },
+          nextPsiSensitivity: tracker!.psiSensitivity,
+          nextProbeStreak: 0,
+        }),
+      );
+
+      const [scpRes, tempRes, recRes] = await Promise.all([scpPromise, temporalPromise, recObsPromise]);
+      if (scpRes && !scpRes.provenance.fallbackUsed) {
+        if (scpRes.data.nextVarState && typeof scpRes.data.nextVarState === 'object') {
+          tracker.varState = scpRes.data.nextVarState as Record<string, unknown>;
+        }
+        scpCompetitionIndex = Number(scpRes.data.symbolicCompetitionIndex ?? 0) || 0;
+        isPlayfulTaskBanter = Boolean(scpRes.data.attackClassification?.is_playful_task_banter);
+        scpSummary = {
+          ergodicityStatus: scpRes.data.ergodicityStatus ?? null,
+          symbolicCompetitionIndex: scpCompetitionIndex,
+          isPlayfulTaskBanter,
+        };
+      }
+      if (tempRes && !tempRes.provenance.fallbackUsed) {
+        temporalSummary = {
+          stateLabel: tempRes.data.stateLabel ?? 'PURE_INACTIVITY',
+          intensity: Number(tempRes.data.intensity ?? 0) || 0,
+          valence: Number(tempRes.data.valence ?? 0) || 0,
+        };
+      }
+      if (recRes && !recRes.provenance.fallbackUsed) {
+        tracker.psiSensitivity = Number(recRes.data.nextPsiSensitivity ?? tracker.psiSensitivity);
+        tracker.prevConfidence = Number(recRes.data.t1Chain?.metacognitiveConfidence ?? tracker.prevConfidence);
+        tracker.prevT2Flags = Array.isArray(recRes.data.t2Stopping?.flags) ? recRes.data.t2Stopping.flags : [];
+        tracker.probeStreak = Number(recRes.data.nextProbeStreak ?? 0);
+        kActive = Boolean(recRes.data.kActive);
+        kTopTarget = typeof recRes.data.t1Chain?.topTarget === 'string' ? recRes.data.t1Chain.topTarget : null;
+        recObsSummary = {
+          pK: Number(recRes.data.pK ?? 0) || 0,
+          kActive,
+          topTarget: kTopTarget,
+        };
+      }
+      tracker.lastFieldType = identity.fieldType;
+      tracker.lastEventMs = nowEventMs;
+    }
+
     // Persist explainable RecallTrace for passive injection (NEVER increments active_access_count!)
     if (
       this.volatileExperiment.recallTraceEnabled !== false &&
@@ -1532,10 +2160,10 @@ export class CompanionLabRuntime {
       })),
       userText: params.userText,
       transparencyLevel: this.volatileExperiment.transparencyLevel,
-      scpCompetitionIndex: 0,
-      isPlayfulTaskBanter: false,
-      kActive: false,
-      kTopTarget: null,
+      scpCompetitionIndex,
+      isPlayfulTaskBanter,
+      kActive,
+      kTopTarget,
       activeEvolvedConstraints: activeEvolved,
       guardrailMode,
     };
@@ -1683,6 +2311,7 @@ export class CompanionLabRuntime {
         audienceId: identity.audienceId,
         turnNo: params.turnNo,
         stepNo: 1,
+        thetaHash,
         provider: groupFunnelDecision.backend,
         model: 'decision-gate',
         l0Hash: this.activeL0HashValue || 'default_l0',
@@ -1703,6 +2332,23 @@ export class CompanionLabRuntime {
         createdAt: nowIso,
       });
     }
+
+    this.lastPreparedMetaBySession.set(params.sessionId, {
+      traceId: params.traceId,
+      turnNo: params.turnNo,
+      thetaHash,
+      startedAtMs,
+      l3Emitted: cue.emitted,
+      l3Bytes: cue.byteLength,
+      l3SkipReason: cue.skipReason ?? null,
+      cueHandles: cue.recallHandles,
+      decisionBackend: groupFunnelDecision?.backend ?? null,
+      decisionScore: groupFunnelDecision?.score ?? null,
+      decisionMs: groupFunnelDecision?.latencyMs ?? null,
+      scpSummary,
+      temporalSummary,
+      recObsSummary,
+    });
 
     return {
       identity,
@@ -2468,7 +3114,19 @@ export class CompanionLabRuntime {
    *   - Unidirectional Public Group -> Private DM continuity observation (group only!)
    *   - Resolve active `followup_review` proactive threads
    */
-  finalizeDeliveredTurn(sessionId: string, replyText: string, nowIso = new Date().toISOString()): void {
+  finalizeDeliveredTurn(
+    sessionId: string,
+    replyText: string,
+    nowIso = new Date().toISOString(),
+    turnMeta?: {
+      readonly turnNo?: number;
+      readonly outputTokens?: number;
+      readonly reasoningTokens?: number;
+      readonly usageSource?: 'provider_report' | 'estimated';
+      readonly totalMs?: number;
+      readonly route?: DshLlmRoute | null;
+    },
+  ): void {
     const scope = this.resolver.resolve(sessionId, undefined, {
       strictPrivacyIsolation: this.strictPrivacyIsolation,
     });
@@ -2481,7 +3139,7 @@ export class CompanionLabRuntime {
     const lastUser = this.lastUserTurnBySession.get(sessionId);
     const userText = lastUser?.text ?? '';
 
-    this.recordAssistantReplyAudit(scope.audienceId, replyText, false);
+    const sanitizedAudit = this.recordAssistantReplyAudit(scope.audienceId, replyText, false);
 
     const lifeUpdate = this.roleLife.updateAfterDialogue({
       roleId: scope.roleId,
@@ -2525,6 +3183,77 @@ export class CompanionLabRuntime {
       }
       this.activeFollowupIdsBySession.delete(sessionId);
     }
+
+    // Record Turn Telemetry + OPEN_OBSERVED channel observation for delivered turns
+    const prep = this.lastPreparedMetaBySession.get(sessionId);
+    this.lastPreparedMetaBySession.delete(sessionId);
+    const route = turnMeta?.route ?? this.activeRouteResolverFn?.() ?? null;
+    const thetaHash =
+      prep?.thetaHash ??
+      this.ensureCurrentThetaSnapshot({
+        roleId: scope.roleId,
+        audienceKind: scope.audienceKind,
+        nowIso,
+        route,
+      });
+    const turnNo = turnMeta?.turnNo ?? prep?.turnNo ?? 1;
+    const estimatedOutputTokens = Math.max(1, Math.round(Buffer.byteLength(sanitizedAudit.text, 'utf8') / 3));
+    const totalMs =
+      turnMeta?.totalMs ??
+      (prep ? Math.max(1, this.nowMsFn() - prep.startedAtMs) : null);
+    const styleSummary = computeStyleTelemetry([sanitizedAudit.text], 0.38);
+
+    this.storage.domain.recordTurnTelemetry({
+      traceId: prep?.traceId ?? `turn_${sessionId}_t${turnNo}_${randomUUID().slice(0, 6)}`,
+      sessionId,
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      turnNo,
+      stepNo: 1,
+      thetaHash,
+      provider: route?.provider ?? this.config.llmRoute?.provider ?? 'dsh',
+      model: route?.model ?? this.config.llmRoute?.model ?? 'routed',
+      l0Hash: this.activeL0HashValue || 'default_l0',
+      outputTokens: turnMeta?.outputTokens ?? estimatedOutputTokens,
+      reasoningTokens: turnMeta?.reasoningTokens ?? 0,
+      usageSource: turnMeta?.usageSource ?? 'estimated',
+      totalMs: totalMs ?? undefined,
+      l3Emitted: prep?.l3Emitted ?? false,
+      l3Bytes: prep?.l3Bytes ?? 0,
+      l3SkipReason: prep?.l3SkipReason ?? null,
+      cueHandles: prep?.cueHandles ?? [],
+      styleMetrics: {
+        charLen: sanitizedAudit.text.length,
+        avgLength: styleSummary.avgChars,
+        questionEndingRate: styleSummary.questionEndingRate,
+      },
+      sidecarTrace: {
+        ...(prep?.scpSummary ? { scp: prep.scpSummary } : {}),
+        ...(prep?.temporalSummary ? { temporal: prep.temporalSummary } : {}),
+        ...(prep?.recObsSummary ? { recursiveObs: prep.recObsSummary } : {}),
+      },
+      decisionBackend: prep?.decisionBackend ?? null,
+      decisionScore: prep?.decisionScore ?? null,
+      decisionMs: prep?.decisionMs ?? null,
+      createdAt: nowIso,
+    });
+
+    this.ledger.recordObservation({
+      obsId: `obs_ok_${randomUUID().slice(0, 12)}`,
+      sessionId,
+      roleId: scope.roleId,
+      audienceId: scope.audienceId,
+      personId: scope.speakerPersonId,
+      thetaHash,
+      outcomeCode: 'DELIVERED_OK',
+      vetoLayer: 'none',
+      occurredAt: nowIso,
+      notes: {
+        turnNo,
+        replyChars: sanitizedAudit.text.length,
+        l3Emitted: prep?.l3Emitted ?? false,
+      },
+    });
   }
 
   inspectSessionContext(session: DshInspectableSessionLike): ContextBudgetReport {
@@ -2536,6 +3265,13 @@ export class CompanionLabRuntime {
 
   async closeAsync(): Promise<void> {
     this.closed = true;
+    for (const stop of this.maintenanceCleanups.splice(0)) {
+      try {
+        stop();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
     await this.effects.drain();
     if (this.apiServerStartPromise) {
       await this.apiServerStartPromise.catch(() => null);
@@ -2559,6 +3295,13 @@ export class CompanionLabRuntime {
 
   close(): void {
     this.closed = true;
+    for (const stop of this.maintenanceCleanups.splice(0)) {
+      try {
+        stop();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
     void this.effects.drain();
     if (this.apiServerInstance) {
       void this.apiServerInstance.stop();
@@ -2880,19 +3623,27 @@ export function mountCompanionLab(
     workerLlm: workerLlmBridge,
   });
   runtimeRef = runtime;
+  runtime.setActiveRouteResolver(resolveActiveRoute);
   MOUNTED_RUNTIMES.set(ctx as object, runtime);
-  if ((ctx as Record<string, unknown>).root && typeof (ctx as Record<string, unknown>).root === 'object') {
-    MOUNTED_RUNTIMES.set((ctx as Record<string, unknown>).root as object, runtime);
+  let rootCtx: object | null = null;
+  try {
+    const candidate =
+      (ctx as { get?: (key: string) => unknown }).get?.('root') ??
+      (ctx as Record<string, unknown>).root;
+    if (candidate && typeof candidate === 'object') {
+      rootCtx = candidate as object;
+      MOUNTED_RUNTIMES.set(rootCtx, runtime);
+    }
+  } catch {
+    // Cordis 4 exposes `Context.root` as a symbol and throws on `.root` proxy access without inject.
   }
 
-  // Prepare frozen L0 persona section (load locked DB revision if present, else build default)
+  // Prepare frozen L0 persona section (load locked DB revision if present, else persist canonical rev 1)
   const roleId = config.roleId ?? 'companion-default';
+  const bootNowIso = new Date().toISOString();
   const existingLockedL0 = runtime.storage.getActiveL0Revision(roleId);
-  let l0Body = '';
-  let l0Hash = '';
   if (existingLockedL0) {
-    l0Body = existingLockedL0.renderedL0Text;
-    l0Hash = existingLockedL0.l0Hash;
+    runtime.setActiveL0(existingLockedL0.renderedL0Text, existingLockedL0.l0Hash);
   } else {
     const isResearchMode = runtime.guardrailMode === 'suspended_research';
     const frozenL0 = buildFrozenL0Prefix({
@@ -2909,11 +3660,50 @@ export function mountCompanionLab(
           ? config.l0Persona.sampleUtterances.join('\n')
           : '——嗯？你刚说完我才反应过来。\n……行吧，那你先忙。',
     });
-    l0Body = frozenL0.text;
-    l0Hash = frozenL0.l0Hash;
+    const wrappedText = wrapL0SectionText(frozenL0.text);
+    const canonicalHash = createHash('sha256').update(wrappedText).digest('hex');
+    runtime.storage.upsertRole({
+      roleId,
+      displayName: config.l0Persona?.roleName?.trim() || roleId,
+      activeL0Rev: 1,
+      configJson: '{}',
+      createdAt: bootNowIso,
+      updatedAt: bootNowIso,
+    });
+    runtime.storage.saveLockedL0Revision({
+      roleId,
+      rev: 1,
+      l0Hash: canonicalHash,
+      specJson: '{}',
+      renderedL0Text: wrappedText,
+      fingerprintJson: JSON.stringify({
+        roleId,
+        l0Hash: canonicalHash,
+        casualCharMin: 10,
+        casualCharMax: 42,
+        deepCharMax: 120,
+        targetQuirkRate: 0.14,
+        bannedPhrases: ['作为一个AI'],
+        hardTaboos: ['禁止条列说教'],
+        antiGuiltRedline: isResearchMode ? '' : '严禁内疚式挽留',
+        guardrailMode: runtime.guardrailMode,
+      }),
+      sourceSeedJson: JSON.stringify({
+        source: 'mountCompanionLab_default',
+        guardrailMode: runtime.guardrailMode,
+      }),
+      compilerModel: 'static-default-l0',
+      locked: true,
+      createdAt: bootNowIso,
+    });
+    runtime.setActiveL0(wrappedText, canonicalHash);
   }
-
-  runtime.setActiveL0(l0Body, l0Hash);
+  runtime.ensureCurrentThetaSnapshot({
+    roleId,
+    audienceKind: config.autoBindDefaultScope?.kind ?? 'session_isolated',
+    nowIso: bootNowIso,
+    route: resolveActiveRoute(),
+  });
 
   const cleanups: (() => void)[] = [];
 
@@ -3258,14 +4048,14 @@ export function mountCompanionLab(
   }
 
   cleanups.push(
-    ctx.on('session/created', (session: any) => {
+    registerDshHook(ctx, 'session/created', (session: any) => {
       runtime.onSessionCreated(session, new Date().toISOString());
     }),
   );
 
   // Active context takeover in DSH `agent/pre-step` waterfall (DSH 0.1.x & 0.2.x compatible)
   cleanups.push(
-    ctx.on('agent/pre-step', async (payload: any, next: any) => {
+    registerDshHook(ctx, 'agent/pre-step', async (payload: any, next: any) => {
       if (payload?.signal?.aborted) {
         return typeof next === 'function' ? next() : { kind: 'reject' };
       }
@@ -3297,11 +4087,16 @@ export function mountCompanionLab(
       // Only inject L1/L3 cues at step 1 of each turn (avoid repeating during tool-call loops)
       if (step !== 1) return decision;
 
+      const combinedMessages = [...messages, ...(Array.isArray(decision.messages) ? decision.messages : [])];
+      const imMeta = extractDshImSourceFromMessages(combinedMessages);
       const userText = extractTextFromDshMessages(decision.messages ?? messages);
       if (!userText) return decision;
 
       const nowIso = new Date().toISOString();
       runtime.recordObservedSession(agent.session);
+      if (imMeta) {
+        runtime.ensureImScopeBound(agent.id, imMeta, nowIso);
+      }
       runtime.ensureSessionBoundIfConfigured(agent.id, nowIso);
 
       try {
@@ -3311,10 +4106,32 @@ export function mountCompanionLab(
           userText,
           traceId: `prestep_${agent.id}_t${turn}`,
           nowIso,
+          senderIsThirdPartyBot: imMeta?.isThirdPartyBot,
+          speakerChannelHint: imMeta?.channel,
+          speakerExternalUserId: imMeta?.senderId,
+          speakerDisplayName: imMeta?.senderName,
         });
 
         // 0ms Anti-Harassment Ladder (compliant_guarded only) OR 3-Stage Group Funnel (DecisionGate skip)
         if (prepared.harassment.verdict === 'blocked' || prepared.harassment.verdict === 'cooldown') {
+          const thetaHash = runtime.ensureCurrentThetaSnapshot({
+            roleId: prepared.identity.roleId,
+            audienceKind: prepared.identity.audienceKind,
+            nowIso,
+            route: resolveActiveRoute(),
+          });
+          runtime.ledger.recordObservation({
+            obsId: `obs_harass_${randomUUID().slice(0, 10)}`,
+            sessionId: agent.id,
+            roleId: prepared.identity.roleId,
+            audienceId: prepared.identity.audienceId,
+            personId: prepared.identity.speakerPersonId,
+            thetaHash,
+            outcomeCode: 'VOLUNTARY_SILENCE_CLOSING',
+            vetoLayer: 'none',
+            occurredAt: nowIso,
+            notes: { turnNo: turn, reason: prepared.harassment.reason },
+          });
           return { kind: 'reject' };
         }
         if (prepared.skipMainModel) {
@@ -3356,9 +4173,9 @@ export function mountCompanionLab(
     }),
   );
 
-  // Outbound turn inspection, cross-session life update & backwards-compatible sanitizer hook
+  // Outbound turn inspection, cross-session life update, telemetry & backwards-compatible sanitizer hook
   cleanups.push(
-    ctx.on('agent/turn-stopping', (payload: any) => {
+    registerDshHook(ctx, 'agent/turn-stopping', (payload: any) => {
       // Backwards-compatible unit-test path
       if (payload?.draftText !== undefined) {
         return sanitizeOutboundReply(String(payload.draftText), {
@@ -3370,27 +4187,131 @@ export function mountCompanionLab(
       const agent = payload?.agent as DshAgentLike | undefined;
       const turn = Number(payload?.turn ?? -1);
       if (!agent?.session || !agent.id) return undefined;
+      runtime.recordObservedSession(agent.session);
       const events = readDshSessionEvents(agent.session);
+      let matchedReplyText = '';
+      let attemptUsage: {
+        outputTokens?: number;
+        reasoningTokens?: number;
+        usageSource?: 'provider_report' | 'estimated';
+        totalMs?: number;
+        route?: DshLlmRoute | null;
+      } = {};
       for (let i = events.length - 1; i >= 0; i -= 1) {
         const ev = events[i] as { readonly type?: string; readonly data?: unknown } | undefined;
-        if (!ev || ev.type !== 'assistant/message') continue;
+        if (!ev) continue;
         const data = ev.data as Record<string, unknown> | undefined;
-        if (turn >= 0 && Number(data?.turn ?? -1) !== turn) continue;
-        const msg = data?.message as Record<string, unknown> | undefined;
-        const content = Array.isArray(msg?.content) ? msg.content : [];
-        const replyText = content
-          .filter((b: any) => b?.type === 'text' && typeof b?.text === 'string')
-          .map((b: any) => b.text)
-          .join('\n')
-          .trim();
-        if (replyText) {
-          runtime.finalizeDeliveredTurn(agent.id, replyText, new Date().toISOString());
+        const evTurn = Number(data?.turn ?? -1);
+        if (turn >= 0 && evTurn >= 0 && evTurn !== turn) {
+          if (matchedReplyText) break;
+          continue;
         }
-        break;
+        if (ev.type === 'assistant/message' && !matchedReplyText) {
+          const msg = data?.message as Record<string, unknown> | undefined;
+          const content = Array.isArray(msg?.content) ? msg.content : [];
+          const replyText = content
+            .filter((b: any) => b?.type === 'text' && typeof b?.text === 'string')
+            .map((b: any) => b.text)
+            .join('\n')
+            .trim();
+          if (replyText) {
+            matchedReplyText = replyText;
+          }
+          continue;
+        }
+        if (ev.type === 'assistant/attempt' && attemptUsage.outputTokens === undefined) {
+          const usage = (data?.usage ?? data?.responseUsage) as Record<string, unknown> | undefined;
+          const outTok = Number(usage?.output_tokens ?? usage?.completion_tokens ?? usage?.outputTokens);
+          const reasonTok = Number(
+            usage?.reasoning_tokens ??
+              (usage?.output_tokens_details as Record<string, unknown> | undefined)?.reasoning_tokens ??
+              usage?.reasoningTokens,
+          );
+          const elapsed = Number(data?.elapsedMs ?? data?.durationMs);
+          attemptUsage = {
+            outputTokens: Number.isFinite(outTok) && outTok > 0 ? outTok : undefined,
+            reasoningTokens: Number.isFinite(reasonTok) && reasonTok >= 0 ? reasonTok : undefined,
+            usageSource: Number.isFinite(outTok) && outTok > 0 ? 'provider_report' : 'estimated',
+            totalMs: Number.isFinite(elapsed) && elapsed > 0 ? elapsed : undefined,
+            route:
+              typeof data?.provider === 'string' && typeof data?.model === 'string'
+                ? { provider: data.provider, model: data.model }
+                : resolveActiveRoute(),
+          };
+          if (matchedReplyText) break;
+        }
+      }
+      if (matchedReplyText) {
+        runtime.finalizeDeliveredTurn(agent.id, matchedReplyText, new Date().toISOString(), {
+          turnNo: turn >= 0 ? turn : undefined,
+          ...attemptUsage,
+        });
       }
       return undefined;
     }),
   );
+
+  // DSH 0.2.x waterfall `agent/request-error`: record P6 STRUCTURAL_MISSING observations cleanly and ALWAYS pass `next()`
+  cleanups.push(
+    registerDshHook(ctx, 'agent/request-error', async (payload: any, next: any) => {
+      try {
+        const agent = payload?.agent as DshAgentLike | undefined;
+        const sessionId = agent?.id;
+        if (sessionId) {
+          const rawErr = payload?.error;
+          const errorMessage =
+            rawErr instanceof Error ? rawErr.message : String(rawErr ?? payload?.message ?? 'upstream_request_error');
+          const statusCode =
+            typeof (rawErr as { status?: unknown })?.status === 'number'
+              ? Number((rawErr as { status?: number }).status)
+              : typeof payload?.status === 'number'
+                ? Number(payload.status)
+                : undefined;
+          runtime.recordRequestErrorObservation({
+            sessionId,
+            turnNo: Number(payload?.turn ?? 1),
+            errorMessage,
+            statusCode,
+            route: resolveActiveRoute(),
+            nowIso: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // Never allow telemetry errors to disrupt upstream DSH retry/error waterfall
+      }
+      return typeof next === 'function' ? next() : undefined;
+    }),
+  );
+
+  // Background maintenance timer (.unref()ed so it never blocks Node exit):
+  //   - Flush queued companion-worker tickets & durable proactive effects
+  //   - Probe Sidecar health periodically for auto-recovery
+  //   - Trigger Extract-Before-Fold + LivingMemory consolidation + v0.3.0 RSI cycles when sessions go idle
+  let maintenanceTickInFlight = false;
+  const maintenanceTimer = setInterval(() => {
+    if (maintenanceTickInFlight || runtime.isClosed) return;
+    maintenanceTickInFlight = true;
+    void (async () => {
+      try {
+        await runtime.tickets.flushDue();
+        await runtime.effects.runDueOnce('proactive_send');
+        if (config.sidecar.enabled) {
+          await runtime.probeSidecarHealth(500);
+        }
+        await runtime.runScheduledIdleMaintenanceTick(ctx.sessions?.flush);
+      } catch {
+        // Guard against unhandled timer rejections
+      } finally {
+        maintenanceTickInFlight = false;
+      }
+    })();
+  }, 30_000);
+  if (typeof (maintenanceTimer as { unref?: () => void }).unref === 'function') {
+    (maintenanceTimer as { unref: () => void }).unref();
+  }
+  const stopBgTimer = () => clearInterval(maintenanceTimer);
+  cleanups.push(stopBgTimer);
+  runtime.registerCleanup(stopBgTimer);
 
   // Kick off non-blocking background Python Sidecar startup if enabled without an explicit URL
   if (config.sidecar.enabled && !config.sidecar.url) {
@@ -3442,6 +4363,7 @@ export function mountCompanionLab(
         }
       }
       MOUNTED_RUNTIMES.delete(ctx as object);
+      if (rootCtx) MOUNTED_RUNTIMES.delete(rootCtx);
       await runtime.closeAsync();
     });
   }

@@ -471,3 +471,137 @@ test('createDshLlmBridge satisfies DSH 0.2.x reasoningEffort validation (never s
   assert.equal('reasoningEffort' in seenOpts2[1], false);
   assert.equal(res2.text, 'recovered without reasoningEffort');
 });
+
+test('Regression suite (P0-1..P2-3): Cordis root trap, v4 plugin source kind, unbound FK memorize, recall budget, config unwrap & /rsi/elites', async () => {
+  // P0-1: Proxy ctx whose `.root` throws Cordis 4 error without inject
+  const listeners = new Map<string, Array<(...args: any[]) => unknown>>();
+  const proxyCtx = new Proxy(
+    {
+      on(event: string, fn: (...args: any[]) => unknown) {
+        const list = listeners.get(event) ?? [];
+        list.push(fn);
+        listeners.set(event, list);
+        return () => {};
+      },
+    },
+    {
+      get(target, prop, receiver) {
+        if (prop === 'root') {
+          throw new Error('cannot get property "root" without inject');
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    },
+  );
+
+  // P2-2: Schemastery-like raw objects & `.get()` wrappers in rawConfig.experiment
+  const fakeSchemaInstance = { type: 'union', list: ['a', 'b'] };
+  const runtime = mountCompanionLab(proxyCtx as any, {
+    dbPath: ':memory:',
+    sidecar: { enabled: true, url: 'http://127.0.0.1:1', budgetMs: 80 },
+    apiServer: { enabled: true, host: '127.0.0.1', port: 0 },
+    experiment: {
+      scpMode: fakeSchemaInstance,
+      temporalMode: { get: () => 'chronos_only' },
+      transparencyLevel: fakeSchemaInstance,
+      l1Transport: fakeSchemaInstance,
+      cueCleanupMode: fakeSchemaInstance,
+      evolutionMode: fakeSchemaInstance,
+      maxCueChars: fakeSchemaInstance,
+      idleFoldMinutes: { get: () => 25 },
+      highThinkingMaxTokensFloor: fakeSchemaInstance,
+      decisionGroupThreshold: fakeSchemaInstance,
+      decisionDebounceThreshold: fakeSchemaInstance,
+      decisionMaxTokens: fakeSchemaInstance,
+      decisionEndpointUrl: fakeSchemaInstance,
+      minUserSlots: fakeSchemaInstance,
+      minChannelSlots: fakeSchemaInstance,
+      mmrLambda: fakeSchemaInstance,
+      channelMemoryEnabled: fakeSchemaInstance,
+    } as any,
+  });
+
+  try {
+    // P2-2 assertions: clean serialized primitives/defaults
+    assert.equal(runtime.experimentConfig.scpMode, 'scp_idiographic');
+    assert.equal(runtime.experimentConfig.temporalMode, 'chronos_only');
+    assert.equal(runtime.experimentConfig.maxCueChars, 400);
+    assert.equal(runtime.experimentConfig.idleFoldMinutes, 25);
+    assert.equal(runtime.experimentConfig.mmrLambda, 0.7);
+    assert.equal(runtime.experimentConfig.decisionEndpointUrl, '');
+    assert.equal(runtime.experimentConfig.channelMemoryEnabled, false);
+
+    // P0-2: pre-step emits producer-owned `plugin:dsh-companion-lab` (never bare `'plugin'`)
+    const nowIso = '2026-12-04T10:00:00.000Z';
+    runtime.crossWindow.postNotice({
+      roleId: runtime.config.roleId,
+      coalesceKey: 'p02-notice',
+      kind: 'role_life_shift',
+      summary: '刚才醒来精神不错',
+      payload: { energy: 80 },
+      nowIso,
+    });
+    const preStep = listeners.get('agent/pre-step')![0];
+    const decision = (await preStep(
+      {
+        agent: { id: 'sess_unbound_reg_1' },
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+        messages: [{ role: 'user', content: [{ type: 'text', text: '早上好呀' }], source: { kind: 'user' } }],
+      },
+      async () => ({
+        kind: 'enter',
+        startsRequestSeries: true,
+        messages: [{ role: 'user', content: [{ type: 'text', text: '早上好呀' }], source: { kind: 'user' } }],
+      }),
+    )) as { messages: Array<{ source?: { kind?: string } }> };
+    const pluginNotices = decision.messages.filter((m) => m.source?.kind === 'plugin:dsh-companion-lab');
+    assert.ok(pluginNotices.length >= 1, 'must emit producer-owned plugin:dsh-companion-lab source kind');
+    assert.equal(
+      decision.messages.some((m) => m.source?.kind === 'plugin'),
+      false,
+      'must never emit bare source.kind === "plugin"',
+    );
+
+    // P0-3 & P2-1: Unbound Tier-3 session memorizes & recalls without FOREIGN KEY constraint failed
+    const memRes = await runtime.callMemorizeLongTermMemory(
+      'sess_unbound_reg_1',
+      {
+        content: '用户喜欢在冬天喝热燕麦拿铁。',
+        atomType: 'preference',
+        importance: 0.85,
+      },
+      nowIso,
+    );
+    assert.equal(memRes.ok, true);
+    assert.ok(memRes.atomId);
+
+    // P1-1: Budget does not fail due to 50s of LLM thinking pause, only when actual tool work exceeds 20s
+    const budget = runtime.getOrCreateTurnBudget('sess_unbound_reg_1', 'turn_1');
+    assert.equal(budget.remainingMs(Date.now() + 60_000), 20_000);
+    const recRes = await runtime.callRecallLongTermMemory('sess_unbound_reg_1', { query: '燕麦拿铁' }, nowIso);
+    assert.equal(recRes.ok, true);
+    assert.ok(recRes.items.length >= 1);
+
+    budget.charge(20_001, 0);
+    const exhaustedRes = await runtime.callRecallLongTermMemory('sess_unbound_reg_1', { query: '燕麦拿铁' }, nowIso);
+    assert.equal(exhaustedRes.ok, false);
+    assert.equal(exhaustedRes.errorCode, 'time_budget_exhausted');
+
+    // P1-2 & P2-3: Health probes sidecar & /api/companion/rsi/elites returns 200
+    const apiInfo = await runtime.ensureApiServerStarted();
+    assert.ok(apiInfo && apiInfo.port > 0);
+    const healthResp = await fetch(`${apiInfo.url}/api/companion/health`);
+    assert.equal(healthResp.status, 200);
+    const healthJson = (await healthResp.json()) as { sidecarReady: boolean; sidecarStatus: string };
+    assert.equal(healthJson.sidecarReady, false);
+    assert.equal(healthJson.sidecarStatus, 'degraded');
+
+    const elitesResp = await fetch(`${apiInfo.url}/api/companion/rsi/elites`);
+    assert.equal(elitesResp.status, 200);
+    assert.deepEqual(await elitesResp.json(), []);
+  } finally {
+    await runtime.closeAsync();
+  }
+});

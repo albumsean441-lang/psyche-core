@@ -537,6 +537,50 @@ export function App() {
         </div>
       )}
 
+      {/* P3-1: Explicit Demo Mock Data Warning Banner so mock state is never mistaken for live SQLite */}
+      {dataset.sourceKind === 'mock' && (
+        <div
+          role="status"
+          style={{
+            borderBottom: '1px solid var(--accent-red)',
+            background: 'var(--accent-red-tint)',
+            padding: '10px 20px',
+          }}
+        >
+          <div
+            style={{
+              maxWidth: 1600,
+              margin: '0 auto',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span className="tag tag-red">DEMO MOCK DATA</span>
+              <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                当前页面展示的是前端静态演示数据集（非真实 SQLite 运行态）。连接本地 API 或拖入 runs/*.jsonl 可切换为真实观测数据。
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={syncing}
+                onClick={() => void syncFromLiveApi(false)}
+              >
+                {syncing ? 'CONNECTING…' : 'SYNC LIVE API'}
+              </button>
+              <button type="button" className="btn" onClick={() => setShowConnBar(true)}>
+                CONFIGURE API
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Active Stage */}
       <main className="main-stage">
         {activeView === 'context' && <ContextGovernanceView dataset={dataset} />}

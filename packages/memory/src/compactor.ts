@@ -72,7 +72,7 @@ export interface RealDshSessionLike {
       readonly role: 'user';
       readonly content: readonly { readonly type: 'text'; readonly text: string }[];
       readonly source: {
-        readonly kind: 'plugin';
+        readonly kind: 'plugin' | 'plugin:dsh-companion-lab' | string;
         readonly plugin: string;
         readonly form: 'notice';
         readonly summary: string;
@@ -175,8 +175,17 @@ function classifyDshEventSource(
   const source = data.source as Record<string, unknown> | undefined;
   if (!source) return 'user';
   if (source.kind === 'compact-checkpoint') return 'compact-checkpoint';
-  if (source.kind === 'plugin' || source.kind === 'dsh-companion-lab') {
-    if (source.kind === 'dsh-companion-lab' || source.plugin === 'dsh-companion-lab') {
+  if (
+    source.kind === 'plugin' ||
+    source.kind === 'plugin:dsh-companion-lab' ||
+    (typeof source.kind === 'string' && source.kind.startsWith('plugin:')) ||
+    source.kind === 'dsh-companion-lab'
+  ) {
+    if (
+      source.kind === 'plugin:dsh-companion-lab' ||
+      source.kind === 'dsh-companion-lab' ||
+      source.plugin === 'dsh-companion-lab'
+    ) {
       if (text.startsWith('<cue')) return 'companion-cue';
       if (text.startsWith('<state-shift')) return 'companion-state-shift';
       if (text.startsWith('[Episode digest') || text === '[expired turn cue]') {
@@ -263,7 +272,7 @@ export function adaptDshSessionForCompactor(dshSession: RealDshSessionLike): Dsh
         role: 'user' as const,
         content: Object.freeze(data.content.map((c) => Object.freeze({ type: 'text' as const, text: c.text }))),
         source: Object.freeze({
-          kind: 'plugin' as const,
+          kind: 'plugin:dsh-companion-lab' as const,
           plugin: 'dsh-companion-lab',
           form: 'notice' as const,
           summary,

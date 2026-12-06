@@ -401,7 +401,7 @@ describe('LivingMemory Hybrid Embeddings, Chain-of-Recall Graph & Real DSH Compa
       // Verify exact DSH native 3-key surfaceOp (`op`, `start`, `end`) + plugin notice source
       assert.deepEqual(appendedIntents[0].op, { op: 'replace', start: 0, end: 3 });
       assert.deepEqual(appendedIntents[0].sourceEventSeqs, [0, 1, 2, 3]);
-      assert.equal((appendedIntents[0].source as { kind: string }).kind, 'plugin');
+      assert.equal((appendedIntents[0].source as { kind: string }).kind, 'plugin:dsh-companion-lab');
       // Expired cue at seq 4 replaced by seq 8
       assert.deepEqual(appendedIntents[1].op, { op: 'replace', start: 4, end: 4 });
       // Active surface now has [7 (digest), 8 (expired cue), 5, 6]
