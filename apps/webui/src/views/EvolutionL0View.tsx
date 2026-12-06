@@ -868,7 +868,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
             <h2 className="section-title">七状态前沿 RSI 状态机 · MAP-Elites 档案库 · 三阶认知蒸馏</h2>
           </div>
           <span className="tag tag-cobalt">
-            SM={dataset.cognitive?.stateMachines?.length ?? 0} · ELITES={dataset.cognitive?.summary?.elitesCount ?? dataset.cognitive?.elites?.length ?? 0} · SKILLS={dataset.cognitive?.summary?.skillsCount ?? dataset.cognitive?.skills?.length ?? 0}
+            SM={dataset.cognitive?.stateMachines?.length ?? 0} · ELITES={dataset.cognitive?.summary?.activeElitesCount ?? dataset.cognitive?.elites?.length ?? 0} · SKILLS={dataset.cognitive?.summary?.skillsCount ?? dataset.cognitive?.skills?.length ?? 0}
           </span>
         </div>
 
@@ -877,7 +877,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
             <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
               <div className="label-micro">RSI MACHINES</div>
               <div className="sub-figure" style={{ marginTop: 6 }}>
-                {dataset.cognitive?.summary?.stateMachinesCount ?? dataset.cognitive?.stateMachines?.length ?? 0}
+                {dataset.cognitive?.summary?.stateMachineCount ?? dataset.cognitive?.stateMachines?.length ?? 0}
               </div>
             </div>
             <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
@@ -889,7 +889,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
             <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
               <div className="label-micro">MAP-ELITES</div>
               <div className="sub-figure" style={{ marginTop: 6 }}>
-                {dataset.cognitive?.summary?.elitesCount ?? dataset.cognitive?.elites?.length ?? 0}
+                {dataset.cognitive?.summary?.activeElitesCount ?? dataset.cognitive?.elites?.length ?? 0}
               </div>
             </div>
             <div className="col-2" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>

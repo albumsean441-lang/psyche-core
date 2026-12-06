@@ -263,12 +263,17 @@ export class CompanionConsoleClient {
         snaGraph: SnaFieldGraph;
         tickets: readonly EngineeringTicketRecord[];
         cognitiveSummary?: {
-          stateMachinesCount: number;
-          activeCanariesCount: number;
-          elitesCount: number;
+          stateMachineCount: number;
+          quarantinedCount: number;
+          states: readonly { state: string }[];
+          activeElitesCount: number;
+          totalElitesCount: number;
           userModelsCount: number;
+          verifiedUserModelsCount: number;
           crystalsCount: number;
+          verifiedCrystalsCount: number;
           skillsCount: number;
+          verifiedSkillsCount: number;
         };
         config: {
           roleId: string;
@@ -450,7 +455,12 @@ export class CompanionConsoleClient {
         experimentConfig: mergedExp,
         modelRoutes: mergeRoutesFromEffective(data.config.effective?.routing),
         cognitive: {
-          summary: data.cognitiveSummary,
+          summary: data.cognitiveSummary
+            ? {
+                ...data.cognitiveSummary,
+                activeCanariesCount: (rsiStateRes?.stateMachines ?? []).filter((m) => m.state === 'CANARY_AB').length,
+              }
+            : undefined,
           stateMachines: rsiStateRes?.stateMachines ?? [],
           elites: elitesRes ?? [],
           userModels: userModelsRes ?? [],

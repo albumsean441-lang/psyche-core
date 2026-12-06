@@ -834,12 +834,17 @@ export interface WebUiRouteTable {
 
 export interface LivingCognitiveDataset {
   readonly summary?: {
-    readonly stateMachinesCount: number;
-    readonly activeCanariesCount: number;
-    readonly elitesCount: number;
+    readonly stateMachineCount: number;
+    readonly quarantinedCount?: number;
+    readonly activeCanariesCount?: number;
+    readonly activeElitesCount: number;
+    readonly totalElitesCount?: number;
     readonly userModelsCount: number;
+    readonly verifiedUserModelsCount?: number;
     readonly crystalsCount: number;
+    readonly verifiedCrystalsCount?: number;
     readonly skillsCount: number;
+    readonly verifiedSkillsCount?: number;
   };
   readonly stateMachines: readonly {
     readonly smId: string;
