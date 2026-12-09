@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DecisionGate } from '../src/decision-gate.ts';
 import { createDefaultEmbeddingProvider, resolveEmbeddingProtocol } from '../../memory/src/embeddings.ts';
-import { CompanionLabRuntime } from '../src/plugin.ts';
+import { CompanionLabRuntime, parseProviderModelRef } from '../src/plugin.ts';
 import { resolveCompanionLabConfig } from '../src/config.ts';
 
 test('DecisionGate direct protocols (openai_chat, ollama, laya, jev) bypass DSH llm and support DSH fallback', async () => {
@@ -300,5 +300,155 @@ test('CompanionLabRuntime hot-reloads new decision & embedding protocols via syn
   assert.equal(dec.backend, 'http_classifier');
   assert.equal(dec.httpProtocol, 'jev');
   assert.equal(dec.fallbackToDshOnError, false);
+  runtime.close();
+});
+
+test('parseProviderModelRef handles provider/model slash values without losing DSH fallback route', () => {
+  assert.deepEqual(parseProviderModelRef('opencode-go/hy4-flash', ''), {
+    provider: 'opencode-go',
+    model: 'hy4-flash',
+  });
+  assert.deepEqual(parseProviderModelRef('opencode-go/hy4-flash', 'laya-v1', true), {
+    provider: 'opencode-go',
+    model: 'hy4-flash',
+  });
+  assert.deepEqual(parseProviderModelRef('opencode-go', 'hy4-flash'), {
+    provider: 'opencode-go',
+    model: 'hy4-flash',
+  });
+  assert.equal(parseProviderModelRef('opencode-go', ''), null);
+});
+
+test('prepareTurnCue passes httpProtocol & fallbackToDshOnError, detects HTML SPA responses in health diagnostics, and backfills vectors on idle', async () => {
+  let seenProtocol: string | null = null;
+  let returnHtml = true;
+  let dshCalled = 0;
+
+  const runtime = new CompanionLabRuntime(
+    resolveCompanionLabConfig({
+      dbPath: ':memory:',
+      sidecar: { enabled: false },
+      embeddings: {
+        protocol: 'openai',
+        baseUrl: 'https://emb.example.com/v1',
+        model: 'BAAI/bge-m3',
+        localDims: 64,
+      },
+      decision: {
+        enabled: true,
+        backend: 'http_classifier',
+        httpProtocol: 'laya',
+        fallbackToDshOnError: false,
+        endpointUrl: 'https://ai.example.com/laya',
+        groupReplyThreshold: 0.6,
+      },
+    }),
+    {
+      decisionLlm: {
+        async complete() {
+          dshCalled += 1;
+          return { text: '{"score":0.9,"reason":"dsh"}' };
+        },
+      },
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/laya')) {
+          const body = init?.body ? JSON.parse(String(init.body)) : {};
+          seenProtocol = body.protocol ?? null;
+          if (returnHtml) {
+            return new Response('<!doctype html><html><title>New API</title></html>', {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            });
+          }
+          return new Response(JSON.stringify({ reply_probability: 0.85, reason: 'laya_ok' }), { status: 200 });
+        }
+        if (u.includes('/embeddings')) {
+          const body = init?.body ? JSON.parse(String(init.body)) : {};
+          const inputs = Array.isArray(body.input) ? body.input : [];
+          return new Response(
+            JSON.stringify({
+              data: inputs.map((_: unknown, idx: number) => ({ index: idx, embedding: [0.5, 0.25, 0.75, 0.1] })),
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch,
+    },
+  );
+
+  // 1. Bind group session via ensureImScopeBound and insert historical memory indexed only with old local-ngram-hash-128
+  runtime.ensureImScopeBound(
+    'im:group:g1',
+    { channel: 'im', conversationType: 'group', chatId: 'g1', senderId: 'u1' },
+    '2026-12-09T10:00:00Z',
+  );
+  runtime.storage.insertMemory({
+    memId: 'mem_legacy_1',
+    roleId: 'companion-default',
+    audienceId: 'im:im:group:g1',
+    visibility: 'group_public',
+    kind: 'semantic_fact',
+    epistemicKind: 'reality',
+    title: '群友喜欢猫',
+    content: '周末常讨论猫猫',
+    firstPersonCue: '群友喜欢猫',
+    checksum: 'legacy_checksum_1',
+    ingestedAt: '2026-12-09T10:00:00Z',
+    sourceKind: 'chat',
+  });
+  runtime.storage.upsertMemoryVecChunk({
+    memId: 'mem_legacy_1',
+    chunkSeq: 0,
+    chunkText: '群友喜欢猫\n周末常讨论猫猫',
+    modelId: 'local-ngram-hash-128',
+    embedding: new Float32Array(128),
+    contentHash: 'legacy_hash',
+  });
+
+  // 2. prepareTurnCue on public_group: must pass httpProtocol='laya' & fallbackToDshOnError=false,
+  //    detect HTML SPA page, NOT call DSH llm (since fallbackToDshOnError=false), and surface health hint
+  const cue1 = await runtime.prepareTurnCue({
+    sessionId: 'im:group:g1',
+    turnNo: 1,
+    userText: '有人吗？这个怎么弄？',
+    directMentioned: false,
+    speakerChannelHint: 'im',
+    speakerExternalUserId: 'u1',
+    nowIso: '2026-12-09T11:00:00Z',
+  });
+  assert.equal(seenProtocol, 'laya');
+  assert.equal(dshCalled, 0);
+  assert.equal(cue1.groupFunnelDecision?.fallbackUsed, true);
+  assert.ok(runtime.getDegradationHints().some((h) => h.code === 'decision_endpoint_error'));
+
+  // 3. Once Laya endpoint returns valid JSON, hint clears
+  returnHtml = false;
+  const cue2 = await runtime.prepareTurnCue({
+    sessionId: 'im:group:g1',
+    turnNo: 2,
+    userText: '有人吗？这个怎么弄？',
+    directMentioned: false,
+    speakerChannelHint: 'im',
+    speakerExternalUserId: 'u1',
+    nowIso: '2026-12-09T11:01:00Z',
+  });
+  assert.equal(cue2.groupFunnelDecision?.backend, 'http_classifier');
+  assert.equal(cue2.groupFunnelDecision?.score, 0.85);
+  assert.equal(runtime.getDegradationHints().some((h) => h.code === 'decision_endpoint_error'), false);
+
+  // 4. Idle maintenance backfills historical memory into openai:BAAI/bge-m3 chunks
+  await runtime.runIdleMaintenance({
+    sessionId: 'im:group:g1',
+    roleId: 'companion-default',
+    audienceId: 'im:im:group:g1',
+    fieldType: 'public_group',
+    recentMessages: [],
+    nowIso: '2026-12-09T11:05:00Z',
+    traceId: 'idle_backfill_test',
+  });
+  const missingAfter = runtime.storage.living.listMemoriesMissingEmbeddingModel('openai:BAAI/bge-m3', 10);
+  assert.equal(missingAfter.length, 0);
   runtime.close();
 });

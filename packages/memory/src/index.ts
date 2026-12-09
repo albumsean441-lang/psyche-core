@@ -31,13 +31,17 @@ export {
 } from './extractor.ts';
 export {
   LocalHashEmbeddingProvider,
+  MultiProtocolEmbeddingProvider,
   OpenAiCompatibleEmbeddingProvider,
   computeLocalHashEmbedding,
   createDefaultEmbeddingProvider,
   embeddingContentHash,
+  resolveEmbeddingProtocol,
   type EmbeddingBatchResult,
+  type EmbeddingProtocol,
   type EmbeddingProvider,
   type OpenAiEmbeddingConfig,
+  type RemoteEmbeddingConfig,
 } from './embeddings.ts';
 export {
   LIST_PROFILE_SECTIONS,

@@ -782,6 +782,31 @@ export class LivingMemoryStore {
     return { changed, previous: prevFp };
   }
 
+  listMemoriesMissingEmbeddingModel(
+    modelId: string,
+    limit = 24,
+  ): Array<{ readonly memId: string; readonly title: string; readonly content: string }> {
+    const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT m.mem_id, m.title, m.content
+         FROM memories m
+         WHERE m.status IN ('active', 'pending_confirm')
+           AND NOT EXISTS (
+             SELECT 1 FROM memories_vec_chunks vc
+             WHERE vc.mem_id = m.mem_id AND vc.model_id = ?
+           )
+         ORDER BY COALESCE(m.last_hit_at, m.ingested_at) DESC
+         LIMIT ?`,
+      )
+      .all(modelId, safeLimit) as Array<{ mem_id: string; title: string; content: string }>;
+    return rows.map((r) => ({
+      memId: String(r.mem_id),
+      title: String(r.title ?? ''),
+      content: String(r.content ?? ''),
+    }));
+  }
+
   // ---- Explainable Recall Traces ----
 
   recordRecallTrace(input: {

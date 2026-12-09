@@ -371,6 +371,8 @@ const DECISION_PATHS: ReadonlyArray<readonly string[]> = [
   ['decision', 'backend'],
   ['decision', 'httpProtocol'],
   ['decision', 'fallbackToDshOnError'],
+  ['decision', 'dshProvider'],
+  ['decision', 'dshModel'],
   ['decision', 'provider'],
   ['decision', 'model'],
   ['decision', 'groupReplyThreshold'],
@@ -534,7 +536,17 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
     if (sep <= 0) return;
     const provider = encoded.slice(0, sep);
     const model = encoded.slice(sep + 2);
-    setDraft((prev) => setNested(setNested(prev, [targetPrefix, 'provider'], provider), [targetPrefix, 'model'], model));
+    if (targetPrefix === 'decision') {
+      setDraft((prev) => {
+        let next = setNested(setNested(prev, ['decision', 'dshProvider'], provider), ['decision', 'dshModel'], model);
+        if ((getNested(prev, ['decision', 'backend'], 'dsh_llm') ?? 'dsh_llm') === 'dsh_llm') {
+          next = setNested(setNested(next, ['decision', 'provider'], provider), ['decision', 'model'], model);
+        }
+        return next;
+      });
+    } else {
+      setDraft((prev) => setNested(setNested(prev, [targetPrefix, 'provider'], provider), [targetPrefix, 'model'], model));
+    }
     setDirty(true);
     setStatusMsg(null);
   };
@@ -691,8 +703,16 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
 
   const renderModelQuickPick = (targetPrefix: 'llmRoute' | 'decision', label: string) => {
     if (catalogChoices.length === 0) return null;
-    const curProvider = String(getNested(draft, [targetPrefix, 'provider'], '') ?? '');
-    const curModel = String(getNested(draft, [targetPrefix, 'model'], '') ?? '');
+    const curProvider = String(
+      (targetPrefix === 'decision'
+        ? getNested(draft, ['decision', 'dshProvider'], '') || getNested(draft, ['decision', 'provider'], '')
+        : getNested(draft, [targetPrefix, 'provider'], '')) ?? '',
+    );
+    const curModel = String(
+      (targetPrefix === 'decision'
+        ? getNested(draft, ['decision', 'dshModel'], '') || getNested(draft, ['decision', 'model'], '')
+        : getNested(draft, [targetPrefix, 'model'], '')) ?? '',
+    );
     const curEncoded = curProvider && curModel ? `${curProvider}::${curModel}` : '';
     const hasCur = catalogChoices.some((c) => `${c.provider}::${c.model}` === curEncoded);
     return h('div', { className: 'dcl-field dcl-field-full' },
@@ -894,8 +914,9 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
               h('div', { className: 'dcl-card-desc' }, zh ? '仅走 DSH 轻量路径或回退 DSH 时使用此处 Provider；阈值对所有模式生效' : 'DSH route fallback & scoring thresholds'),
             ),
             h('div', { className: 'dcl-grid' },
-              renderModelQuickPick('decision', zh ? 'DSH 回退路由快捷填充 (当 backend=dsh_llm 或触发回退时使用)' : 'DSH Fallback Route Quick-Pick'),
-              renderTextField({ label: zh ? 'DSH 回退 Provider' : 'DSH Fallback Provider', path: ['decision', 'provider'], placeholder: zh ? '留空跟随主对话/多角色路由' : 'blank = follow main route' }),
+              renderModelQuickPick('decision', zh ? 'DSH 回退路由快捷填充 (不会覆盖上方直连模型的 Model 名称)' : 'DSH Fallback Route Quick-Pick'),
+              renderTextField({ label: zh ? 'DSH 回退 Provider' : 'DSH Fallback Provider', path: ['decision', 'dshProvider'], placeholder: zh ? '例如 opencode-go（留空跟随主对话/旧字段）' : 'e.g. opencode-go' }),
+              renderTextField({ label: zh ? 'DSH 回退 Model' : 'DSH Fallback Model', path: ['decision', 'dshModel'], placeholder: zh ? '例如 hy4-flash / deepseek-chat' : 'e.g. hy4-flash' }),
               renderNumField({ label: zh ? '群聊插话意愿阈值 (0~1)' : 'Group Reply Threshold (0..1)', path: ['decision', 'groupReplyThreshold'], min: 0, max: 1, step: 0.05, hint: zh ? '越低越容易主动插话' : 'Lower = more frequent interjections' }),
               renderNumField({ label: zh ? '防抖语义完整度阈值 (0~1)' : 'Debounce Completeness Threshold', path: ['decision', 'debounceCompleteThreshold'], min: 0, max: 1, step: 0.05 }),
               renderNumField({ label: zh ? '决策最大 Output Tokens' : 'Decision Max Tokens', path: ['decision', 'maxTokens'], min: 32, max: 128, step: 4 }),

@@ -32,6 +32,8 @@ export interface DecisionGateConfig {
   readonly backend: DecisionBackendKind;
   readonly httpProtocol?: DecisionHttpProtocol;
   readonly fallbackToDshOnError?: boolean;
+  readonly dshProvider?: string;
+  readonly dshModel?: string;
   readonly provider?: string;
   readonly model?: string;
   readonly groupReplyThreshold: number;
@@ -405,6 +407,8 @@ export class DecisionGate {
   private readonly getSidecar?: () => SidecarClient | null;
   private readonly fetchImpl: typeof fetch;
   private readonly getDefaultConfig?: () => Partial<DecisionGateConfig>;
+  private readonly onBackendError?: (info: { readonly backend: DecisionBackendKind; readonly error: string }) => void;
+  private readonly onBackendSuccess?: (backend: DecisionBackendKind) => void;
 
   constructor(
     opts: {
@@ -412,12 +416,42 @@ export class DecisionGate {
       readonly getSidecar?: () => SidecarClient | null;
       readonly fetchImpl?: typeof fetch;
       readonly getDefaultConfig?: () => Partial<DecisionGateConfig>;
+      readonly onBackendError?: (info: { readonly backend: DecisionBackendKind; readonly error: string }) => void;
+      readonly onBackendSuccess?: (backend: DecisionBackendKind) => void;
     } = {},
   ) {
     this.resolveDecisionLlm = opts.resolveDecisionLlm;
     this.getSidecar = opts.getSidecar;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.getDefaultConfig = opts.getDefaultConfig;
+    this.onBackendError = opts.onBackendError;
+    this.onBackendSuccess = opts.onBackendSuccess;
+  }
+
+  private async readJsonResponse(
+    res: Response,
+    backend: DecisionBackendKind,
+  ): Promise<unknown | null> {
+    if (!res.ok) {
+      this.onBackendError?.({ backend, error: `${backend} HTTP ${res.status}` });
+      return null;
+    }
+    const contentType = res.headers?.get?.('content-type') ?? '';
+    const text = await res.text();
+    const trimmed = text.trim();
+    if (/text\/html/i.test(contentType) || trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
+      this.onBackendError?.({
+        backend,
+        error: `${backend} endpoint returned HTML page instead of JSON API response (check endpointUrl path)`,
+      });
+      return null;
+    }
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      this.onBackendError?.({ backend, error: `${backend} returned non-JSON response` });
+      return null;
+    }
   }
 
   resolveEffectiveConfig(override?: Partial<DecisionGateConfig>): DecisionGateConfig {
@@ -830,15 +864,24 @@ export class DecisionGate {
         }),
         params.cfg.timeoutMs,
       );
-      if (!res.ok) return null;
-      const data = (await res.json()) as {
+      const rawData = await this.readJsonResponse(res, 'openai_chat');
+      if (!rawData) return null;
+      const data = rawData as {
         choices?: Array<{ message?: { content?: string }; text?: string }>;
       };
       const content = data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
       const parsed = parseScoreFromText(content);
-      if (!parsed) return null;
+      if (!parsed) {
+        this.onBackendError?.({ backend: 'openai_chat', error: 'openai_chat reply had no parseable score' });
+        return null;
+      }
+      this.onBackendSuccess?.('openai_chat');
       return { score: parsed.score, reason: `openai_chat:${parsed.reason}`, backend: 'openai_chat' };
-    } catch {
+    } catch (err) {
+      this.onBackendError?.({
+        backend: 'openai_chat',
+        error: err instanceof Error ? err.message : String(err),
+      });
       return null;
     }
   }
@@ -877,12 +920,21 @@ export class DecisionGate {
         }),
         params.cfg.timeoutMs,
       );
-      if (!res.ok) return null;
-      const data = (await res.json()) as { message?: { content?: string }; response?: string };
+      const rawData = await this.readJsonResponse(res, 'ollama');
+      if (!rawData) return null;
+      const data = rawData as { message?: { content?: string }; response?: string };
       const parsed = parseScoreFromText(data.message?.content ?? data.response ?? '');
-      if (!parsed) return null;
+      if (!parsed) {
+        this.onBackendError?.({ backend: 'ollama', error: 'ollama reply had no parseable score' });
+        return null;
+      }
+      this.onBackendSuccess?.('ollama');
       return { score: parsed.score, reason: `ollama:${parsed.reason}`, backend: 'ollama' };
-    } catch {
+    } catch (err) {
+      this.onBackendError?.({
+        backend: 'ollama',
+        error: err instanceof Error ? err.message : String(err),
+      });
       return null;
     }
   }
@@ -963,17 +1015,28 @@ export class DecisionGate {
         }),
         params.cfg.timeoutMs,
       );
-      if (!res.ok) return null;
-      const rawJson = (await res.json()) as unknown;
+      const rawJson = await this.readJsonResponse(res, 'http_classifier');
+      if (!rawJson) return null;
       const extracted = extractScoreFromClassifierPayload(rawJson, httpProtocol);
-      if (!extracted) return null;
+      if (!extracted) {
+        this.onBackendError?.({
+          backend: 'http_classifier',
+          error: `http_classifier (${httpProtocol}) JSON payload missing recognizable score field`,
+        });
+        return null;
+      }
+      this.onBackendSuccess?.('http_classifier');
       return {
         score: extracted.score,
         reason: extracted.reason,
         backend: 'http_classifier',
         extraWaitMs: extracted.extraWaitMs,
       };
-    } catch {
+    } catch (err) {
+      this.onBackendError?.({
+        backend: 'http_classifier',
+        error: err instanceof Error ? err.message : String(err),
+      });
       return null;
     }
   }

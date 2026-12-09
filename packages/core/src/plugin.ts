@@ -51,6 +51,7 @@ import {
   CompanionColdCompactor,
   ProfileManager,
   createDefaultEmbeddingProvider,
+  embeddingContentHash,
   executeForgetLongTermMemory,
   executeMemorizeLongTermMemory,
   executeReadMemoryEvidence,
@@ -337,11 +338,34 @@ function classifyDshErrorToSm(
 export type SidecarRuntimeStatus = 'disabled' | 'starting' | 'ready' | 'degraded';
 
 export interface CompanionDegradationHint {
-  readonly component: 'sidecar' | 'embeddings' | 'onnx' | 'webui' | 'api_server';
+  readonly component: 'sidecar' | 'embeddings' | 'decision' | 'onnx' | 'webui' | 'api_server';
   readonly level: 'info' | 'warn';
   readonly code: string;
   readonly zh: string;
   readonly en: string;
+}
+
+export function parseProviderModelRef(
+  provider?: string,
+  model?: string,
+  allowSlashWithModel = false,
+): DshLlmRoute | null {
+  const p = provider?.trim() ?? '';
+  const m = model?.trim() ?? '';
+  if (p && m && !allowSlashWithModel) {
+    return { provider: p, model: m };
+  }
+  const slashIdx = p.indexOf('/');
+  if (slashIdx > 0 && slashIdx < p.length - 1 && (!m || allowSlashWithModel)) {
+    return {
+      provider: p.slice(0, slashIdx).trim(),
+      model: p.slice(slashIdx + 1).trim(),
+    };
+  }
+  if (p && m) {
+    return { provider: p, model: m };
+  }
+  return null;
 }
 
 export class CompanionLabRuntime {
@@ -355,6 +379,9 @@ export class CompanionLabRuntime {
   readonly debouncer: InputDebouncer;
   embedder: EmbeddingProvider;
   private readonly injectedEmbedder: boolean;
+  private readonly fetchImpl?: typeof fetch;
+  private lastDecisionErrorValue: string | null = null;
+  private lastEmbeddingErrorValue: string | null = null;
   private embedderSignature: string;
   private l0ConfigSignature: string;
   private liveSnapshotSignature: string;
@@ -470,6 +497,7 @@ export class CompanionLabRuntime {
     this.config = cfg;
     this.liveConfigReader = deps.liveConfigReader;
     this.injectedEmbedder = Boolean(deps.embedder);
+    this.fetchImpl = deps.fetchImpl;
     this.embedderSignature = CompanionLabRuntime.computeEmbeddingSignature(cfg);
     this.l0ConfigSignature = CompanionLabRuntime.computeL0Signature(cfg);
     this.liveSnapshotSignature = CompanionLabRuntime.computeLiveSnapshotSignature(cfg);
@@ -518,6 +546,12 @@ export class CompanionLabRuntime {
       resolveDecisionLlm: () => this.decisionLlm ?? this.llm,
       getSidecar: () => this.sidecarClient,
       fetchImpl: deps.fetchImpl,
+      onBackendError: ({ error }) => {
+        this.lastDecisionErrorValue = error;
+      },
+      onBackendSuccess: () => {
+        this.lastDecisionErrorValue = null;
+      },
       getDefaultConfig: () => ({
         ...this.config.decision,
         backend: this.volatileExperiment.decisionBackend ?? this.config.decision?.backend ?? 'dsh_llm',
@@ -547,6 +581,12 @@ export class CompanionLabRuntime {
         timeoutMs: cfg.embeddings?.timeoutMs,
         localDims: cfg.embeddings?.localDims ?? 128,
         fetchImpl: deps.fetchImpl,
+        onError: (errMsg) => {
+          this.lastEmbeddingErrorValue = errMsg;
+        },
+        onSuccess: () => {
+          this.lastEmbeddingErrorValue = null;
+        },
       });
 
     this.injectedSidecar = Boolean(deps.sidecar);
@@ -686,12 +726,29 @@ export class CompanionLabRuntime {
         component: 'embeddings',
         level: 'info',
         code: 'embeddings_local_fallback',
-        zh: `未配置远程 Embedding 接口，当前使用零依赖本地 CJK/Latin 哈希向量 (${this.embedder.modelId})；可在 embeddings.baseUrl 配置 OpenAI 兼容模型以提升语义召回精度。`,
-        en: `No remote embedding endpoint configured; using zero-dependency local CJK/Latin hash vectors (${this.embedder.modelId}). Configure embeddings.baseUrl for an OpenAI-compatible embedding model.`,
+        zh: `未配置远程 Embedding 接口，当前使用零依赖本地 CJK/Latin 哈希向量 (${this.embedder.modelId})；可在「向量模型」独立页面配置 OpenAI / Ollama / Gemini 等向量模型。`,
+        en: `No remote embedding endpoint configured; using zero-dependency local CJK/Latin hash vectors (${this.embedder.modelId}). Configure a remote protocol in the Embedding Model settings page.`,
+      });
+    } else if (this.lastEmbeddingErrorValue) {
+      hints.push({
+        component: 'embeddings',
+        level: 'warn',
+        code: 'embeddings_remote_error',
+        zh: `向量模型远端调用异常（${this.lastEmbeddingErrorValue}），本轮已临时降级为本地哈希向量，不影响主对话与 FTS5 召回。`,
+        en: `Remote embedding call failed (${this.lastEmbeddingErrorValue}); degraded safely to local hash vectors without blocking FTS5 retrieval.`,
       });
     }
 
     const decCfg = this.decisionGate.resolveEffectiveConfig();
+    if (this.lastDecisionErrorValue && decCfg.backend !== 'dsh_llm' && decCfg.backend !== 'rule_only') {
+      hints.push({
+        component: 'decision',
+        level: 'warn',
+        code: 'decision_endpoint_error',
+        zh: `独立决策模型请求异常（${this.lastDecisionErrorValue}），已按策略自动回退；请检查「决策模型」页的 Endpoint URL、协议与 API Key。`,
+        en: `Standalone DecisionGate endpoint error (${this.lastDecisionErrorValue}); automatically fell back. Check Endpoint URL, protocol, and API key in Decision Model settings.`,
+      });
+    }
     if (decCfg.backend === 'local_onnx') {
       const onnxPath = decCfg.onnxModelPath?.trim();
       if (!onnxPath || !existsSync(onnxPath)) {
@@ -1297,6 +1354,7 @@ export class CompanionLabRuntime {
     const nextEmbSig = CompanionLabRuntime.computeEmbeddingSignature(nextCfg);
     if (!this.injectedEmbedder && nextEmbSig !== this.embedderSignature) {
       this.embedderSignature = nextEmbSig;
+      this.lastEmbeddingErrorValue = null;
       const embApiKey =
         nextCfg.embeddings?.apiKey ??
         (nextCfg.embeddings?.apiKeyEnv ? process.env[nextCfg.embeddings.apiKeyEnv] : undefined);
@@ -1308,7 +1366,23 @@ export class CompanionLabRuntime {
         outputDims: nextCfg.embeddings?.outputDims,
         timeoutMs: nextCfg.embeddings?.timeoutMs,
         localDims: nextCfg.embeddings?.localDims ?? 128,
+        fetchImpl: this.fetchImpl,
+        onError: (errMsg) => {
+          this.lastEmbeddingErrorValue = errMsg;
+        },
+        onSuccess: () => {
+          this.lastEmbeddingErrorValue = null;
+        },
       });
+    }
+    if (
+      prevCfg.decision?.backend !== nextCfg.decision?.backend ||
+      prevCfg.decision?.httpProtocol !== nextCfg.decision?.httpProtocol ||
+      prevCfg.decision?.endpointUrl !== nextCfg.decision?.endpointUrl ||
+      prevCfg.decision?.model !== nextCfg.decision?.model ||
+      prevCfg.decision?.apiKey !== nextCfg.decision?.apiKey
+    ) {
+      this.lastDecisionErrorValue = null;
     }
 
     const nextL0Sig = CompanionLabRuntime.computeL0Signature(nextCfg);
@@ -1869,8 +1943,18 @@ export class CompanionLabRuntime {
           senderIsThirdPartyBot: Boolean(params.senderIsThirdPartyBot),
           interjectionWeight: fastRes.ledgerWeight,
           config: {
-            enabled: effective.decision.enabled,
-            backend: this.volatileExperiment.decisionBackend ?? effective.decision.backend,
+            enabled: this.config.decision?.enabled ?? effective.decision.enabled,
+            backend: this.volatileExperiment.decisionBackend ?? this.config.decision?.backend ?? effective.decision.backend,
+            httpProtocol:
+              this.volatileExperiment.decisionHttpProtocol ??
+              this.config.decision?.httpProtocol ??
+              'auto',
+            fallbackToDshOnError:
+              this.volatileExperiment.decisionFallbackToDsh ??
+              this.config.decision?.fallbackToDshOnError ??
+              true,
+            dshProvider: this.config.decision?.dshProvider,
+            dshModel: this.config.decision?.dshModel,
             provider: this.config.decision?.provider,
             model: this.config.decision?.model,
             groupReplyThreshold:
@@ -1878,11 +1962,11 @@ export class CompanionLabRuntime {
             debounceCompleteThreshold:
               this.volatileExperiment.decisionDebounceThreshold ?? effective.decision.debounceCompleteThreshold,
             maxTokens: this.volatileExperiment.decisionMaxTokens ?? effective.decision.maxTokens,
-            timeoutMs: effective.decision.timeoutMs,
-            endpointUrl: this.volatileExperiment.decisionEndpointUrl || effective.decision.endpointUrl,
+            timeoutMs: this.config.decision?.timeoutMs ?? effective.decision.timeoutMs,
+            endpointUrl: this.volatileExperiment.decisionEndpointUrl || this.config.decision?.endpointUrl || effective.decision.endpointUrl,
             apiKey: this.config.decision?.apiKey,
-            apiKeyEnv: effective.decision.apiKeyEnv,
-            onnxModelPath: effective.decision.onnxModelPath,
+            apiKeyEnv: this.config.decision?.apiKeyEnv ?? effective.decision.apiKeyEnv,
+            onnxModelPath: this.config.decision?.onnxModelPath ?? effective.decision.onnxModelPath,
           },
         });
       }
@@ -2971,6 +3055,31 @@ export class CompanionLabRuntime {
       this.embedder.modelId,
       params.nowIso,
     );
+    if (!this.embedder.modelId.startsWith('local-ngram-hash')) {
+      try {
+        const missing = this.storage.living.listMemoriesMissingEmbeddingModel(this.embedder.modelId, 24);
+        if (missing.length > 0) {
+          const texts = missing.map((m) => `${m.title}\n${m.content}`.trim()).filter(Boolean);
+          if (texts.length === missing.length) {
+            const batch = await this.embedder.embedBatch(texts);
+            if (!batch.fallbackUsed && batch.vectors.length === missing.length) {
+              for (let i = 0; i < missing.length; i += 1) {
+                this.storage.upsertMemoryVecChunk({
+                  memId: missing[i].memId,
+                  chunkSeq: 0,
+                  chunkText: texts[i],
+                  modelId: batch.modelId,
+                  embedding: batch.vectors[i],
+                  contentHash: embeddingContentHash(texts[i]),
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-blocking incremental backfill: skip cleanly on transient transport failure
+      }
+    }
     const consolidation = await this.runConsolidation({
       roleId: params.roleId,
       audienceId: params.audienceId,
@@ -3142,9 +3251,9 @@ export class CompanionLabRuntime {
       mode: evolutionMode,
       homeostaticVector: {
         maintenance: 0.5,
-        engagementDepth: params.windowMetrics.engagementDepth,
-        criterionAlignment: params.windowMetrics.criterionAlignment,
-        safety: Math.max(0, 1 - params.windowMetrics.adverseHostility),
+        engagementDepth: params.windowMetrics?.engagementDepth ?? 0.5,
+        criterionAlignment: params.windowMetrics?.criterionAlignment ?? 0.7,
+        safety: Math.max(0, 1 - (params.windowMetrics?.adverseHostility ?? 0)),
         liveliness: 0.7,
       },
       diagnosedDeficits: [],
@@ -3759,9 +3868,8 @@ export function mountCompanionLab(
   let runtimeRef: CompanionLabRuntime | undefined;
   const resolveActiveRoute = (): DshLlmRoute | null => {
     const live = runtimeRef?.syncLiveConfig() ?? readLiveConfig();
-    if (live.llmRoute?.provider && live.llmRoute?.model) {
-      return { provider: live.llmRoute.provider, model: live.llmRoute.model };
-    }
+    const explicit = parseProviderModelRef(live.llmRoute?.provider, live.llmRoute?.model);
+    if (explicit) return explicit;
     if (lastObservedRoute) return lastObservedRoute;
     const defaultSel =
       (ctx.get?.('agentDefaultModel') as DshContextLike['agentDefaultModel'] | undefined)?.currentSelection?.() ??
@@ -3784,9 +3892,14 @@ export function mountCompanionLab(
     ? createDshLlmBridge(ctx.llm, {
         resolveRoute: () => {
           const live = runtimeRef?.syncLiveConfig() ?? readLiveConfig();
-          if (live.decision?.provider && live.decision?.model) {
-            return { provider: live.decision.provider, model: live.decision.model };
-          }
+          const dshExplicit = parseProviderModelRef(live.decision?.dshProvider, live.decision?.dshModel);
+          if (dshExplicit) return dshExplicit;
+          const legacyDecisionRoute = parseProviderModelRef(
+            live.decision?.provider,
+            live.decision?.model,
+            (live.decision?.backend ?? 'dsh_llm') !== 'dsh_llm',
+          );
+          if (legacyDecisionRoute) return legacyDecisionRoute;
           const role = live.roleId ?? 'companion-default';
           return (
             runtimeRef?.multiRoleConfig.resolveTaskRoute({

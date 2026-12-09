@@ -154,6 +154,8 @@ export interface RemoteEmbeddingConfig {
   readonly timeoutMs?: number;
   readonly fallback?: EmbeddingProvider;
   readonly fetchImpl?: typeof fetch;
+  readonly onError?: (errMsg: string) => void;
+  readonly onSuccess?: () => void;
 }
 
 export type OpenAiEmbeddingConfig = RemoteEmbeddingConfig & {
@@ -206,6 +208,8 @@ export class MultiProtocolEmbeddingProvider implements EmbeddingProvider {
   private readonly timeoutMs: number;
   private readonly fallback: EmbeddingProvider;
   private readonly fetchImpl: typeof fetch;
+  private readonly onError?: (errMsg: string) => void;
+  private readonly onSuccess?: () => void;
 
   constructor(
     cfg: RemoteEmbeddingConfig & {
@@ -228,6 +232,8 @@ export class MultiProtocolEmbeddingProvider implements EmbeddingProvider {
     this.timeoutMs = Math.max(200, cfg.timeoutMs ?? 8000);
     this.fallback = cfg.fallback ?? new LocalHashEmbeddingProvider(128);
     this.fetchImpl = cfg.fetchImpl ?? fetch;
+    this.onError = cfg.onError;
+    this.onSuccess = cfg.onSuccess;
   }
 
   async embedBatch(texts: readonly string[]): Promise<EmbeddingBatchResult> {
@@ -242,13 +248,15 @@ export class MultiProtocolEmbeddingProvider implements EmbeddingProvider {
       if (vectors.length !== texts.length || vectors.some((v) => v.length === 0)) {
         throw new Error('Malformed or empty embedding vector payload');
       }
+      this.onSuccess?.();
       return {
         modelId: this.modelId,
         dims: vectors[0].length,
         vectors,
         fallbackUsed: false,
       };
-    } catch {
+    } catch (err) {
+      this.onError?.(err instanceof Error ? err.message : String(err));
       const fb = await this.fallback.embedBatch(texts);
       return {
         ...fb,
@@ -486,6 +494,8 @@ export function createDefaultEmbeddingProvider(opts?: {
   readonly outputDims?: number;
   readonly timeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
+  readonly onError?: (errMsg: string) => void;
+  readonly onSuccess?: () => void;
 }): EmbeddingProvider {
   const local = new LocalHashEmbeddingProvider(opts?.localDims ?? 128);
   const resolvedProtocol = resolveEmbeddingProtocol(opts);
@@ -502,5 +512,7 @@ export function createDefaultEmbeddingProvider(opts?: {
     timeoutMs: opts?.timeoutMs,
     fallback: local,
     fetchImpl: opts?.fetchImpl,
+    onError: opts?.onError,
+    onSuccess: opts?.onSuccess,
   });
 }
