@@ -49,7 +49,8 @@ function rewriteRelativeTsImports(code) {
     );
 }
 
-rmSync(OUT_DIR, { recursive: true, force: true });
+rmSync(join(OUT_DIR, 'index.js'), { force: true });
+rmSync(join(OUT_DIR, 'packages'), { recursive: true, force: true });
 
 const files = [join(ROOT, 'index.ts')];
 for (const pkg of SOURCE_PACKAGES) {

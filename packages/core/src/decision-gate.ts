@@ -29,6 +29,8 @@ import type { SidecarClient } from '../../sidecar-client/src/index.ts';
 export interface DecisionGateConfig {
   readonly enabled: boolean;
   readonly backend: DecisionBackendKind;
+  readonly provider?: string;
+  readonly model?: string;
   readonly groupReplyThreshold: number;
   readonly debounceCompleteThreshold: number;
   readonly maxTokens: number;
@@ -149,7 +151,7 @@ function clamp01(v: number): number {
 function clampDecisionMaxTokens(raw: number | undefined): number {
   const n = Number(raw ?? 48);
   if (!Number.isFinite(n)) return 48;
-  return Math.max(32, Math.min(64, Math.round(n)));
+  return Math.max(32, Math.min(128, Math.round(n)));
 }
 
 function parseScoreFromText(raw: string): { readonly score: number; readonly reason: string } | null {

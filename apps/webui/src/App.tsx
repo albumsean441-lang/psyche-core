@@ -8,9 +8,7 @@ import { createDefaultMockDataset } from './api/mock-data';
 import type {
   DispatchTicketPayload,
   EvolvedConstraintStatus,
-  LaneModelRoute,
   ResearchDataset,
-  VolatileExperimentConfig,
 } from './types/protocol';
 import { ContextGovernanceView } from './views/ContextGovernanceView';
 import { EvolutionL0View } from './views/EvolutionL0View';
@@ -24,7 +22,7 @@ const NAV_ITEMS: readonly { readonly id: ViewId; readonly num: string; readonly 
   { id: 'context', num: '01 · /CONTEXT + Θ_t', label: '上下文预算与可定年治理' },
   { id: 'evolution', num: '02 · QUASI-RSI + L0', label: '约束演化与刚性 L0 面板' },
   { id: 'memory', num: '03 · LIVING MEMORY', label: '活记忆与召回冲突裁决' },
-  { id: 'sna', num: '04 · SNA + CONFIG', label: '社交场域与参数路由台' },
+  { id: 'sna', num: '04 · SNA + TELEMETRY', label: '社交场域与运行参数监控' },
   { id: 'tickets', num: '05 · TICKETS + GATE', label: '后台工单与决策门控台' },
 ];
 
@@ -190,29 +188,6 @@ export function App() {
       }));
     }
     setToast({ text: `CONSTRAINT ${constraintId} -> ${status}`, warn: false });
-  };
-
-  const handleApplyConfigAndRoutes = async (
-    config: VolatileExperimentConfig,
-    routes: readonly LaneModelRoute[],
-  ) => {
-    const roleId = dataset.roles[0]?.roleId ?? dataset.health.defaultRoleId;
-    const updated = await defaultApiClient.updateExperimentConfig(config, routes, isLive, roleId);
-    setDataset((prev) => ({
-      ...prev,
-      experimentConfig: updated,
-      modelRoutes: routes,
-      l0Meta: { ...prev.l0Meta, guardrailMode: updated.guardrailMode },
-      summary: {
-        ...prev.summary,
-        config: {
-          evolutionMode: updated.evolutionMode ?? prev.summary.config.evolutionMode,
-          transparencyLevel: updated.transparencyLevel,
-          scpMode: updated.scpMode,
-          temporalMode: updated.temporalMode,
-        },
-      },
-    }));
   };
 
   const handleDispatchTicket = async (payload: DispatchTicketPayload) => {
@@ -601,12 +576,7 @@ export function App() {
             onDecideProfilePending={handleDecideProfilePending}
           />
         )}
-        {activeView === 'sna' && (
-          <SnaConfigView
-            dataset={dataset}
-            onApplyConfigAndRoutes={handleApplyConfigAndRoutes}
-          />
-        )}
+        {activeView === 'sna' && <SnaConfigView dataset={dataset} />}
         {activeView === 'tickets' && (
           <TicketsView
             dataset={dataset}

@@ -117,11 +117,15 @@ interface AwaitingFeedbackState {
 
 export class MinimalFastGate {
   private readonly storage: CompanionStorage;
-  private readonly cfg: FastGateConfig;
+  private cfg: FastGateConfig;
   private readonly privateStates = new Map<string, PrivateClosingState>();
 
   constructor(storage: CompanionStorage, cfg: Partial<FastGateConfig> = {}) {
     this.storage = storage;
+    this.cfg = { ...DEFAULT_FAST_GATE_CONFIG, ...cfg };
+  }
+
+  updateConfig(cfg: Partial<FastGateConfig> = {}): void {
     this.cfg = { ...DEFAULT_FAST_GATE_CONFIG, ...cfg };
   }
 

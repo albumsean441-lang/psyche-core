@@ -320,3 +320,356 @@ test('GET /api/companion/experiments, fallback tools list, ticket session_isolat
     await runtime.closeAsync();
   }
 });
+
+test('dsh-im QQ group turns with stripped @mention never return pre-step reject (prevents TURN_BLOCKED)', async () => {
+  const { ctx, listeners } = createMockCtx();
+  const runtime = mountCompanionLab(ctx as any, {
+    dbPath: ':memory:',
+    roleId: 'companion-default',
+    sidecar: { enabled: false },
+    apiServer: { enabled: false },
+    decision: { enabled: true, backend: 'rule_only', groupReplyThreshold: 0.6 },
+  });
+
+  try {
+    const preStep = listeners.get('agent/pre-step')![0];
+    // Exact QQ payload from @xmanrui/dsh-im after mention stripping: no @bot token, no channel/chatId fields
+    const qqMessages = [
+      {
+        role: 'user',
+        source: { kind: 'user' },
+        content: [
+          {
+            type: 'text',
+            text: '<dsh_im_source>{"conversationType":"group","senderId":"2789508A0EE7E504FE4F021C6730A47C","senderName":"晨曦"}</dsh_im_source>\n\n早上好',
+          },
+        ],
+      },
+    ];
+
+    const decision = (await preStep.fn(
+      {
+        agent: { id: 'sess_qq_morning', session: { id: 'sess_qq_morning', events: [] } },
+        turn: 3,
+        step: 1,
+        signal: new AbortController().signal,
+        messages: qqMessages,
+      },
+      async () => ({ kind: 'enter', startsRequestSeries: true, messages: qqMessages }),
+    )) as { kind: string; messages: unknown[] };
+
+    assert.equal(decision.kind, 'enter', 'QQ @mention-stripped greeting must enter instead of TURN_BLOCKED');
+    assert.equal(runtime.getLastUserTurnMeta('sess_qq_morning')?.directMentioned, true);
+
+    // Even when skipMainModel would trigger (e.g. third-party bot flag on an IM session),
+    // pre-step must NEVER return { kind: 'reject' } on IM-bridged sessions.
+    const botMsgs = [
+      {
+        role: 'user',
+        source: { kind: 'user' },
+        content: [
+          {
+            type: 'text',
+            text: '<dsh_im_source>{"conversationType":"group","senderId":"bot_999","isBot":true}</dsh_im_source>\n\n战绩查询',
+          },
+        ],
+      },
+    ];
+    const botDecision = (await preStep.fn(
+      {
+        agent: { id: 'sess_qq_morning', session: { id: 'sess_qq_morning', events: [] } },
+        turn: 4,
+        step: 1,
+        signal: new AbortController().signal,
+        messages: botMsgs,
+      },
+      async () => ({ kind: 'enter', messages: botMsgs }),
+    )) as { kind: string };
+    assert.equal(botDecision.kind, 'enter', 'IM-bridged sessions must never emit pre-step reject -> TURN_BLOCKED');
+    const botNotices = (botDecision as { messages?: Array<{ content?: Array<{ text?: string }> }> }).messages ?? [];
+    assert.ok(
+      botNotices.some((m) => String(m.content?.[0]?.text ?? '').includes('group_skip')),
+      'IM-bridged skipMainModel turn should inject silent group_skip directive instead of rejecting',
+    );
+  } finally {
+    await runtime.closeAsync();
+  }
+});
+
+test('decision.apiKey and decision.maxTokens up to 128 propagate cleanly and syncLiveConfig updates resolver roleId', async () => {
+  const { ctx } = createMockCtx();
+  let capturedAuth = '';
+  let capturedMaxTokens = 0;
+  let liveRoleId = 'role-v1';
+
+  const runtime = mountCompanionLab(
+    {
+      ...ctx,
+      llm: {
+        async *stream(req: { maxTokens?: number }) {
+          capturedMaxTokens = Number(req.maxTokens ?? 0);
+          yield { type: 'text-delta', text: '{"score":0.85,"reason":"ok"}' };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        },
+      },
+    } as any,
+    {
+      dbPath: ':memory:',
+      roleId: { get: () => liveRoleId },
+      llmRoute: { provider: 'mock', model: 'mock-flash' },
+      sidecar: { enabled: false },
+      apiServer: { enabled: false },
+      decision: {
+        enabled: true,
+        backend: 'dsh_llm',
+        maxTokens: 112,
+        endpointUrl: 'https://classifier.example/score',
+        apiKey: 'sk-decision-live',
+      },
+    } as any,
+  );
+
+  try {
+    await runtime.prepareTurnCue({
+      sessionId: 'sess_dec_align',
+      turnNo: 1,
+      userText: '帮我看下这段报错',
+      traceId: 'trace_dec_1',
+      directMentioned: false,
+    });
+    // Ensure roleId hot reload propagates to unbound Tier 3 resolver
+    liveRoleId = 'role-v2';
+    runtime.syncLiveConfig();
+    assert.equal(runtime.resolver.resolve('sess_unbound_after_reload').roleId, 'role-v2');
+
+    // Verify 32..128 maxTokens ceiling is honored by DecisionGate
+    const llmDec = await runtime.decisionGate.evaluateGroupReplyWillingness({
+      roleId: 'role-v2',
+      audienceId: 'group:1',
+      text: '谁懂怎么配吗？',
+      config: { backend: 'dsh_llm', maxTokens: 112 },
+    });
+    assert.equal(llmDec.shouldReply, true);
+    assert.equal(capturedMaxTokens, 112);
+
+    // Verify decision.apiKey propagates to HTTP classifier even via a custom fetch Gate
+    const { DecisionGate } = await import('../src/decision-gate.ts');
+    const httpGate = new DecisionGate({
+      getDefaultConfig: () => runtime.config.decision ?? {},
+      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+        capturedAuth = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+        return new Response(JSON.stringify({ score: 0.72, reason: 'ok' }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const httpDec = await httpGate.evaluateGroupReplyWillingness({
+      roleId: 'role-v2',
+      audienceId: 'group:1',
+      text: '怎么配？',
+      config: { backend: 'http_classifier' },
+    });
+    assert.equal(httpDec.shouldReply, true);
+    assert.equal(capturedAuth, 'Bearer sk-decision-live');
+  } finally {
+    await runtime.closeAsync();
+  }
+});
+
+
+test('volatile config resolution unwraps Cordis-boxed embeddings, decision, l0Persona, debounce & fastGate', async () => {
+  const { buildCompanionConfigSchema } = await import('../src/config.ts');
+  const box = <T,>(v: T) => ({ get: () => v });
+
+  const resolved = resolveCompanionLabConfig({
+    roleId: box('psyche-custom'),
+    sidecar: { enabled: box(false), budgetMs: box(400) },
+    embeddings: {
+      baseUrl: box('https://emb.example/v1'),
+      apiKey: box('sk-secret-emb'),
+      model: box('BAAI/bge-m3'),
+      localDims: box(256),
+    },
+    llmRoute: {
+      provider: box('deepseek'),
+      model: box('deepseek-chat'),
+    },
+    l0Persona: {
+      roleName: box('普赛珂测试'),
+      personaBrief: box('冷静、嘴硬但可靠'),
+      sampleUtterances: box(['哼，随你便。', '等会儿我看看。']),
+      autoCompileViaLlm: box(true),
+    },
+    decision: {
+      enabled: box(true),
+      backend: box('http_classifier'),
+      provider: box('openai'),
+      model: box('gpt-4o-mini'),
+      groupReplyThreshold: box(0.32),
+      debounceCompleteThreshold: box(0.75),
+      maxTokens: box(64),
+      timeoutMs: box(2200),
+      endpointUrl: box('https://cls.example/score'),
+      apiKey: box('sk-secret-dec'),
+      apiKeyEnv: box('DEC_KEY'),
+      onnxModelPath: box('/tmp/model.onnx'),
+    },
+    debounce: {
+      enabled: box(true),
+      minMs: box(900),
+      maxMs: box(2400),
+      totalCeilingMs: box(6000),
+      maxMergedChars: box(4000),
+    },
+    fastGate: {
+      groupHighIntensityWindowSec: box(90),
+      groupHighIntensityThreshold: box(6),
+      groupHighIntensityCooldownSec: box(120),
+      groupInterjectMinIntervalSec: box(60),
+      groupInterjectMaxDaily: box(42),
+    },
+  });
+
+  assert.equal(resolved.roleId, 'psyche-custom');
+  assert.equal(resolved.sidecar.enabled, false);
+  assert.equal(resolved.sidecar.budgetMs, 400);
+  assert.equal(resolved.embeddings?.baseUrl, 'https://emb.example/v1');
+  assert.equal(resolved.embeddings?.apiKey, 'sk-secret-emb');
+  assert.equal(resolved.embeddings?.model, 'BAAI/bge-m3');
+  assert.equal(resolved.embeddings?.localDims, 256);
+  assert.equal(resolved.llmRoute?.provider, 'deepseek');
+  assert.equal(resolved.l0Persona?.roleName, '普赛珂测试');
+  assert.deepEqual(resolved.l0Persona?.sampleUtterances, ['哼，随你便。', '等会儿我看看。']);
+  assert.equal(resolved.decision?.backend, 'http_classifier');
+  assert.equal(resolved.decision?.provider, 'openai');
+  assert.equal(resolved.decision?.model, 'gpt-4o-mini');
+  assert.equal(resolved.decision?.groupReplyThreshold, 0.32);
+  assert.equal(resolved.decision?.apiKey, 'sk-secret-dec');
+  assert.equal(resolved.debounce?.minMs, 900);
+  assert.equal(resolved.fastGate?.groupInterjectMaxDaily, 42);
+
+  // Verify schema marks nested fields volatile and marks secret fields cleanly
+  const tags: string[] = [];
+  const makeNode = (kind: string, shape?: Record<string, unknown>) => {
+    const node: any = {
+      kind,
+      shape,
+      default() { return node; },
+      loose() { return node; },
+      min() { return node; },
+      role(r: string) { tags.push(`${kind}:role=${r}`); return node; },
+      volatile() { tags.push(`${kind}:volatile`); return node; },
+    };
+    return node;
+  };
+  const mockZ = {
+    object: (shape: Record<string, unknown>) => makeNode('object', shape),
+    string: () => makeNode('string'),
+    number: () => makeNode('number'),
+    boolean: () => makeNode('boolean'),
+    array: () => makeNode('array'),
+    union: () => makeNode('union'),
+  };
+  const schema = buildCompanionConfigSchema(mockZ as any);
+  assert.ok(schema.shape.embeddings);
+  assert.ok(schema.shape.decision);
+  assert.ok(schema.shape.fastGate.shape.groupInterjectMaxDaily);
+  assert.ok(tags.includes('string:role=secret'));
+  assert.ok(tags.filter((t) => t.endsWith(':volatile')).length >= 25);
+});
+
+test('mountCompanionLab configures auto:false on settings and hot-reloads volatile config without restart', async () => {
+  const { ctx } = createMockCtx();
+  let configureCall: unknown = null;
+  const llmCalls: Array<{ provider?: string; model?: string }> = [];
+  (ctx as any).llm = {
+    async *stream(req: { provider?: string; model?: string }) {
+      llmCalls.push({ provider: req.provider, model: req.model });
+      yield { type: 'text-delta', text: '{"score":0.82,"reason":"ok"}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  (ctx as any).inject = (deps: readonly string[], cb: (subCtx: any) => void) => {
+    if (deps.includes('settings')) {
+      cb({
+        effect: (fn: () => void) => fn(),
+        settings: {
+          configure(opts: unknown) {
+            configureCall = opts;
+            return () => {};
+          },
+        },
+      });
+    }
+  };
+
+  let embModel = '';
+  let decProvider = '';
+  let decModel = '';
+  let decBackend = 'rule_only';
+  let personaBrief = '初始安静设定';
+
+  const rawConfig = {
+    dbPath: ':memory:',
+    sidecar: { enabled: { get: () => false } },
+    apiServer: { enabled: { get: () => false } },
+    embeddings: {
+      baseUrl: { get: () => (embModel ? 'http://127.0.0.1:9999/v1' : '') },
+      model: { get: () => embModel },
+      apiKey: { get: () => 'k' },
+      localDims: { get: () => 128 },
+    },
+    l0Persona: {
+      roleName: { get: () => 'Psyche' },
+      personaBrief: { get: () => personaBrief },
+      sampleUtterances: { get: () => ['嗯。'] },
+      autoCompileViaLlm: { get: () => false },
+    },
+    decision: {
+      enabled: { get: () => true },
+      backend: { get: () => decBackend },
+      provider: { get: () => decProvider },
+      model: { get: () => decModel },
+      groupReplyThreshold: { get: () => 0.45 },
+      debounceCompleteThreshold: { get: () => 0.65 },
+      maxTokens: { get: () => 48 },
+      timeoutMs: { get: () => 1200 },
+    },
+  };
+
+  const runtime = mountCompanionLab(ctx as any, rawConfig as any);
+  try {
+    assert.deepEqual(configureCall, { auto: false });
+    assert.ok(runtime.embedder.modelId.startsWith('local-ngram-hash'));
+    assert.ok(runtime.activeL0Text.includes('初始安静设定'));
+
+    // Live volatile update simulating DSH Settings edit without plugin restart
+    embModel = 'BAAI/bge-m3';
+    decBackend = 'dsh_llm';
+    decProvider = 'deepseek';
+    decModel = 'deepseek-chat';
+    personaBrief = '热重载后更毒舌的伙伴设定';
+
+    await runtime.prepareTurnCue({
+      sessionId: 'sess_hot_reload',
+      turnNo: 1,
+      userText: '在群里说句话吧',
+      traceId: 'trace_hot_1',
+      directMentioned: false,
+    });
+
+    assert.equal(runtime.embedder.modelId, 'openai:BAAI/bge-m3');
+    assert.ok(runtime.activeL0Text.includes('热重载后更毒舌的伙伴设定'));
+    assert.equal(runtime.config.decision?.provider, 'deepseek');
+    assert.equal(runtime.config.decision?.model, 'deepseek-chat');
+
+    await runtime.decisionGate.evaluateGroupReplyWillingness({
+      roleId: 'companion-default',
+      audienceId: 'group:123',
+      fieldType: 'public_group',
+      recentTurns: ['A: 今天好无聊'],
+      text: '有人在吗',
+    });
+    assert.ok(llmCalls.some((c) => c.provider === 'deepseek' && c.model === 'deepseek-chat'));
+  } finally {
+    await runtime.closeAsync();
+  }
+});

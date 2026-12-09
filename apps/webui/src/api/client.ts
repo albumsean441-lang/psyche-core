@@ -279,6 +279,13 @@ export class CompanionConsoleClient {
           roleId: string;
           experiment: Partial<VolatileExperimentConfig>;
           effective?: { routing?: Record<string, Record<string, unknown>> };
+          llmRoute?: { provider?: string; model?: string } | null;
+          decision?: import('../types/protocol').RuntimeConfigSnapshot['decision'];
+          embeddings?: import('../types/protocol').RuntimeConfigSnapshot['embeddings'];
+          l0Persona?: import('../types/protocol').RuntimeConfigSnapshot['l0Persona'];
+          debounce?: import('../types/protocol').RuntimeConfigSnapshot['debounce'];
+          fastGate?: import('../types/protocol').RuntimeConfigSnapshot['fastGate'];
+          sidecar?: import('../types/protocol').RuntimeConfigSnapshot['sidecar'];
         };
       };
 
@@ -408,7 +415,7 @@ export class CompanionConsoleClient {
             : data.config.experiment.reasoningEffort,
         highThinkingMaxTokensFloor: data.config.experiment.highThinkingMaxTokensFloor ?? 8192,
         decisionBackend: data.config.experiment.decisionBackend ?? 'dsh_llm',
-        decisionGroupThreshold: data.config.experiment.decisionGroupThreshold ?? 0.55,
+        decisionGroupThreshold: data.config.experiment.decisionGroupThreshold ?? 0.6,
         decisionDebounceThreshold: data.config.experiment.decisionDebounceThreshold ?? 0.65,
         decisionMaxTokens: data.config.experiment.decisionMaxTokens ?? 48,
         decisionEndpointUrl: data.config.experiment.decisionEndpointUrl ?? '',
@@ -454,6 +461,15 @@ export class CompanionConsoleClient {
         transcript: [],
         experimentConfig: mergedExp,
         modelRoutes: mergeRoutesFromEffective(data.config.effective?.routing),
+        runtimeConfigSnapshot: {
+          llmRoute: data.config.llmRoute,
+          decision: data.config.decision,
+          embeddings: data.config.embeddings,
+          l0Persona: data.config.l0Persona,
+          debounce: data.config.debounce,
+          fastGate: data.config.fastGate,
+          sidecar: data.config.sidecar,
+        },
         cognitive: {
           summary: data.cognitiveSummary
             ? {

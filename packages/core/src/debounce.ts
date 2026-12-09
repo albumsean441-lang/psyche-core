@@ -136,8 +136,8 @@ interface PendingBucket {
 }
 
 export class InputDebouncer {
-  private readonly policy: DebouncePolicy;
-  private readonly hasExplicitWindowOverride: boolean;
+  private policy: DebouncePolicy;
+  private hasExplicitWindowOverride: boolean;
   private readonly nowMs: () => number;
   private readonly scheduler: TimerScheduler;
   private readonly buckets = new Map<string, PendingBucket>();
@@ -151,6 +151,12 @@ export class InputDebouncer {
       policy.minMs !== undefined || policy.maxMs !== undefined || policy.totalCeilingMs !== undefined;
     this.nowMs = opts.nowMs ?? (() => Date.now());
     this.scheduler = opts.scheduler ?? DEFAULT_SCHEDULER;
+  }
+
+  updatePolicy(policy: Partial<DebouncePolicy> = {}): void {
+    this.policy = { ...DEFAULT_DEBOUNCE_POLICY, ...policy };
+    this.hasExplicitWindowOverride =
+      policy.minMs !== undefined || policy.maxMs !== undefined || policy.totalCeilingMs !== undefined;
   }
 
   private effectivePolicyFor(fieldType?: FieldType): DebouncePolicy {

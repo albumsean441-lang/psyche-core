@@ -908,6 +908,60 @@ export interface LivingCognitiveDataset {
 
 // ─── Unified Workspace Dataset for Frontend Console ──────────────────────────
 
+export interface RuntimeConfigSnapshot {
+  readonly llmRoute?: { readonly provider?: string; readonly model?: string } | null;
+  readonly decision?: {
+    readonly enabled?: boolean;
+    readonly backend?: DecisionBackendKind;
+    readonly provider?: string | null;
+    readonly model?: string | null;
+    readonly groupReplyThreshold?: number;
+    readonly debounceCompleteThreshold?: number;
+    readonly maxTokens?: number;
+    readonly timeoutMs?: number;
+    readonly endpointUrl?: string | null;
+    readonly apiKeyConfigured?: boolean;
+    readonly apiKeyEnv?: string | null;
+    readonly onnxModelPath?: string | null;
+  };
+  readonly embeddings?: {
+    readonly baseUrl?: string | null;
+    readonly model?: string | null;
+    readonly activeModelId?: string;
+    readonly localDims?: number;
+    readonly apiKeyConfigured?: boolean;
+    readonly apiKeyEnv?: string | null;
+  };
+  readonly l0Persona?: {
+    readonly roleName?: string | null;
+    readonly personaBrief?: string | null;
+    readonly sampleUtterances?: readonly string[];
+    readonly autoCompileViaLlm?: boolean;
+  };
+  readonly debounce?: {
+    readonly enabled?: boolean;
+    readonly minMs?: number;
+    readonly maxMs?: number;
+    readonly totalCeilingMs?: number;
+    readonly maxMergedChars?: number;
+  } | null;
+  readonly fastGate?: {
+    readonly privateClosingWindowSec?: number;
+    readonly groupHighIntensityWindowSec?: number;
+    readonly groupHighIntensityThreshold?: number;
+    readonly groupHighIntensityCooldownSec?: number;
+    readonly groupInterjectMinIntervalSec?: number;
+    readonly groupInterjectMaxDaily?: number;
+    readonly groupFeedbackWindowSec?: number;
+    readonly groupFeedbackIgnoreTurns?: number;
+  } | null;
+  readonly sidecar?: {
+    readonly enabled?: boolean;
+    readonly budgetMs?: number;
+    readonly status?: string;
+  };
+}
+
 export interface ResearchDataset {
   readonly datasetId: string;
   readonly sourceLabel: string;
@@ -935,5 +989,6 @@ export interface ResearchDataset {
   readonly telemetrySummary: TelemetrySummary;
   readonly experimentConfig: VolatileExperimentConfig;
   readonly modelRoutes: readonly LaneModelRoute[];
+  readonly runtimeConfigSnapshot?: RuntimeConfigSnapshot;
   readonly cognitive?: LivingCognitiveDataset;
 }

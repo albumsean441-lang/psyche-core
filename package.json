@@ -25,6 +25,7 @@
   },
   "exports": {
     ".": "./lib/index.js",
+    "./client": "./lib/client.js",
     "./api-server": "./lib/packages/api-server/src/index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./icon": "./assets/icon-180.png",
@@ -52,6 +53,18 @@
       "patch": "./cordis.patch.yml",
       "listedByDefault": true
     },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ],
+      "platform": "web"
+    },
     "manifestVersion": 1
   },
   "peerDependencies": {
@@ -68,8 +81,9 @@
   },
   "scripts": {
     "build:host": "node scripts/build-host.mjs",
+    "build:client": "node scripts/build-client.mjs",
     "build:webui": "npm --prefix apps/webui run build",
-    "build": "node scripts/build-host.mjs && npm --prefix apps/webui run build",
+    "build": "node scripts/build-host.mjs && node scripts/build-client.mjs && npm --prefix apps/webui run build",
     "start:api": "node lib/packages/api-server/src/cli.js",
     "test:ts": "node --test \"packages/*/test/*.test.ts\" \"tests/*.test.ts\"",
     "test:py": "python -m unittest discover -s python/companion_lab/tests -v",

@@ -118,11 +118,16 @@ export function extractDshImSourceFromMessages(messages: readonly unknown[]): Ds
  */
 export class IdentityBindingResolver {
   private readonly storage: CompanionStorage;
-  private readonly defaultRoleId: string;
+  private defaultRoleId: string;
 
   constructor(storage: CompanionStorage, defaultRoleId = 'default') {
     this.storage = storage;
     this.defaultRoleId = defaultRoleId;
+  }
+
+  setDefaultRoleId(roleId: string): void {
+    const clean = roleId.trim();
+    if (clean) this.defaultRoleId = clean;
   }
 
   resolve(
