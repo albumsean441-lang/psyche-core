@@ -81,6 +81,8 @@ const VALID_TASK_KINDS = new Set<EngineeringTaskKind>(['coding', 'research', 're
 const VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'max']);
 const VALID_DECISION_BACKENDS = new Set<DecisionBackendKind>([
   'dsh_llm',
+  'openai_chat',
+  'ollama',
   'http_classifier',
   'local_onnx',
   'rule_only',
@@ -1303,6 +1305,10 @@ export class CompanionApiServer {
       decision: {
         enabled: liveCfg.decision?.enabled ?? true,
         backend: this.runtime.experimentConfig.decisionBackend ?? liveCfg.decision?.backend ?? 'dsh_llm',
+        httpProtocol:
+          this.runtime.experimentConfig.decisionHttpProtocol ?? liveCfg.decision?.httpProtocol ?? 'auto',
+        fallbackToDshOnError:
+          this.runtime.experimentConfig.decisionFallbackToDsh ?? liveCfg.decision?.fallbackToDshOnError ?? true,
         provider: liveCfg.decision?.provider ?? null,
         model: liveCfg.decision?.model ?? null,
         groupReplyThreshold:
@@ -1322,9 +1328,12 @@ export class CompanionApiServer {
         onnxModelPath: liveCfg.decision?.onnxModelPath ?? null,
       },
       embeddings: {
+        protocol: liveCfg.embeddings?.protocol ?? 'auto',
         baseUrl: liveCfg.embeddings?.baseUrl ?? null,
         model: liveCfg.embeddings?.model ?? this.runtime.embedder.modelId,
         activeModelId: this.runtime.embedder.modelId,
+        outputDims: liveCfg.embeddings?.outputDims ?? 0,
+        timeoutMs: liveCfg.embeddings?.timeoutMs ?? 8000,
         localDims: liveCfg.embeddings?.localDims ?? 128,
         apiKeyConfigured: Boolean(
           liveCfg.embeddings?.apiKey ||

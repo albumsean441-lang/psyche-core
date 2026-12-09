@@ -18,6 +18,7 @@
 import { createHash } from 'node:crypto';
 import type {
   DecisionBackendKind,
+  DecisionHttpProtocol,
   DecisionScorePayload,
   DecisionScoreResponse,
   DeliveryOutcomeCode,
@@ -29,6 +30,8 @@ import type { SidecarClient } from '../../sidecar-client/src/index.ts';
 export interface DecisionGateConfig {
   readonly enabled: boolean;
   readonly backend: DecisionBackendKind;
+  readonly httpProtocol?: DecisionHttpProtocol;
+  readonly fallbackToDshOnError?: boolean;
   readonly provider?: string;
   readonly model?: string;
   readonly groupReplyThreshold: number;
@@ -44,6 +47,8 @@ export interface DecisionGateConfig {
 export const DEFAULT_DECISION_GATE_CONFIG: DecisionGateConfig = {
   enabled: true,
   backend: 'dsh_llm',
+  httpProtocol: 'auto',
+  fallbackToDshOnError: true,
   groupReplyThreshold: 0.6,
   debounceCompleteThreshold: 0.65,
   maxTokens: 48,
@@ -148,6 +153,129 @@ function clamp01(v: number): number {
   return Math.max(0, Math.min(1, Number(v.toFixed(4))));
 }
 
+function sigmoid(x: number): number {
+  return 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, x))));
+}
+
+function extractScoreFromHfList(
+  items: readonly unknown[],
+  httpProtocol: DecisionHttpProtocol,
+): { readonly score: number; readonly reason: string } | null {
+  const candidates = items.filter(
+    (x): x is { label?: unknown; score?: unknown; relevance_score?: unknown } =>
+      Boolean(x && typeof x === 'object' && !Array.isArray(x)),
+  );
+  if (candidates.length === 0) return null;
+
+  if (typeof candidates[0].relevance_score === 'number' && Number.isFinite(candidates[0].relevance_score)) {
+    return {
+      score: clamp01(candidates[0].relevance_score),
+      reason: `${httpProtocol}_rerank`,
+    };
+  }
+
+  let positiveScore: number | null = null;
+  let negativeScore: number | null = null;
+  for (const item of candidates) {
+    const s = Number(item.score);
+    if (!Number.isFinite(s)) continue;
+    const label = String(item.label ?? '').trim().toUpperCase();
+    if (/^(?:LABEL_1|1|YES|TRUE|REPLY|POSITIVE|COMPLETE|POS)$/.test(label)) {
+      positiveScore = clamp01(s);
+    } else if (/^(?:LABEL_0|0|NO|FALSE|SKIP|NEGATIVE|INCOMPLETE|NEG)$/.test(label)) {
+      negativeScore = clamp01(s);
+    }
+  }
+  if (positiveScore !== null) {
+    return { score: positiveScore, reason: `${httpProtocol}_hf_pos` };
+  }
+  if (negativeScore !== null) {
+    return { score: clamp01(1 - negativeScore), reason: `${httpProtocol}_hf_inv` };
+  }
+  const firstScore = Number(candidates[0].score);
+  if (Number.isFinite(firstScore)) {
+    return { score: clamp01(firstScore), reason: `${httpProtocol}_array` };
+  }
+  return null;
+}
+
+export function extractScoreFromClassifierPayload(
+  raw: unknown,
+  httpProtocol: DecisionHttpProtocol = 'auto',
+): { readonly score: number; readonly reason: string; readonly extraWaitMs?: number } | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return { score: clamp01(raw), reason: `${httpProtocol}_number` };
+  }
+  if (Array.isArray(raw)) {
+    const inner = Array.isArray(raw[0]) ? raw[0] : raw;
+    return extractScoreFromHfList(inner, httpProtocol);
+  }
+  if (!raw || typeof raw !== 'object') return null;
+
+  const data = raw as Record<string, unknown>;
+  const extraWait =
+    data.recommendedExtraWaitMs !== undefined && Number.isFinite(Number(data.recommendedExtraWaitMs))
+      ? Math.max(0, Math.round(Number(data.recommendedExtraWaitMs)))
+      : data.recommended_extra_wait_ms !== undefined && Number.isFinite(Number(data.recommended_extra_wait_ms))
+        ? Math.max(0, Math.round(Number(data.recommended_extra_wait_ms)))
+        : undefined;
+  const reasonPrefix = httpProtocol === 'auto' ? 'http_classifier' : `http_${httpProtocol}`;
+  const customReason = typeof data.reason === 'string' && data.reason.trim() ? data.reason.trim() : reasonPrefix;
+
+  const directScore =
+    data.score ??
+    data.probability ??
+    data.replyProbability ??
+    data.reply_probability ??
+    data.willingness ??
+    data.complete_probability ??
+    data.confidence ??
+    data.relevance_score;
+  if (directScore !== undefined && directScore !== null && Number.isFinite(Number(directScore))) {
+    return { score: clamp01(Number(directScore)), reason: customReason, extraWaitMs: extraWait };
+  }
+  if (data.logit !== undefined && Number.isFinite(Number(data.logit))) {
+    return { score: clamp01(sigmoid(Number(data.logit))), reason: `${reasonPrefix}_logit`, extraWaitMs: extraWait };
+  }
+
+  for (const listKey of ['results', 'data', 'predictions'] as const) {
+    const listVal = data[listKey];
+    if (Array.isArray(listVal)) {
+      const fromList = extractScoreFromHfList(listVal, httpProtocol);
+      if (fromList) return { ...fromList, extraWaitMs: extraWait };
+    }
+  }
+  if (Array.isArray(data.scores) && data.scores.length > 0 && Number.isFinite(Number(data.scores[0]))) {
+    return { score: clamp01(Number(data.scores[0])), reason: `${reasonPrefix}_scores`, extraWaitMs: extraWait };
+  }
+
+  if (data.data && typeof data.data === 'object' && !Array.isArray(data.data)) {
+    const nested = extractScoreFromClassifierPayload(data.data, httpProtocol);
+    if (nested) return { ...nested, extraWaitMs: nested.extraWaitMs ?? extraWait };
+  }
+  if (data.result && typeof data.result === 'object' && !Array.isArray(data.result)) {
+    const nested = extractScoreFromClassifierPayload(data.result, httpProtocol);
+    if (nested) return { ...nested, extraWaitMs: nested.extraWaitMs ?? extraWait };
+  }
+  if (data.output && typeof data.output === 'object' && !Array.isArray(data.output)) {
+    const nested = extractScoreFromClassifierPayload(data.output, httpProtocol);
+    if (nested) return { ...nested, extraWaitMs: nested.extraWaitMs ?? extraWait };
+  }
+
+  const boolVal = data.shouldReply ?? data.should_reply ?? data.reply ?? data.isComplete ?? data.is_complete;
+  if (typeof boolVal === 'boolean') {
+    return { score: boolVal ? 0.86 : 0.14, reason: customReason, extraWaitMs: extraWait };
+  }
+  const actionStr = String(data.action ?? data.decision ?? data.label ?? '').trim().toUpperCase();
+  if (/^(?:REPLY|YES|TRUE|ALLOW|COMPLETE|LABEL_1)$/.test(actionStr)) {
+    return { score: 0.86, reason: customReason, extraWaitMs: extraWait };
+  }
+  if (/^(?:SKIP|IGNORE|SILENCE|NO|FALSE|DROP|WAIT|INCOMPLETE|LABEL_0)$/.test(actionStr)) {
+    return { score: 0.14, reason: customReason, extraWaitMs: extraWait };
+  }
+  return null;
+}
+
 function clampDecisionMaxTokens(raw: number | undefined): number {
   const n = Number(raw ?? 48);
   if (!Number.isFinite(n)) return 48;
@@ -155,7 +283,7 @@ function clampDecisionMaxTokens(raw: number | undefined): number {
 }
 
 function parseScoreFromText(raw: string): { readonly score: number; readonly reason: string } | null {
-  const text = String(raw ?? '').trim();
+  const text = String(raw ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   if (!text) return null;
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
@@ -376,7 +504,7 @@ export class DecisionGate {
       };
     }
 
-    let scored: { readonly score: number; readonly reason: string; readonly backend: DecisionBackendKind } | null = null;
+    let scored: { readonly score: number; readonly reason: string; readonly backend: DecisionBackendKind; readonly viaDshFallback?: boolean } | null = null;
     if (cfg.backend === 'dsh_llm') {
       scored = await this.scoreViaDshLlm({
         task: 'group_reply_willingness',
@@ -385,6 +513,22 @@ export class DecisionGate {
         interjectionWeight: params.interjectionWeight ?? 0.7,
         cfg,
         llmOverride: params.llmOverride,
+      });
+    } else if (cfg.backend === 'openai_chat') {
+      scored = await this.scoreViaOpenAiChat({
+        task: 'group_reply_willingness',
+        text: params.text,
+        recentTurns: params.recentTurns ?? [],
+        interjectionWeight: params.interjectionWeight ?? 0.7,
+        cfg,
+      });
+    } else if (cfg.backend === 'ollama') {
+      scored = await this.scoreViaOllama({
+        task: 'group_reply_willingness',
+        text: params.text,
+        recentTurns: params.recentTurns ?? [],
+        interjectionWeight: params.interjectionWeight ?? 0.7,
+        cfg,
       });
     } else if (cfg.backend === 'http_classifier') {
       scored = await this.scoreViaHttpClassifier({
@@ -410,6 +554,24 @@ export class DecisionGate {
       });
     }
 
+    if (!scored && cfg.backend !== 'dsh_llm' && cfg.fallbackToDshOnError !== false) {
+      const dshFb = await this.scoreViaDshLlm({
+        task: 'group_reply_willingness',
+        text: params.text,
+        recentTurns: params.recentTurns ?? [],
+        interjectionWeight: params.interjectionWeight ?? 0.7,
+        cfg,
+        llmOverride: params.llmOverride,
+      });
+      if (dshFb) {
+        scored = {
+          ...dshFb,
+          reason: `fallback_dsh(${cfg.backend}):${dshFb.reason}`,
+          viaDshFallback: true,
+        };
+      }
+    }
+
     if (scored) {
       // Apply explicit empirical down-weighting for third-party tool bots & structured cards on non-local_onnx backends
       const adjustedScore =
@@ -426,7 +588,7 @@ export class DecisionGate {
         score: adjustedScore,
         threshold: cfg.groupReplyThreshold,
         backend: scored.backend,
-        fallbackUsed: false,
+        fallbackUsed: Boolean(scored.viaDshFallback),
         latencyMs: Date.now() - started,
         reason: adjustedReason,
         outcomeCode: shouldReply ? 'DELIVERED_OK' : 'VOLUNTARY_SILENCE_GROUP_SKIP',
@@ -495,7 +657,13 @@ export class DecisionGate {
     }
 
     let scored:
-      | { readonly score: number; readonly reason: string; readonly backend: DecisionBackendKind; readonly extraWaitMs?: number }
+      | {
+          readonly score: number;
+          readonly reason: string;
+          readonly backend: DecisionBackendKind;
+          readonly extraWaitMs?: number;
+          readonly viaDshFallback?: boolean;
+        }
       | null = null;
     if (cfg.backend === 'dsh_llm') {
       scored = await this.scoreViaDshLlm({
@@ -505,6 +673,22 @@ export class DecisionGate {
         partsCount,
         cfg,
         llmOverride: params.llmOverride,
+      });
+    } else if (cfg.backend === 'openai_chat') {
+      scored = await this.scoreViaOpenAiChat({
+        task: 'debounce_completeness',
+        text: params.text,
+        recentTurns: params.recentTurns ?? [],
+        partsCount,
+        cfg,
+      });
+    } else if (cfg.backend === 'ollama') {
+      scored = await this.scoreViaOllama({
+        task: 'debounce_completeness',
+        text: params.text,
+        recentTurns: params.recentTurns ?? [],
+        partsCount,
+        cfg,
       });
     } else if (cfg.backend === 'http_classifier') {
       scored = await this.scoreViaHttpClassifier({
@@ -527,12 +711,52 @@ export class DecisionGate {
       });
     }
 
+    if (!scored && cfg.backend !== 'dsh_llm' && cfg.fallbackToDshOnError !== false) {
+      const dshFb = await this.scoreViaDshLlm({
+        task: 'debounce_completeness',
+        text: params.text,
+        recentTurns: params.recentTurns ?? [],
+        partsCount,
+        cfg,
+        llmOverride: params.llmOverride,
+      });
+      if (dshFb) {
+        scored = {
+          ...dshFb,
+          reason: `fallback_dsh(${cfg.backend}):${dshFb.reason}`,
+          viaDshFallback: true,
+        };
+      }
+    }
+
     if (scored) {
-      return toResult(scored.score, scored.backend, false, scored.reason, scored.extraWaitMs);
+      return toResult(scored.score, scored.backend, Boolean(scored.viaDshFallback), scored.reason, scored.extraWaitMs);
     }
 
     const fb = scoreDebounceCompletenessRuleOnly({ text: params.text, partsCount });
     return toResult(fb.score, 'rule_only', true, `fallback(${cfg.backend}):${fb.reason}`);
+  }
+
+  private buildScoringPrompt(params: {
+    readonly task: 'group_reply_willingness' | 'debounce_completeness';
+    readonly text: string;
+    readonly recentTurns: readonly string[];
+    readonly interjectionWeight?: number;
+    readonly partsCount?: number;
+  }): { readonly system: string; readonly prompt: string } {
+    const system =
+      params.task === 'group_reply_willingness'
+        ? '你是群聊接话意愿微型分类器。只输出一行极简JSON：{"score":0.0到1.0,"reason":"4字内"}。仅当群消息有明显求助、提问、抛梗或自然搭话口子时给>=0.6；路过/水群/纯表情/第三方机器人指令或战绩回执/结构化卡片消息给<=0.15。禁止解释。'
+        : '你是碎句完整度微型分类器。只输出一行极简JSON：{"score":0.0到1.0,"reason":"4字内"}。话没说完/铺垫过渡给<=0.35；完整表达给>=0.75。禁止解释。';
+
+    const prompt = JSON.stringify({
+      text: params.text.slice(0, 280),
+      recent: params.recentTurns.slice(-3).map((t) => t.slice(0, 120)),
+      ...(params.task === 'group_reply_willingness'
+        ? { w: Number((params.interjectionWeight ?? 0.7).toFixed(2)) }
+        : { parts: params.partsCount ?? 1 }),
+    });
+    return { system, prompt };
   }
 
   private async scoreViaDshLlm(params: {
@@ -547,18 +771,7 @@ export class DecisionGate {
     const llm = params.llmOverride ?? this.resolveDecisionLlm?.();
     if (!llm) return null;
 
-    const system =
-      params.task === 'group_reply_willingness'
-        ? '你是群聊接话意愿微型分类器。只输出一行极简JSON：{"score":0.0到1.0,"reason":"4字内"}。仅当群消息有明显求助、提问、抛梗或自然搭话口子时给>=0.6；路过/水群/纯表情/第三方机器人指令或战绩回执/结构化卡片消息给<=0.15。禁止解释。'
-        : '你是碎句完整度微型分类器。只输出一行极简JSON：{"score":0.0到1.0,"reason":"4字内"}。话没说完/铺垫过渡给<=0.35；完整表达给>=0.75。禁止解释。';
-
-    const prompt = JSON.stringify({
-      text: params.text.slice(0, 280),
-      recent: params.recentTurns.slice(-3).map((t) => t.slice(0, 120)),
-      ...(params.task === 'group_reply_willingness'
-        ? { w: Number((params.interjectionWeight ?? 0.7).toFixed(2)) }
-        : { parts: params.partsCount ?? 1 }),
-    });
+    const { system, prompt } = this.buildScoringPrompt(params);
 
     try {
       const resp = await withTimeout(
@@ -582,6 +795,98 @@ export class DecisionGate {
     }
   }
 
+  private async scoreViaOpenAiChat(params: {
+    readonly task: 'group_reply_willingness' | 'debounce_completeness';
+    readonly text: string;
+    readonly recentTurns: readonly string[];
+    readonly interjectionWeight?: number;
+    readonly partsCount?: number;
+    readonly cfg: DecisionGateConfig;
+  }): Promise<{ readonly score: number; readonly reason: string; readonly backend: 'openai_chat' } | null> {
+    const rawUrl = params.cfg.endpointUrl?.trim();
+    const model = params.cfg.model?.trim();
+    if (!rawUrl || !model) return null;
+    const base = rawUrl.replace(/\/+$/, '');
+    const url = /\/chat\/completions$/i.test(base) ? base : `${base}/chat/completions`;
+    const token = params.cfg.apiKey ?? (params.cfg.apiKeyEnv ? process.env[params.cfg.apiKeyEnv] : undefined);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const { system, prompt } = this.buildScoringPrompt(params);
+    try {
+      const res = await withTimeout(
+        this.fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: system },
+              { role: 'user', content: prompt },
+            ],
+            temperature: 0,
+            max_tokens: clampDecisionMaxTokens(params.cfg.maxTokens),
+          }),
+        }),
+        params.cfg.timeoutMs,
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string }; text?: string }>;
+      };
+      const content = data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
+      const parsed = parseScoreFromText(content);
+      if (!parsed) return null;
+      return { score: parsed.score, reason: `openai_chat:${parsed.reason}`, backend: 'openai_chat' };
+    } catch {
+      return null;
+    }
+  }
+
+  private async scoreViaOllama(params: {
+    readonly task: 'group_reply_willingness' | 'debounce_completeness';
+    readonly text: string;
+    readonly recentTurns: readonly string[];
+    readonly interjectionWeight?: number;
+    readonly partsCount?: number;
+    readonly cfg: DecisionGateConfig;
+  }): Promise<{ readonly score: number; readonly reason: string; readonly backend: 'ollama' } | null> {
+    const model = params.cfg.model?.trim();
+    if (!model) return null;
+    const base = (params.cfg.endpointUrl?.trim() || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+    const url = /\/api\/chat$/i.test(base) ? base : `${base}/api/chat`;
+    const { system, prompt } = this.buildScoringPrompt(params);
+    try {
+      const res = await withTimeout(
+        this.fetchImpl(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model,
+            stream: false,
+            think: false,
+            messages: [
+              { role: 'system', content: system },
+              { role: 'user', content: prompt },
+            ],
+            options: {
+              temperature: 0,
+              num_predict: clampDecisionMaxTokens(params.cfg.maxTokens),
+            },
+          }),
+        }),
+        params.cfg.timeoutMs,
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as { message?: { content?: string }; response?: string };
+      const parsed = parseScoreFromText(data.message?.content ?? data.response ?? '');
+      if (!parsed) return null;
+      return { score: parsed.score, reason: `ollama:${parsed.reason}`, backend: 'ollama' };
+    } catch {
+      return null;
+    }
+  }
+
   private async scoreViaHttpClassifier(params: {
     readonly task: 'group_reply_willingness' | 'debounce_completeness';
     readonly roleId: string;
@@ -594,47 +899,79 @@ export class DecisionGate {
   }): Promise<{ readonly score: number; readonly reason: string; readonly backend: 'http_classifier'; readonly extraWaitMs?: number } | null> {
     const url = params.cfg.endpointUrl?.trim();
     if (!url) return null;
+    const httpProtocol: DecisionHttpProtocol = params.cfg.httpProtocol ?? 'auto';
     const token =
       params.cfg.apiKey ?? (params.cfg.apiKeyEnv ? process.env[params.cfg.apiKeyEnv] : undefined);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+      if (httpProtocol === 'laya' || httpProtocol === 'jev') {
+        headers['X-API-Key'] = token;
+      }
+    }
+
+    const recentSlice = params.recentTurns.slice(-4);
+    const bodyPayload: Record<string, unknown> =
+      httpProtocol === 'jev' || httpProtocol === 'rerank'
+        ? {
+            protocol: httpProtocol,
+            ...(params.cfg.model ? { model: params.cfg.model } : {}),
+            task: params.task,
+            query: params.text,
+            text: params.text,
+            texts: [params.text],
+            documents: [params.text],
+            inputs: recentSlice.length > 0 ? `${recentSlice.join('\n')}\n${params.text}` : params.text,
+            roleId: params.roleId,
+            audienceId: params.audienceId,
+            recentTurns: recentSlice,
+            interjectionWeight: params.interjectionWeight,
+            partsCount: params.partsCount,
+          }
+        : httpProtocol === 'laya'
+          ? {
+              protocol: 'laya',
+              ...(params.cfg.model ? { model: params.cfg.model } : {}),
+              task: params.task,
+              role_id: params.roleId,
+              audience_id: params.audienceId,
+              text: params.text,
+              input: params.text,
+              recent_turns: recentSlice,
+              context: recentSlice,
+              interjection_weight: params.interjectionWeight,
+              parts_count: params.partsCount,
+            }
+          : {
+              task: params.task,
+              ...(params.cfg.model ? { model: params.cfg.model } : {}),
+              roleId: params.roleId,
+              audienceId: params.audienceId,
+              text: params.text,
+              query: params.text,
+              recentTurns: recentSlice,
+              interjectionWeight: params.interjectionWeight,
+              partsCount: params.partsCount,
+            };
 
     try {
       const res = await withTimeout(
         this.fetchImpl(url, {
           method: 'POST',
           headers,
-          body: JSON.stringify({
-            task: params.task,
-            roleId: params.roleId,
-            audienceId: params.audienceId,
-            text: params.text,
-            recentTurns: params.recentTurns.slice(-4),
-            interjectionWeight: params.interjectionWeight,
-            partsCount: params.partsCount,
-          }),
+          body: JSON.stringify(bodyPayload),
         }),
         params.cfg.timeoutMs,
       );
       if (!res.ok) return null;
-      const data = (await res.json()) as Record<string, unknown>;
-      const rawScore =
-        data.score ??
-        data.probability ??
-        data.replyProbability ??
-        data.reply_probability ??
-        data.willingness ??
-        data.complete_probability;
-      if (rawScore === undefined || !Number.isFinite(Number(rawScore))) return null;
-      const extraWait =
-        data.recommendedExtraWaitMs !== undefined && Number.isFinite(Number(data.recommendedExtraWaitMs))
-          ? Math.max(0, Math.round(Number(data.recommendedExtraWaitMs)))
-          : undefined;
+      const rawJson = (await res.json()) as unknown;
+      const extracted = extractScoreFromClassifierPayload(rawJson, httpProtocol);
+      if (!extracted) return null;
       return {
-        score: clamp01(Number(rawScore)),
-        reason: typeof data.reason === 'string' && data.reason.trim() ? data.reason.trim() : 'http_classifier',
+        score: extracted.score,
+        reason: extracted.reason,
         backend: 'http_classifier',
-        extraWaitMs: extraWait,
+        extraWaitMs: extracted.extraWaitMs,
       };
     } catch {
       return null;

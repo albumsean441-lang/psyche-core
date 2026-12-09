@@ -521,6 +521,9 @@ export class CompanionLabRuntime {
       getDefaultConfig: () => ({
         ...this.config.decision,
         backend: this.volatileExperiment.decisionBackend ?? this.config.decision?.backend ?? 'dsh_llm',
+        httpProtocol: this.volatileExperiment.decisionHttpProtocol ?? this.config.decision?.httpProtocol ?? 'auto',
+        fallbackToDshOnError:
+          this.volatileExperiment.decisionFallbackToDsh ?? this.config.decision?.fallbackToDshOnError ?? true,
         groupReplyThreshold:
           this.volatileExperiment.decisionGroupThreshold ?? this.config.decision?.groupReplyThreshold ?? 0.6,
         debounceCompleteThreshold:
@@ -536,10 +539,14 @@ export class CompanionLabRuntime {
     this.embedder =
       deps.embedder ??
       createDefaultEmbeddingProvider({
+        protocol: cfg.embeddings?.protocol ?? 'auto',
         baseUrl: cfg.embeddings?.baseUrl,
         apiKey: embApiKey,
         model: cfg.embeddings?.model,
+        outputDims: cfg.embeddings?.outputDims,
+        timeoutMs: cfg.embeddings?.timeoutMs,
         localDims: cfg.embeddings?.localDims ?? 128,
+        fetchImpl: deps.fetchImpl,
       });
 
     this.injectedSidecar = Boolean(deps.sidecar);
@@ -1204,10 +1211,13 @@ export class CompanionLabRuntime {
   private static computeEmbeddingSignature(cfg: CompanionLabConfig): string {
     const emb = cfg.embeddings;
     return JSON.stringify([
+      emb?.protocol ?? 'auto',
       emb?.baseUrl ?? '',
       emb?.apiKey ?? '',
       emb?.apiKeyEnv ?? '',
       emb?.model ?? '',
+      emb?.outputDims ?? 0,
+      emb?.timeoutMs ?? 8000,
       emb?.localDims ?? 128,
     ]);
   }
@@ -1291,9 +1301,12 @@ export class CompanionLabRuntime {
         nextCfg.embeddings?.apiKey ??
         (nextCfg.embeddings?.apiKeyEnv ? process.env[nextCfg.embeddings.apiKeyEnv] : undefined);
       this.embedder = createDefaultEmbeddingProvider({
+        protocol: nextCfg.embeddings?.protocol ?? 'auto',
         baseUrl: nextCfg.embeddings?.baseUrl,
         apiKey: embApiKey,
         model: nextCfg.embeddings?.model,
+        outputDims: nextCfg.embeddings?.outputDims,
+        timeoutMs: nextCfg.embeddings?.timeoutMs,
         localDims: nextCfg.embeddings?.localDims ?? 128,
       });
     }

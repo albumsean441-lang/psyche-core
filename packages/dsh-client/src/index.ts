@@ -6,7 +6,11 @@ export const name = 'companion-lab-settings';
 export const inject = ['slots', 'locale', 'remote', 'remote.session', 'configForms'];
 
 const NAMESPACE = 'dsh-companion-lab';
+const DECISION_SECTION_ID = 'dsh-companion-lab-decision';
+const EMBEDDINGS_SECTION_ID = 'dsh-companion-lab-embeddings';
 const STYLE_ELEMENT_ID = 'dsh-companion-lab-settings-styles';
+
+type CompanionSectionPage = 'general' | 'decision' | 'embeddings' | 'all';
 
 interface ConfigFormSnapshot {
   status: 'loading' | 'ready' | 'unavailable';
@@ -269,6 +273,25 @@ function installStyles(): () => void {
         color: var(--dsw-alias-text-secondary, rgba(160, 165, 185, 0.9));
         font-size: 12px;
       }
+      .dcl-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .dcl-tab {
+        border-radius: 7px;
+        border: 1px solid var(--dsw-alias-border-subtle, rgba(128, 128, 148, 0.3));
+        background: transparent;
+        color: inherit;
+        padding: 5px 12px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .dcl-tab-active {
+        background: var(--dsw-alias-accent-primary, #3b82f6);
+        border-color: var(--dsw-alias-accent-primary, #3b82f6);
+        color: #ffffff;
+      }
     `;
     document.head.appendChild(el);
   }
@@ -282,6 +305,7 @@ interface CompanionPanelProps {
   ctx: any;
   form: ConfigFormScope;
   view?: string;
+  page?: CompanionSectionPage;
 }
 
 const MIRRORED_TO_EXPERIMENT: ReadonlyArray<{
@@ -290,6 +314,8 @@ const MIRRORED_TO_EXPERIMENT: ReadonlyArray<{
   readonly transform?: (v: unknown) => unknown;
 }> = [
   { src: ['decision', 'backend'], dst: ['experiment', 'decisionBackend'] },
+  { src: ['decision', 'httpProtocol'], dst: ['experiment', 'decisionHttpProtocol'] },
+  { src: ['decision', 'fallbackToDshOnError'], dst: ['experiment', 'decisionFallbackToDsh'] },
   { src: ['decision', 'groupReplyThreshold'], dst: ['experiment', 'decisionGroupThreshold'] },
   { src: ['decision', 'debounceCompleteThreshold'], dst: ['experiment', 'decisionDebounceThreshold'] },
   { src: ['decision', 'maxTokens'], dst: ['experiment', 'decisionMaxTokens'] },
@@ -297,25 +323,10 @@ const MIRRORED_TO_EXPERIMENT: ReadonlyArray<{
   { src: ['sidecar', 'budgetMs'], dst: ['experiment', 'sidecarBudgetMs'] },
 ];
 
-const STANDARD_PATHS: ReadonlyArray<readonly string[]> = [
+const GENERAL_PATHS: ReadonlyArray<readonly string[]> = [
   ['roleId'],
   ['llmRoute', 'provider'],
   ['llmRoute', 'model'],
-  ['decision', 'enabled'],
-  ['decision', 'backend'],
-  ['decision', 'provider'],
-  ['decision', 'model'],
-  ['decision', 'groupReplyThreshold'],
-  ['decision', 'debounceCompleteThreshold'],
-  ['decision', 'maxTokens'],
-  ['decision', 'timeoutMs'],
-  ['decision', 'endpointUrl'],
-  ['decision', 'apiKeyEnv'],
-  ['decision', 'onnxModelPath'],
-  ['embeddings', 'baseUrl'],
-  ['embeddings', 'model'],
-  ['embeddings', 'apiKeyEnv'],
-  ['embeddings', 'localDims'],
   ['l0Persona', 'roleName'],
   ['l0Persona', 'personaBrief'],
   ['l0Persona', 'sampleUtterances'],
@@ -355,7 +366,34 @@ const STANDARD_PATHS: ReadonlyArray<readonly string[]> = [
   ['sidecar', 'budgetMs'],
 ];
 
+const DECISION_PATHS: ReadonlyArray<readonly string[]> = [
+  ['decision', 'enabled'],
+  ['decision', 'backend'],
+  ['decision', 'httpProtocol'],
+  ['decision', 'fallbackToDshOnError'],
+  ['decision', 'provider'],
+  ['decision', 'model'],
+  ['decision', 'groupReplyThreshold'],
+  ['decision', 'debounceCompleteThreshold'],
+  ['decision', 'maxTokens'],
+  ['decision', 'timeoutMs'],
+  ['decision', 'endpointUrl'],
+  ['decision', 'apiKeyEnv'],
+  ['decision', 'onnxModelPath'],
+];
+
+const EMBEDDING_PATHS: ReadonlyArray<readonly string[]> = [
+  ['embeddings', 'protocol'],
+  ['embeddings', 'baseUrl'],
+  ['embeddings', 'model'],
+  ['embeddings', 'apiKeyEnv'],
+  ['embeddings', 'outputDims'],
+  ['embeddings', 'timeoutMs'],
+  ['embeddings', 'localDims'],
+];
+
 function buildOpsFromDraft(params: {
+  page: CompanionSectionPage;
   baseValue: Record<string, any>;
   draft: Record<string, any>;
   decisionApiKeyInput: string;
@@ -364,7 +402,12 @@ function buildOpsFromDraft(params: {
   clearEmbeddingsApiKey: boolean;
 }): ConfigFormOp[] {
   const ops: ConfigFormOp[] = [];
-  for (const path of STANDARD_PATHS) {
+  const activePaths: Array<readonly string[]> = [];
+  if (params.page === 'general' || params.page === 'all') activePaths.push(...GENERAL_PATHS);
+  if (params.page === 'decision' || params.page === 'all') activePaths.push(...DECISION_PATHS);
+  if (params.page === 'embeddings' || params.page === 'all') activePaths.push(...EMBEDDING_PATHS);
+
+  for (const path of activePaths) {
     const prevVal = getNested(params.baseValue, path, undefined);
     const nextVal = getNested(params.draft, path, undefined);
     if (JSON.stringify(prevVal) !== JSON.stringify(nextVal) && nextVal !== undefined) {
@@ -372,6 +415,12 @@ function buildOpsFromDraft(params: {
     }
   }
   for (const mirror of MIRRORED_TO_EXPERIMENT) {
+    const scope = mirror.src[0];
+    const shouldSync =
+      params.page === 'all' ||
+      (params.page === 'decision' && scope === 'decision') ||
+      (params.page === 'general' && scope === 'sidecar');
+    if (!shouldSync) continue;
     const prevVal = getNested(params.baseValue, mirror.src, undefined);
     const nextVal = getNested(params.draft, mirror.src, undefined);
     if (JSON.stringify(prevVal) !== JSON.stringify(nextVal) && nextVal !== undefined) {
@@ -382,21 +431,26 @@ function buildOpsFromDraft(params: {
       });
     }
   }
-  if (params.clearDecisionApiKey) {
-    ops.push({ op: 'unset', path: ['decision', 'apiKey'] });
-  } else if (params.decisionApiKeyInput.trim().length > 0) {
-    ops.push({ op: 'set', path: ['decision', 'apiKey'], value: params.decisionApiKeyInput.trim() });
+  if (params.page === 'decision' || params.page === 'all') {
+    if (params.clearDecisionApiKey) {
+      ops.push({ op: 'unset', path: ['decision', 'apiKey'] });
+    } else if (params.decisionApiKeyInput.trim().length > 0) {
+      ops.push({ op: 'set', path: ['decision', 'apiKey'], value: params.decisionApiKeyInput.trim() });
+    }
   }
-  if (params.clearEmbeddingsApiKey) {
-    ops.push({ op: 'unset', path: ['embeddings', 'apiKey'] });
-  } else if (params.embeddingsApiKeyInput.trim().length > 0) {
-    ops.push({ op: 'set', path: ['embeddings', 'apiKey'], value: params.embeddingsApiKeyInput.trim() });
+  if (params.page === 'embeddings' || params.page === 'all') {
+    if (params.clearEmbeddingsApiKey) {
+      ops.push({ op: 'unset', path: ['embeddings', 'apiKey'] });
+    } else if (params.embeddingsApiKeyInput.trim().length > 0) {
+      ops.push({ op: 'set', path: ['embeddings', 'apiKey'], value: params.embeddingsApiKeyInput.trim() });
+    }
   }
   return ops;
 }
 
 function CompanionSettingsPanel(props: CompanionPanelProps) {
   const { ctx, form } = props;
+  const pageMode: CompanionSectionPage = props.page ?? 'general';
   const zh = isZhLocale(ctx);
 
   const [snapshot, setSnapshot] = React.useState<ConfigFormSnapshot>(() => form.getSnapshot());
@@ -410,6 +464,10 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
   const [clearEmbeddingsApiKey, setClearEmbeddingsApiKey] = React.useState(false);
   const [catalogChoices, setCatalogChoices] = React.useState<ModelCatalogChoice[]>([]);
   const [utterancesText, setUtterancesText] = React.useState('');
+  const [activeTab, setActiveTab] = React.useState<'general' | 'decision' | 'embeddings'>('general');
+
+  const activePage: 'general' | 'decision' | 'embeddings' =
+    pageMode === 'all' ? activeTab : pageMode;
 
   React.useEffect(() => {
     const syncFromForm = () => {
@@ -484,6 +542,7 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
   const handleSave = async () => {
     if (readonly || saving) return;
     const ops = buildOpsFromDraft({
+      page: pageMode,
       baseValue: snapshot.value ?? {},
       draft,
       decisionApiKeyInput,
@@ -653,141 +712,282 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
   };
 
   const hasChanges = dirty || clearDecisionApiKey || clearEmbeddingsApiKey || decisionApiKeyInput.trim().length > 0 || embeddingsApiKeyInput.trim().length > 0;
+  const selectedEmbProtocol = String(getNested(draft, ['embeddings', 'protocol'], 'auto') ?? 'auto');
+  const embUrlPlaceholder =
+    selectedEmbProtocol === 'ollama'
+      ? 'http://127.0.0.1:11434'
+      : selectedEmbProtocol === 'gemini'
+        ? 'https://generativelanguage.googleapis.com/v1beta'
+        : selectedEmbProtocol === 'dashscope'
+          ? 'https://dashscope.aliyuncs.com'
+          : selectedEmbProtocol === 'cohere'
+            ? 'https://api.cohere.com/v2'
+            : 'https://api.openai.com/v1';
+
+  const selectedDecisionBackend = String(getNested(draft, ['decision', 'backend'], 'dsh_llm') ?? 'dsh_llm');
+  const decisionEndpointPlaceholder =
+    selectedDecisionBackend === 'ollama'
+      ? 'http://127.0.0.1:11434'
+      : selectedDecisionBackend === 'openai_chat'
+        ? 'https://api.openai.com/v1'
+        : 'https://your-classifier-host/v1/score (Laya / JEV / Rerank)';
 
   return h('div', { className: 'dcl-settings-root' },
-    // Banner: Usage Guide & QQ Group Info & WebUI Monitor note
-    h('div', { className: 'dcl-banner' },
-      h('div', { className: 'dcl-banner-title' },
-        zh ? '陪伴引擎用法与 QQ 群回复说明（WebUI 已设为纯监控台）' : 'Companion Guide & QQ Group Behavior (WebUI is Monitoring-Only)',
-      ),
-      h('div', { className: 'dcl-banner-text' },
-        zh
-          ? '1) 为什么 QQ 群里不经常主动说话：当前 QQ 官方机器人 (@xmanrui/dsh-im) 仅在群成员 @机器人 时投递事件，非 @ 的群消息不会发给 DSH，且官方限制被动回复次数。只有具备全量群消息权限的适配器才会触发决策模型自动插话。'
-          : '1) Why QQ group speech stays quiet without @mentions: Official QQ Bot (@xmanrui/dsh-im) only delivers @bot messages and enforces passive reply caps.',
-      ),
-      h('div', { className: 'dcl-banner-text' },
-        zh
-          ? '2) 所有模型与参数都在此保存后即时热重载；WebUI (:3789) 仅作只读监控（查看记忆谱系、上下文预算、社交场域与诊断日志）。'
-          : '2) Changes saved here hot-reload live without restarting DSH. The WebUI (:3789) is strictly read-only telemetry.',
-      ),
-      h('div', { className: 'dcl-inline-row', style: { marginTop: '4px' } },
-        h('a', {
-          className: 'dcl-btn dcl-btn-mini',
-          href: 'http://127.0.0.1:3789',
-          target: '_blank',
-          rel: 'noopener noreferrer',
-          style: { textDecoration: 'none' },
-        }, zh ? '打开 WebUI 监控台 (127.0.0.1:3789)' : 'Open WebUI Monitor (127.0.0.1:3789)'),
-      ),
-    ),
+    pageMode === 'all'
+      ? h('div', { className: 'dcl-tabs' },
+          h('button', {
+            type: 'button',
+            className: `dcl-tab ${activePage === 'general' ? 'dcl-tab-active' : ''}`,
+            onClick: () => setActiveTab('general'),
+          }, zh ? '核心与人设' : 'Core & Persona'),
+          h('button', {
+            type: 'button',
+            className: `dcl-tab ${activePage === 'decision' ? 'dcl-tab-active' : ''}`,
+            onClick: () => setActiveTab('decision'),
+          }, zh ? '决策模型 (独立直连)' : 'Decision Model'),
+          h('button', {
+            type: 'button',
+            className: `dcl-tab ${activePage === 'embeddings' ? 'dcl-tab-active' : ''}`,
+            onClick: () => setActiveTab('embeddings'),
+          }, zh ? '向量模型 (独立直连)' : 'Embedding Model'),
+        )
+      : null,
 
-    // Section 1: Main Model & Decision Model
-    h('div', { className: 'dcl-card' },
-      h('div', { className: 'dcl-card-head' },
-        h('div', { className: 'dcl-card-title' }, zh ? '主对话与决策模型 (Main & Decision)' : 'Main & Decision Models'),
-        h('div', { className: 'dcl-card-desc' }, zh ? '配置主动意愿打分小模型与主对话路由' : 'Decision scorer & main route overrides'),
-      ),
-      h('div', { className: 'dcl-grid' },
-        renderModelQuickPick('llmRoute', zh ? '主对话路由快捷选择 (留空则跟随当前会话/默认模型)' : 'Main Route Quick-Pick (blank = follow session)'),
-        renderTextField({ label: zh ? '主对话 Provider 覆盖' : 'Main Provider Override', path: ['llmRoute', 'provider'], placeholder: 'e.g. deepseek / openai' }),
-        renderTextField({ label: zh ? '主对话 Model 覆盖' : 'Main Model Override', path: ['llmRoute', 'model'], placeholder: 'e.g. deepseek-chat' }),
-
-        renderToggle({
-          label: zh ? '启用 Pre-Decision 决策门控' : 'Enable Pre-Decision Gate',
-          path: ['decision', 'enabled'],
-          hint: zh ? '在群聊未 @ 或连续碎句合并时使用决策模型打分，节省主模型开销。' : 'Scores group willingness & burst completeness before invoking main LLM.',
-        }),
-        renderSelectField({
-          label: zh ? '决策后端 (decision.backend)' : 'Decision Backend',
-          path: ['decision', 'backend'],
-          options: [
-            { value: 'dsh_llm', label: 'dsh_llm (DSH 轻量决策模型)' },
-            { value: 'http_classifier', label: 'http_classifier (外部打分 API)' },
-            { value: 'local_onnx', label: 'local_onnx (Python 边车 ONNX)' },
-            { value: 'rule_only', label: 'rule_only (0ms 纯规则)' },
-          ],
-        }),
-        renderModelQuickPick('decision', zh ? '专用决策模型快捷选择 (推荐 Flash / 0.5B-4B / Mini 模型)' : 'Decision Model Quick-Pick (fast/mini model recommended)'),
-        renderTextField({ label: zh ? '决策模型 Provider' : 'Decision Provider', path: ['decision', 'provider'], placeholder: zh ? '留空跟随主路由/多角色路由' : 'blank = fallback route' }),
-        renderTextField({ label: zh ? '决策模型 Model' : 'Decision Model', path: ['decision', 'model'], placeholder: zh ? '例如 deepseek-chat / gpt-4o-mini' : 'e.g. gpt-4o-mini' }),
-        renderNumField({ label: zh ? '群聊插话意愿阈值 (0~1)' : 'Group Reply Threshold (0..1)', path: ['decision', 'groupReplyThreshold'], min: 0, max: 1, step: 0.05, hint: zh ? '越低越容易主动插话' : 'Lower = more frequent interjections' }),
-        renderNumField({ label: zh ? '防抖语义完整度阈值 (0~1)' : 'Debounce Completeness Threshold', path: ['decision', 'debounceCompleteThreshold'], min: 0, max: 1, step: 0.05 }),
-        renderNumField({ label: zh ? '决策最大 Output Tokens' : 'Decision Max Tokens', path: ['decision', 'maxTokens'], min: 32, max: 128, step: 4 }),
-        renderNumField({ label: zh ? '决策超时 (ms)' : 'Decision Timeout (ms)', path: ['decision', 'timeoutMs'], min: 100, max: 15000, step: 100 }),
-        renderTextField({ label: zh ? 'HTTP 分类器 Endpoint URL' : 'HTTP Classifier URL', path: ['decision', 'endpointUrl'], placeholder: 'https://...', full: true }),
-        h('div', { className: 'dcl-field' },
-          h('label', { className: 'dcl-label' },
-            h('span', null, zh ? 'HTTP 分类器 API Key (只写不回显)' : 'Decision API Key (write-only)'),
-            h('button', {
-              type: 'button',
-              className: 'dcl-btn dcl-btn-mini',
-              disabled: readonly,
-              onClick: () => {
-                setDecisionApiKeyInput('');
-                setClearDecisionApiKey((v) => !v);
-                setDirty(true);
-              },
-            }, clearDecisionApiKey ? (zh ? '已标记清除' : 'Will Clear') : (zh ? '清除已存 Key' : 'Clear Key')),
+    activePage === 'general'
+      ? h(React.Fragment, null,
+          // Banner: Usage Guide & QQ Group Info & WebUI Monitor note
+          h('div', { className: 'dcl-banner' },
+            h('div', { className: 'dcl-banner-title' },
+              zh ? '陪伴引擎用法与 QQ 群回复说明（WebUI 已设为纯监控台）' : 'Companion Guide & QQ Group Behavior (WebUI is Monitoring-Only)',
+            ),
+            h('div', { className: 'dcl-banner-text' },
+              zh
+                ? '1) 为什么 QQ 群里不经常主动说话：当前 QQ 官方机器人 (@xmanrui/dsh-im) 仅在群成员 @机器人 时投递事件，非 @ 的群消息不会发给 DSH，且官方限制被动回复次数。只有具备全量群消息权限的适配器才会触发决策模型自动插话。'
+                : '1) Why QQ group speech stays quiet without @mentions: Official QQ Bot (@xmanrui/dsh-im) only delivers @bot messages and enforces passive reply caps.',
+            ),
+            h('div', { className: 'dcl-banner-text' },
+              zh
+                ? '2) 决策模型与向量模型已拆分为左侧独立配置页，支持直连外部常用协议（不走 DSH 核心管线）并可保留回退至 DSH 的路径；此处修改保存后即时热重载，WebUI (:3789) 仅作只读监控。'
+                : '2) Decision Model and Embedding Model now have dedicated settings pages on the left (supporting direct protocols bypassing DSH core pipeline with DSH fallback). Changes hot-reload live; WebUI (:3789) is read-only.',
+            ),
+            h('div', { className: 'dcl-inline-row', style: { marginTop: '4px' } },
+              h('a', {
+                className: 'dcl-btn dcl-btn-mini',
+                href: 'http://127.0.0.1:3789',
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                style: { textDecoration: 'none' },
+              }, zh ? '打开 WebUI 监控台 (127.0.0.1:3789)' : 'Open WebUI Monitor (127.0.0.1:3789)'),
+            ),
           ),
-          h('input', {
-            className: 'dcl-input',
-            type: 'password',
-            disabled: readonly || clearDecisionApiKey,
-            value: decisionApiKeyInput,
-            placeholder: zh ? '留空则保留现有密钥' : 'Leave blank to keep stored secret',
-            onChange: (e: any) => {
-              setDecisionApiKeyInput(e.target.value);
-              setDirty(true);
-            },
-          }),
-        ),
-        renderTextField({ label: zh ? 'HTTP 分类器 Key 环境变量' : 'Decision Key Env Var', path: ['decision', 'apiKeyEnv'], placeholder: 'e.g. DECISION_API_KEY' }),
-        renderTextField({ label: zh ? '本地 ONNX 模型路径' : 'Local ONNX Path', path: ['decision', 'onnxModelPath'], placeholder: '/path/to/model.onnx', full: true }),
-      ),
-    ),
 
-    // Section 2: Embeddings
-    h('div', { className: 'dcl-card' },
-      h('div', { className: 'dcl-card-head' },
-        h('div', { className: 'dcl-card-title' }, zh ? '向量嵌入模型 (Embeddings)' : 'Embedding Model'),
-        h('div', { className: 'dcl-card-desc' }, zh ? '配置长期记忆混合检索的语义向量模型' : 'Dense vector retrieval for LivingMemory'),
-      ),
-      h('div', { className: 'dcl-grid' },
-        renderTextField({ label: zh ? 'Embedding API Base URL' : 'Embedding Base URL', path: ['embeddings', 'baseUrl'], placeholder: 'https://api.openai.com/v1', hint: zh ? '留空时自动降级为零依赖本地 CJK/Latin 哈希向量。' : 'Blank = zero-dep local hash embedder.', full: true }),
-        renderTextField({ label: zh ? 'Embedding 模型名称' : 'Embedding Model', path: ['embeddings', 'model'], placeholder: 'text-embedding-3-small / BAAI/bge-m3' }),
-        h('div', { className: 'dcl-field' },
-          h('label', { className: 'dcl-label' },
-            h('span', null, zh ? 'Embedding API Key (只写不回显)' : 'Embedding API Key (write-only)'),
-            h('button', {
-              type: 'button',
-              className: 'dcl-btn dcl-btn-mini',
-              disabled: readonly,
-              onClick: () => {
-                setEmbeddingsApiKeyInput('');
-                setClearEmbeddingsApiKey((v) => !v);
-                setDirty(true);
-              },
-            }, clearEmbeddingsApiKey ? (zh ? '已标记清除' : 'Will Clear') : (zh ? '清除已存 Key' : 'Clear Key')),
+          // Main Dialogue Route Card
+          h('div', { className: 'dcl-card' },
+            h('div', { className: 'dcl-card-head' },
+              h('div', { className: 'dcl-card-title' }, zh ? '主对话模型路由 (Main Dialogue Route)' : 'Main Dialogue Route'),
+              h('div', { className: 'dcl-card-desc' }, zh ? '留空时跟随当前 DSH 会话默认模型' : 'Leave blank to follow active DSH session model'),
+            ),
+            h('div', { className: 'dcl-grid' },
+              renderModelQuickPick('llmRoute', zh ? '主对话路由快捷选择 (可选)' : 'Main Route Quick-Pick (optional)'),
+              renderTextField({ label: zh ? '主对话 Provider 覆盖' : 'Main Provider Override', path: ['llmRoute', 'provider'], placeholder: 'e.g. deepseek / openai' }),
+              renderTextField({ label: zh ? '主对话 Model 覆盖' : 'Main Model Override', path: ['llmRoute', 'model'], placeholder: 'e.g. deepseek-chat' }),
+            ),
           ),
-          h('input', {
-            className: 'dcl-input',
-            type: 'password',
-            disabled: readonly || clearEmbeddingsApiKey,
-            value: embeddingsApiKeyInput,
-            placeholder: zh ? '留空则保留现有密钥' : 'Leave blank to keep stored secret',
-            onChange: (e: any) => {
-              setEmbeddingsApiKeyInput(e.target.value);
-              setDirty(true);
-            },
-          }),
-        ),
-        renderTextField({ label: zh ? 'API Key 环境变量名' : 'API Key Env Var', path: ['embeddings', 'apiKeyEnv'], placeholder: 'OPENAI_API_KEY' }),
-        renderNumField({ label: zh ? '本地哈希回退维度' : 'Local Fallback Dims', path: ['embeddings', 'localDims'], min: 32, max: 4096, step: 32 }),
-      ),
-    ),
+        )
+      : null,
 
-    // Section 3: L0 Persona
-    h('div', { className: 'dcl-card' },
+    activePage === 'decision'
+      ? h(React.Fragment, null,
+          h('div', { className: 'dcl-banner' },
+            h('div', { className: 'dcl-banner-title' },
+              zh ? '独立决策模型配置（支持直连外部协议，不走 DSH 核心管线）' : 'Standalone Decision Model Config (Direct Protocols + DSH Fallback)',
+            ),
+            h('div', { className: 'dcl-banner-text' },
+              zh
+                ? '可独立直连 OpenAI 兼容小模型、Ollama 本地模型或 Laya / JEV / Reranker 专用打分分类器（直接由插件发起轻量 HTTP 请求，不经过 DSH 主管线）。默认回退至 DSH 轻量模型 (dsh_llm) 与 0ms 本地规则兜底。'
+                : 'Directly invoke OpenAI-compatible small LLMs, Ollama, or dedicated Laya / JEV / Reranker HTTP classifiers without passing through DSH core pipeline, with optional fallback to DSH ctx.llm and 0ms rule gate.',
+            ),
+          ),
+          h('div', { className: 'dcl-card' },
+            h('div', { className: 'dcl-card-head' },
+              h('div', { className: 'dcl-card-title' }, zh ? '协议与独立端点 (Direct Endpoint & Protocol)' : 'Protocol & Direct Endpoint'),
+              h('div', { className: 'dcl-card-desc' }, zh ? '支持 dsh_llm / OpenAI Chat / Ollama / Laya / JEV / ONNX' : 'Supports dsh_llm, OpenAI Chat, Ollama, Laya, JEV & ONNX'),
+            ),
+            h('div', { className: 'dcl-grid' },
+              renderToggle({
+                label: zh ? '启用 Pre-Decision 决策门控' : 'Enable Pre-Decision Gate',
+                path: ['decision', 'enabled'],
+                hint: zh ? '在群聊未 @ 或连续碎句合并时预先打分过滤，避免误唤醒高思考主模型。' : 'Scores group willingness & burst completeness before waking the main LLM.',
+              }),
+              renderSelectField({
+                label: zh ? '决策后端模式 (decision.backend)' : 'Decision Backend',
+                path: ['decision', 'backend'],
+                options: [
+                  { value: 'dsh_llm', label: zh ? 'dsh_llm (默认：走 DSH 轻量路由并关闭思考)' : 'dsh_llm (Default: DSH route, thinking OFF)' },
+                  { value: 'openai_chat', label: zh ? 'openai_chat (独立直连 OpenAI 兼容 /chat/completions)' : 'openai_chat (Direct OpenAI-compatible /chat/completions)' },
+                  { value: 'ollama', label: zh ? 'ollama (独立直连本地 Ollama /api/chat)' : 'ollama (Direct Ollama /api/chat)' },
+                  { value: 'http_classifier', label: zh ? 'http_classifier (外部专用分类器：Laya / JEV / Rerank)' : 'http_classifier (Laya / JEV / Rerank classifier)' },
+                  { value: 'local_onnx', label: zh ? 'local_onnx (Python 边车 ONNX / 线性校准)' : 'local_onnx (Python Sidecar ONNX)' },
+                  { value: 'rule_only', label: zh ? 'rule_only (0ms 纯本地规则)' : 'rule_only (0ms rule fallback)' },
+                ],
+              }),
+              renderSelectField({
+                label: zh ? 'HTTP 分类器协议适配 (decision.httpProtocol)' : 'Classifier Protocol (http_classifier)',
+                path: ['decision', 'httpProtocol'],
+                hint: zh ? '仅当后端为 http_classifier 时生效：自适应 Laya / JEV / Cross-Encoder 返回格式。' : 'Used when backend=http_classifier to adapt Laya, JEV, or Reranker payloads.',
+                options: [
+                  { value: 'auto', label: zh ? 'auto (自动兼容通用 JSON / HF / Laya / JEV)' : 'auto (Generic / HF / Laya / JEV)' },
+                  { value: 'laya', label: zh ? 'laya (Laya 专用打分与 should_reply 协议)' : 'laya (Laya dedicated scoring protocol)' },
+                  { value: 'jev', label: zh ? 'jev (JEV / Cross-Encoder 相关性打分协议)' : 'jev (JEV / Cross-Encoder scoring protocol)' },
+                  { value: 'rerank', label: zh ? 'rerank (BGE / Jina / Cohere Reranker 协议)' : 'rerank (Reranker relevance_score protocol)' },
+                ],
+              }),
+              renderToggle({
+                label: zh ? '直连失败时回退到 DSH 管线 (fallbackToDshOnError)' : 'Fallback to DSH Pipeline on Error',
+                path: ['decision', 'fallbackToDshOnError'],
+                hint: zh ? '开启后，外部直连超时/报错时自动回退给 DSH 轻量模型打分，再退回 0ms 规则。' : 'When enabled, direct backend failures gracefully fall back to DSH ctx.llm before rule_only.',
+              }),
+              renderTextField({
+                label: zh ? '独立直连 Endpoint / Base URL' : 'Direct Endpoint / Base URL',
+                path: ['decision', 'endpointUrl'],
+                placeholder: decisionEndpointPlaceholder,
+                hint: zh ? 'OpenAI 填 https://host/v1；Ollama 填 http://127.0.0.1:11434；Laya/JEV 填完整打分接口 URL。' : 'Base URL for OpenAI/Ollama, or full scoring URL for Laya/JEV.',
+                full: true,
+              }),
+              renderTextField({
+                label: zh ? '决策模型名称 (decision.model)' : 'Decision Model Name',
+                path: ['decision', 'model'],
+                placeholder: zh ? '例如 qwen2.5-0.5b / gpt-4o-mini / laya-scorer' : 'e.g. qwen2.5-0.5b / gpt-4o-mini',
+              }),
+              h('div', { className: 'dcl-field' },
+                h('label', { className: 'dcl-label' },
+                  h('span', null, zh ? '独立接口 API Key (只写不回显)' : 'Decision API Key (write-only)'),
+                  h('button', {
+                    type: 'button',
+                    className: 'dcl-btn dcl-btn-mini',
+                    disabled: readonly,
+                    onClick: () => {
+                      setDecisionApiKeyInput('');
+                      setClearDecisionApiKey((v) => !v);
+                      setDirty(true);
+                    },
+                  }, clearDecisionApiKey ? (zh ? '已标记清除' : 'Will Clear') : (zh ? '清除已存 Key' : 'Clear Key')),
+                ),
+                h('input', {
+                  className: 'dcl-input',
+                  type: 'password',
+                  disabled: readonly || clearDecisionApiKey,
+                  value: decisionApiKeyInput,
+                  placeholder: zh ? '留空则保留现有密钥' : 'Leave blank to keep stored secret',
+                  onChange: (e: any) => {
+                    setDecisionApiKeyInput(e.target.value);
+                    setDirty(true);
+                  },
+                }),
+              ),
+              renderTextField({ label: zh ? 'API Key 环境变量名' : 'Decision Key Env Var', path: ['decision', 'apiKeyEnv'], placeholder: 'e.g. DECISION_API_KEY' }),
+            ),
+          ),
+          h('div', { className: 'dcl-card' },
+            h('div', { className: 'dcl-card-head' },
+              h('div', { className: 'dcl-card-title' }, zh ? 'DSH 回退路由与门控阈值 (DSH Fallback & Thresholds)' : 'DSH Fallback Route & Thresholds'),
+              h('div', { className: 'dcl-card-desc' }, zh ? '仅走 DSH 轻量路径或回退 DSH 时使用此处 Provider；阈值对所有模式生效' : 'DSH route fallback & scoring thresholds'),
+            ),
+            h('div', { className: 'dcl-grid' },
+              renderModelQuickPick('decision', zh ? 'DSH 回退路由快捷填充 (当 backend=dsh_llm 或触发回退时使用)' : 'DSH Fallback Route Quick-Pick'),
+              renderTextField({ label: zh ? 'DSH 回退 Provider' : 'DSH Fallback Provider', path: ['decision', 'provider'], placeholder: zh ? '留空跟随主对话/多角色路由' : 'blank = follow main route' }),
+              renderNumField({ label: zh ? '群聊插话意愿阈值 (0~1)' : 'Group Reply Threshold (0..1)', path: ['decision', 'groupReplyThreshold'], min: 0, max: 1, step: 0.05, hint: zh ? '越低越容易主动插话' : 'Lower = more frequent interjections' }),
+              renderNumField({ label: zh ? '防抖语义完整度阈值 (0~1)' : 'Debounce Completeness Threshold', path: ['decision', 'debounceCompleteThreshold'], min: 0, max: 1, step: 0.05 }),
+              renderNumField({ label: zh ? '决策最大 Output Tokens' : 'Decision Max Tokens', path: ['decision', 'maxTokens'], min: 32, max: 128, step: 4 }),
+              renderNumField({ label: zh ? '决策超时 (ms)' : 'Decision Timeout (ms)', path: ['decision', 'timeoutMs'], min: 100, max: 15000, step: 100 }),
+              renderTextField({ label: zh ? '本地 ONNX 模型路径' : 'Local ONNX Path', path: ['decision', 'onnxModelPath'], placeholder: '/path/to/model.onnx', full: true }),
+            ),
+          ),
+        )
+      : null,
+
+    activePage === 'embeddings'
+      ? h(React.Fragment, null,
+          h('div', { className: 'dcl-banner' },
+            h('div', { className: 'dcl-banner-title' },
+              zh ? '独立向量嵌入模型配置（多协议直连，不走 DSH 核心管线）' : 'Standalone Embedding Model Config (Multi-Protocol Direct)',
+            ),
+            h('div', { className: 'dcl-banner-text' },
+              zh
+                ? '插件按所选协议直接向向量服务端点发起编码请求用于 LivingMemory 混合检索，完全不走 DSH 核心推理管线。未配置或远端异常时自动切换为零依赖本地 CJK/Latin 哈希向量，并通过 modelId 隔离防止空间混用。'
+                : 'Directly encodes memories via OpenAI, Ollama, Gemini, DashScope, or Cohere HTTP protocols without routing through DSH core pipeline. Degrades safely to local hash vectors with isolated modelId.',
+            ),
+          ),
+          h('div', { className: 'dcl-card' },
+            h('div', { className: 'dcl-card-head' },
+              h('div', { className: 'dcl-card-title' }, zh ? '向量协议与独立连接参数 (Embeddings)' : 'Embedding Protocol & Connection'),
+              h('div', { className: 'dcl-card-desc' }, zh ? '兼容 OpenAI / Ollama / Gemini / DashScope / Cohere / 本地哈希' : 'OpenAI, Ollama, Gemini, DashScope, Cohere & Local Hash'),
+            ),
+            h('div', { className: 'dcl-grid' },
+              renderSelectField({
+                label: zh ? '向量模型协议 (embeddings.protocol)' : 'Embedding Protocol',
+                path: ['embeddings', 'protocol'],
+                options: [
+                  { value: 'auto', label: zh ? 'auto (自动按 URL 识别，无配置时本地哈希)' : 'auto (Infer from URL; local hash when blank)' },
+                  { value: 'openai', label: 'openai (/embeddings：OpenAI / SiliconFlow / vLLM / OneAPI / Jina v1)' },
+                  { value: 'ollama', label: 'ollama (Ollama /api/embed & /api/embeddings)' },
+                  { value: 'gemini', label: 'gemini (Google Gemini :batchEmbedContents)' },
+                  { value: 'dashscope', label: zh ? 'dashscope (阿里云百炼原生 Embeddings 接口)' : 'dashscope (Alibaba DashScope native API)' },
+                  { value: 'cohere', label: 'cohere (Cohere v2 /embed)' },
+                  { value: 'local_hash', label: zh ? 'local_hash (纯本地零依赖 CJK/Latin 哈希向量)' : 'local_hash (Offline deterministic hash)' },
+                ],
+              }),
+              renderTextField({
+                label: zh ? '向量模型名称 (embeddings.model)' : 'Embedding Model Name',
+                path: ['embeddings', 'model'],
+                placeholder: 'text-embedding-3-small / BAAI/bge-m3 / nomic-embed-text',
+              }),
+              renderTextField({
+                label: zh ? 'API Base URL / Endpoint' : 'API Base URL / Endpoint',
+                path: ['embeddings', 'baseUrl'],
+                placeholder: embUrlPlaceholder,
+                hint: zh ? '留空时若未选择特定协议或无模型，则自动回退到本地哈希；Ollama 默认 http://127.0.0.1:11434。' : 'Blank URL falls back to protocol default or local hash.',
+                full: true,
+              }),
+              h('div', { className: 'dcl-field' },
+                h('label', { className: 'dcl-label' },
+                  h('span', null, zh ? 'Embedding API Key (只写不回显)' : 'Embedding API Key (write-only)'),
+                  h('button', {
+                    type: 'button',
+                    className: 'dcl-btn dcl-btn-mini',
+                    disabled: readonly,
+                    onClick: () => {
+                      setEmbeddingsApiKeyInput('');
+                      setClearEmbeddingsApiKey((v) => !v);
+                      setDirty(true);
+                    },
+                  }, clearEmbeddingsApiKey ? (zh ? '已标记清除' : 'Will Clear') : (zh ? '清除已存 Key' : 'Clear Key')),
+                ),
+                h('input', {
+                  className: 'dcl-input',
+                  type: 'password',
+                  disabled: readonly || clearEmbeddingsApiKey,
+                  value: embeddingsApiKeyInput,
+                  placeholder: zh ? '留空则保留现有密钥' : 'Leave blank to keep stored secret',
+                  onChange: (e: any) => {
+                    setEmbeddingsApiKeyInput(e.target.value);
+                    setDirty(true);
+                  },
+                }),
+              ),
+              renderTextField({ label: zh ? 'API Key 环境变量名' : 'API Key Env Var', path: ['embeddings', 'apiKeyEnv'], placeholder: 'OPENAI_API_KEY' }),
+              renderNumField({ label: zh ? '目标输出维度 (0=模型默认)' : 'Output Dims (0 = native)', path: ['embeddings', 'outputDims'], min: 0, max: 8192, step: 64 }),
+              renderNumField({ label: zh ? '请求超时 (ms)' : 'Timeout (ms)', path: ['embeddings', 'timeoutMs'], min: 200, max: 30000, step: 200 }),
+              renderNumField({ label: zh ? '本地哈希回退维度' : 'Local Fallback Dims', path: ['embeddings', 'localDims'], min: 32, max: 4096, step: 32 }),
+            ),
+          ),
+        )
+      : null,
+
+    activePage === 'general'
+      ? h(React.Fragment, null,
+          // Section 3: L0 Persona
+          h('div', { className: 'dcl-card' },
       h('div', { className: 'dcl-card-head' },
         h('div', { className: 'dcl-card-title' }, zh ? '核心人设 L0 (Persona Identity)' : 'L0 Core Persona'),
         h('div', { className: 'dcl-card-desc' }, zh ? '定义稳定角色身份、说话底色与经典语料' : 'Frozen role prefix & style examples'),
@@ -939,6 +1139,8 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
         renderNumField({ label: zh ? '边车单轮预算 (ms)' : 'Sidecar Budget (ms)', path: ['sidecar', 'budgetMs'], min: 50, max: 5000, step: 25 }),
       ),
     ),
+        )
+      : null,
 
     // Sticky Footer
     h('div', { className: 'dcl-footer' },
@@ -1003,42 +1205,56 @@ export function apply(ctx: any) {
   ctx.effect?.(() => installStyles(), 'dsh-companion-lab: styles');
 
   const form: ConfigFormScope = ctx.configForms.get(NAMESPACE);
-  const labelFn = () => (isZhLocale(ctx) ? '陪伴引擎' : 'Companion Engine');
+  const labelGeneral = () => (isZhLocale(ctx) ? '陪伴引擎' : 'Companion Engine');
+  const labelDecision = () => (isZhLocale(ctx) ? '决策模型' : 'Decision Model');
+  const labelEmbeddings = () => (isZhLocale(ctx) ? '向量模型' : 'Embedding Model');
 
-  const renderSection = (slotProps: any) =>
+  const renderPage = (page: CompanionSectionPage) => (slotProps: any) =>
     h(CompanionSettingsErrorBoundary, { zh: isZhLocale(ctx) },
       h(CompanionSettingsPanel, {
         ctx,
         form,
         view: slotProps?.view,
+        page,
       }),
     );
 
   const renderPluginItem = (slotProps: any) => {
     if (slotProps?.view === 'summary') {
       return isZhLocale(ctx)
-        ? '陪伴引擎核心配置：主模型 / 决策模型、向量嵌入、L0 人设、群聊门控与认知演化参数。'
-        : 'Companion Engine settings: main/decision models, embeddings, L0 persona, group gates, and cognitive parameters.';
+        ? '陪伴引擎核心配置：L0 人设、群聊门控、认知演化，以及独立的决策模型与多协议向量嵌入模型。'
+        : 'Companion Engine settings: L0 persona, group gates, cognitive engine, and standalone Decision & Embedding model pages.';
     }
     return h(CompanionSettingsErrorBoundary, { zh: isZhLocale(ctx) },
-      h(CompanionSettingsPanel, { ctx, form }),
+      h(CompanionSettingsPanel, { ctx, form, page: 'all' }),
     );
   };
 
   ctx.effect?.(() => {
-    const stopSettings = ctx.slots.inject('settings.section', () =>
-      ctx.slots.register(
-        {
-          name: 'settings.section',
-          id: NAMESPACE,
-          order: 22,
-          label: labelFn,
-        },
-        renderSection,
+    const stops = [
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          { name: 'settings.section', id: NAMESPACE, order: 22, label: labelGeneral },
+          renderPage('general'),
+        ),
       ),
-    );
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          { name: 'settings.section', id: DECISION_SECTION_ID, order: 23, label: labelDecision },
+          renderPage('decision'),
+        ),
+      ),
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          { name: 'settings.section', id: EMBEDDINGS_SECTION_ID, order: 24, label: labelEmbeddings },
+          renderPage('embeddings'),
+        ),
+      ),
+    ];
     return () => {
-      if (typeof stopSettings === 'function') stopSettings();
+      for (const stop of stops) {
+        if (typeof stop === 'function') stop();
+      }
     };
   }, 'dsh-companion-lab: settings.section');
 
@@ -1051,7 +1267,7 @@ export function apply(ctx: any) {
               name: 'plugins.item',
               id: NAMESPACE,
               order: 30,
-              label: labelFn,
+              label: labelGeneral,
             },
             renderPluginItem,
           ),

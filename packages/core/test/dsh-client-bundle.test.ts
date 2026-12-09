@@ -126,14 +126,18 @@ test('dsh-companion-lab/client declares all accessed Cordis services and renders
 
   mod.apply(ctx);
   const section = registered.get('settings.section:dsh-companion-lab');
+  const decisionSection = registered.get('settings.section:dsh-companion-lab-decision');
+  const embeddingsSection = registered.get('settings.section:dsh-companion-lab-embeddings');
   assert.ok(section, 'settings.section entry should be registered');
+  assert.ok(decisionSection, 'standalone decision settings.section entry should be registered');
+  assert.ok(embeddingsSection, 'standalone embeddings settings.section entry should be registered');
   const pluginItem = registered.get('plugins.item:dsh-companion-lab');
   assert.ok(pluginItem, 'plugins.item entry should be registered');
 
   // Verify summary view
   assert.equal(typeof pluginItem.render({ view: 'summary' }), 'string');
 
-  // Verify loading, unavailable, and full ready settings UI render without throwing
+  // Verify loading, unavailable, and full ready settings UI render across all 3 independent pages
   currentStatus = 'loading';
   const loadingHtml = ReactDOMServer.renderToString(section.render({}));
   assert.match(loadingHtml, /正在加载陪伴引擎设置/);
@@ -144,11 +148,23 @@ test('dsh-companion-lab/client declares all accessed Cordis services and renders
 
   currentStatus = 'ready';
   const readyHtml = ReactDOMServer.renderToString(section.render({}));
-  assert.match(readyHtml, /主对话与决策模型/);
-  assert.match(readyHtml, /向量嵌入模型/);
+  assert.match(readyHtml, /主对话模型路由/);
   assert.match(readyHtml, /核心人设 L0/);
   assert.match(readyHtml, /群聊节奏与防抖合并/);
   assert.match(readyHtml, /认知引擎、护栏与边车/);
+
+  const decisionHtml = ReactDOMServer.renderToString(decisionSection.render({}));
+  assert.match(decisionHtml, /独立决策模型配置/);
+  assert.match(decisionHtml, /Laya/);
+  assert.match(decisionHtml, /JEV/);
+  assert.match(decisionHtml, /fallbackToDshOnError/);
+
+  const embeddingsHtml = ReactDOMServer.renderToString(embeddingsSection.render({}));
+  assert.match(embeddingsHtml, /独立向量嵌入模型配置/);
+  assert.match(embeddingsHtml, /Ollama/);
+  assert.match(embeddingsHtml, /Gemini/);
+  assert.match(embeddingsHtml, /DashScope/);
+  assert.match(embeddingsHtml, /Cohere/);
 
   // Accessing remote.session from inside the strict proxy must not throw
   assert.doesNotThrow(() => {

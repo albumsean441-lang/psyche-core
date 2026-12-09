@@ -135,33 +135,97 @@ export class LocalHashEmbeddingProvider implements EmbeddingProvider {
   }
 }
 
-export interface OpenAiEmbeddingConfig {
-  readonly baseUrl: string;
+export type EmbeddingProtocol =
+  | 'auto'
+  | 'openai'
+  | 'ollama'
+  | 'gemini'
+  | 'dashscope'
+  | 'cohere'
+  | 'local_hash';
+
+export interface RemoteEmbeddingConfig {
+  readonly protocol?: EmbeddingProtocol;
+  readonly baseUrl?: string;
   readonly apiKey?: string;
-  readonly model: string;
+  readonly model?: string;
   readonly dims?: number;
+  readonly outputDims?: number;
   readonly timeoutMs?: number;
   readonly fallback?: EmbeddingProvider;
   readonly fetchImpl?: typeof fetch;
 }
 
-export class OpenAiCompatibleEmbeddingProvider implements EmbeddingProvider {
+export type OpenAiEmbeddingConfig = RemoteEmbeddingConfig & {
+  readonly baseUrl: string;
+  readonly model: string;
+};
+
+function trimTrailingSlashes(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+export function resolveEmbeddingProtocol(opts?: {
+  readonly protocol?: EmbeddingProtocol;
+  readonly baseUrl?: string;
+  readonly model?: string;
+}): Exclude<EmbeddingProtocol, 'auto'> {
+  const explicit = opts?.protocol;
+  if (explicit && explicit !== 'auto') {
+    return explicit;
+  }
+  const baseUrl = (opts?.baseUrl ?? '').trim().toLowerCase();
+  const model = (opts?.model ?? '').trim();
+  if (!baseUrl && !model) return 'local_hash';
+  if (baseUrl.includes('11434') || baseUrl.includes('/api/embed')) {
+    return model ? 'ollama' : 'local_hash';
+  }
+  if (baseUrl.includes('generativelanguage.googleapis.com') || baseUrl.includes('batchembedcontents')) {
+    return model ? 'gemini' : 'local_hash';
+  }
+  if (baseUrl.includes('dashscope.aliyuncs.com') && !baseUrl.includes('/compatible-mode')) {
+    return model ? 'dashscope' : 'local_hash';
+  }
+  if (baseUrl.includes('api.cohere.') || baseUrl.endsWith('/v2/embed')) {
+    return model ? 'cohere' : 'local_hash';
+  }
+  if (baseUrl && model) {
+    return 'openai';
+  }
+  return 'local_hash';
+}
+
+export class MultiProtocolEmbeddingProvider implements EmbeddingProvider {
+  readonly protocol: Exclude<EmbeddingProtocol, 'auto' | 'local_hash'>;
   readonly modelId: string;
   readonly dims: number;
   private readonly baseUrl: string;
   private readonly apiKey: string | undefined;
   private readonly model: string;
+  private readonly outputDims: number | undefined;
   private readonly timeoutMs: number;
   private readonly fallback: EmbeddingProvider;
   private readonly fetchImpl: typeof fetch;
 
-  constructor(cfg: OpenAiEmbeddingConfig) {
-    this.baseUrl = cfg.baseUrl.replace(/\/+$/, '');
+  constructor(
+    cfg: RemoteEmbeddingConfig & {
+      readonly protocol: Exclude<EmbeddingProtocol, 'auto' | 'local_hash'>;
+      readonly model: string;
+    },
+  ) {
+    this.protocol = cfg.protocol;
+    const rawModel = cfg.model.trim();
+    this.model =
+      this.protocol === 'gemini' ? rawModel.replace(/^models\//i, '') : rawModel;
+    this.baseUrl = trimTrailingSlashes(cfg.baseUrl || defaultBaseUrlForProtocol(this.protocol));
     this.apiKey = cfg.apiKey;
-    this.model = cfg.model;
-    this.modelId = `openai:${cfg.model}`;
-    this.dims = cfg.dims ?? 1536;
-    this.timeoutMs = cfg.timeoutMs ?? 8000;
+    this.outputDims =
+      typeof cfg.outputDims === 'number' && Number.isFinite(cfg.outputDims) && cfg.outputDims > 0
+        ? Math.round(cfg.outputDims)
+        : undefined;
+    this.dims = this.outputDims ?? cfg.dims ?? (this.protocol === 'gemini' ? 768 : 1536);
+    this.modelId = `${this.protocol}:${this.model}`;
+    this.timeoutMs = Math.max(200, cfg.timeoutMs ?? 8000);
     this.fallback = cfg.fallback ?? new LocalHashEmbeddingProvider(128);
     this.fetchImpl = cfg.fetchImpl ?? fetch;
   }
@@ -174,37 +238,10 @@ export class OpenAiCompatibleEmbeddingProvider implements EmbeddingProvider {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      if (this.apiKey) {
-        headers.Authorization = `Bearer ${this.apiKey}`;
+      const vectors = await this.fetchVectors(texts, controller.signal);
+      if (vectors.length !== texts.length || vectors.some((v) => v.length === 0)) {
+        throw new Error('Malformed or empty embedding vector payload');
       }
-      const res = await this.fetchImpl(`${this.baseUrl}/embeddings`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: this.model,
-          input: [...texts],
-        }),
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const json = (await res.json()) as {
-        data?: Array<{ index?: number; embedding?: number[] }>;
-      };
-      if (!Array.isArray(json.data) || json.data.length !== texts.length) {
-        throw new Error('Malformed embeddings response payload');
-      }
-      const sorted = [...json.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-      const vectors = sorted.map((item) => {
-        if (!Array.isArray(item.embedding) || item.embedding.length === 0) {
-          throw new Error('Empty embedding vector returned');
-        }
-        return Float32Array.from(item.embedding);
-      });
       return {
         modelId: this.modelId,
         dims: vectors[0].length,
@@ -236,22 +273,234 @@ export class OpenAiCompatibleEmbeddingProvider implements EmbeddingProvider {
       fallbackUsed: batch.fallbackUsed,
     };
   }
+
+  private async postJson(
+    url: string,
+    body: unknown,
+    signal: AbortSignal,
+    extraHeaders?: Record<string, string>,
+  ): Promise<Response> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(extraHeaders ?? {}),
+    };
+    if (this.apiKey && !extraHeaders?.Authorization && !extraHeaders?.['x-goog-api-key']) {
+      headers.Authorization = `Bearer ${this.apiKey}`;
+    }
+    return this.fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+  }
+
+  private async fetchVectors(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
+    if (this.protocol === 'ollama') {
+      return this.fetchOllama(texts, signal);
+    }
+    if (this.protocol === 'gemini') {
+      return this.fetchGemini(texts, signal);
+    }
+    if (this.protocol === 'dashscope') {
+      return this.fetchDashScope(texts, signal);
+    }
+    if (this.protocol === 'cohere') {
+      return this.fetchCohere(texts, signal);
+    }
+    return this.fetchOpenAi(texts, signal);
+  }
+
+  private async fetchOpenAi(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
+    const url = /\/embeddings$/i.test(this.baseUrl) ? this.baseUrl : `${this.baseUrl}/embeddings`;
+    const res = await this.postJson(
+      url,
+      {
+        model: this.model,
+        input: [...texts],
+        ...(this.outputDims ? { dimensions: this.outputDims } : {}),
+      },
+      signal,
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = (await res.json()) as { data?: Array<{ index?: number; embedding?: number[] }> };
+    if (!Array.isArray(json.data) || json.data.length !== texts.length) {
+      throw new Error('Malformed OpenAI embeddings response payload');
+    }
+    const sorted = [...json.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    return sorted.map((item) => Float32Array.from(item.embedding ?? []));
+  }
+
+  private async fetchOllama(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
+    const embedUrl = /\/api\/embed(?:dings)?$/i.test(this.baseUrl)
+      ? this.baseUrl
+      : `${this.baseUrl}/api/embed`;
+    const res = await this.postJson(
+      embedUrl,
+      {
+        model: this.model,
+        input: [...texts],
+        ...(this.outputDims ? { dimensions: this.outputDims } : {}),
+      },
+      signal,
+    );
+    if (res.status === 404 && !embedUrl.endsWith('/api/embeddings')) {
+      const legacyUrl = `${this.baseUrl.replace(/\/api\/embed$/i, '')}/api/embeddings`;
+      const vectors: Float32Array[] = [];
+      for (const prompt of texts) {
+        const legacyRes = await this.postJson(legacyUrl, { model: this.model, prompt }, signal);
+        if (!legacyRes.ok) throw new Error(`HTTP ${legacyRes.status}`);
+        const legacyJson = (await legacyRes.json()) as { embedding?: number[] };
+        vectors.push(Float32Array.from(legacyJson.embedding ?? []));
+      }
+      return vectors;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = (await res.json()) as { embeddings?: number[][]; embedding?: number[] };
+    if (Array.isArray(json.embeddings)) {
+      return json.embeddings.map((row) => Float32Array.from(row ?? []));
+    }
+    if (Array.isArray(json.embedding) && texts.length === 1) {
+      return [Float32Array.from(json.embedding)];
+    }
+    throw new Error('Malformed Ollama embeddings payload');
+  }
+
+  private async fetchGemini(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
+    const url = /:(?:batchEmbedContents|embedContent)$/i.test(this.baseUrl)
+      ? this.baseUrl
+      : `${this.baseUrl}/models/${encodeURIComponent(this.model)}:batchEmbedContents`;
+    const extraHeaders: Record<string, string> = this.apiKey ? { 'x-goog-api-key': this.apiKey } : {};
+    const res = await this.postJson(
+      url,
+      {
+        requests: texts.map((text) => ({
+          model: `models/${this.model}`,
+          content: { parts: [{ text }] },
+          ...(this.outputDims ? { outputDimensionality: this.outputDims } : {}),
+        })),
+      },
+      signal,
+      extraHeaders,
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = (await res.json()) as {
+      embeddings?: Array<{ values?: number[] }>;
+      embedding?: { values?: number[] };
+    };
+    if (Array.isArray(json.embeddings)) {
+      return json.embeddings.map((row) => Float32Array.from(row?.values ?? []));
+    }
+    if (Array.isArray(json.embedding?.values) && texts.length === 1) {
+      return [Float32Array.from(json.embedding.values)];
+    }
+    throw new Error('Malformed Gemini embeddings payload');
+  }
+
+  private async fetchDashScope(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
+    if (this.baseUrl.toLowerCase().includes('/compatible-mode')) {
+      return this.fetchOpenAi(texts, signal);
+    }
+    const url = /\/services\/embeddings\//i.test(this.baseUrl)
+      ? this.baseUrl
+      : `${this.baseUrl}/api/v1/services/embeddings/text-embedding/text-embedding`;
+    const res = await this.postJson(
+      url,
+      {
+        model: this.model,
+        input: { texts: [...texts] },
+        parameters: {
+          text_type: 'document',
+          ...(this.outputDims ? { dimension: this.outputDims } : {}),
+        },
+      },
+      signal,
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = (await res.json()) as {
+      output?: { embeddings?: Array<{ text_index?: number; embedding?: number[] }> };
+    };
+    const items = json.output?.embeddings;
+    if (!Array.isArray(items) || items.length !== texts.length) {
+      throw new Error('Malformed DashScope embeddings payload');
+    }
+    const sorted = [...items].sort((a, b) => (a.text_index ?? 0) - (b.text_index ?? 0));
+    return sorted.map((item) => Float32Array.from(item.embedding ?? []));
+  }
+
+  private async fetchCohere(texts: readonly string[], signal: AbortSignal): Promise<Float32Array[]> {
+    const url = /\/embed$/i.test(this.baseUrl) ? this.baseUrl : `${this.baseUrl}/embed`;
+    const res = await this.postJson(
+      url,
+      {
+        model: this.model,
+        texts: [...texts],
+        input_type: 'search_document',
+        embedding_types: ['float'],
+      },
+      signal,
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = (await res.json()) as {
+      embeddings?: { float?: number[][] } | number[][];
+    };
+    const rows = Array.isArray(json.embeddings) ? json.embeddings : json.embeddings?.float;
+    if (!Array.isArray(rows) || rows.length !== texts.length) {
+      throw new Error('Malformed Cohere embeddings payload');
+    }
+    return rows.map((row) => Float32Array.from(row ?? []));
+  }
+}
+
+function defaultBaseUrlForProtocol(protocol: Exclude<EmbeddingProtocol, 'auto' | 'local_hash'>): string {
+  switch (protocol) {
+    case 'ollama':
+      return 'http://127.0.0.1:11434';
+    case 'gemini':
+      return 'https://generativelanguage.googleapis.com/v1beta';
+    case 'dashscope':
+      return 'https://dashscope.aliyuncs.com';
+    case 'cohere':
+      return 'https://api.cohere.com/v2';
+    case 'openai':
+    default:
+      return 'https://api.openai.com/v1';
+  }
+}
+
+export class OpenAiCompatibleEmbeddingProvider extends MultiProtocolEmbeddingProvider {
+  constructor(cfg: OpenAiEmbeddingConfig) {
+    super({
+      ...cfg,
+      protocol: 'openai',
+    });
+  }
 }
 
 export function createDefaultEmbeddingProvider(opts?: {
+  readonly protocol?: EmbeddingProtocol;
   readonly baseUrl?: string;
   readonly apiKey?: string;
   readonly model?: string;
   readonly localDims?: number;
+  readonly outputDims?: number;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
 }): EmbeddingProvider {
   const local = new LocalHashEmbeddingProvider(opts?.localDims ?? 128);
-  if (opts?.baseUrl && opts?.model) {
-    return new OpenAiCompatibleEmbeddingProvider({
-      baseUrl: opts.baseUrl,
-      apiKey: opts.apiKey,
-      model: opts.model,
-      fallback: local,
-    });
+  const resolvedProtocol = resolveEmbeddingProtocol(opts);
+  const model = opts?.model?.trim();
+  if (resolvedProtocol === 'local_hash' || !model) {
+    return local;
   }
-  return local;
+  return new MultiProtocolEmbeddingProvider({
+    protocol: resolvedProtocol,
+    baseUrl: opts?.baseUrl,
+    apiKey: opts?.apiKey,
+    model,
+    outputDims: opts?.outputDims,
+    timeoutMs: opts?.timeoutMs,
+    fallback: local,
+    fetchImpl: opts?.fetchImpl,
+  });
 }

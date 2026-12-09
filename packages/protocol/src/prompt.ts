@@ -11,7 +11,22 @@ export type TransparencyLevel = 'opaque' | 'reactive_honest' | 'proactive_transp
 export type EvolutionMode = 'off' | 'observe' | 'auto';
 export type GuardrailMode = 'suspended_research' | 'compliant_guarded';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max';
-export type DecisionBackendKind = 'dsh_llm' | 'http_classifier' | 'local_onnx' | 'rule_only';
+export type DecisionBackendKind =
+  | 'dsh_llm'
+  | 'openai_chat'
+  | 'ollama'
+  | 'http_classifier'
+  | 'local_onnx'
+  | 'rule_only';
+export type DecisionHttpProtocol = 'auto' | 'laya' | 'jev' | 'rerank';
+export type EmbeddingProtocol =
+  | 'auto'
+  | 'openai'
+  | 'ollama'
+  | 'gemini'
+  | 'dashscope'
+  | 'cohere'
+  | 'local_hash';
 
 export interface LlmChatMessage {
   readonly role: 'system' | 'user' | 'assistant';
@@ -179,6 +194,8 @@ export interface VolatileExperimentConfig {
   readonly reasoningEffort?: ReasoningEffort | null;
   readonly highThinkingMaxTokensFloor?: number;
   readonly decisionBackend?: DecisionBackendKind;
+  readonly decisionHttpProtocol?: DecisionHttpProtocol;
+  readonly decisionFallbackToDsh?: boolean;
   readonly decisionGroupThreshold?: number;
   readonly decisionDebounceThreshold?: number;
   readonly decisionMaxTokens?: number;
