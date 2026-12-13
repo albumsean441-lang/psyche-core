@@ -1,6 +1,6 @@
 # psyche-core (`dsh-companion-lab`)
 
-> **v0.3.0 · 开发者内部测试阶段（Developer Internal Beta）**  
+> **v0.3.1 · 开发者内部测试阶段（Developer Internal Beta）**
 > **LivingMemory v2 × Living Cognitive Engine** for **DeepSeek Harness (DSH `0.1.0-rc.5 .. 0.2.x`)** — 面向核心开发者与科研合作者的渠道无关认知陪伴实验运行时，内置七状态递归自改进（RSI）状态机、三阶认知蒸馏管线、Super-Agent 跨窗连续性与 WebUI 观测/治理控制台。
 
 [![Stage: Developer Internal Beta](https://img.shields.io/badge/Stage-Developer%20Internal%20Beta-D97706.svg)](#当前状态开发者内部测试阶段)
@@ -11,6 +11,15 @@
 ---
 
 ## 当前状态：开发者内部测试阶段
+
+### 0.3.1 运行与维护
+
+- 同一批消息折叠重试会复用摘要。后台维护保留宿主锁和保存方法的绑定，失败时只记录阶段与退避时间。单个算法请求失败时复用 Python 进程，健康检查失败时回收托管进程。
+- 群聊中同一角色、同一受众内的不同发言人分别跟踪。匿名发言不继承其他人的历史。跟踪状态保留在内存，重启后重新累积。时间引擎将未知预期标为 `INSUFFICIENT_PRIOR`。回访意向由当前消息中的明确线索估计，仅供下次间隔使用。指标用于实验，不代表真实心理测量。
+- 搭配 IM 0.1.1 后，工作台支持限时调整群聊阈值、当日额度和最短间隔。优先级从高到低依次为会话试验、群试验、常规配置。试验不重置当日用量。保持 `observe` 可只看建议。只有在 `auto` 下单独勾选的试验才会根据反馈临时提高阈值，最多提高 0.05。试验期间至少记录五次反馈，且拒绝至少两次或忽略占比达到 80% 才触发。建议来自群级反馈计数。
+- 新建治理快照的披露时间默认为空。IM 将回复生成与渠道回执分别记账，试运行和仅本地显示均不扣除 QQ 插话额度。
+
+检查旧摘要可运行 `python scripts/episode-repair.py <数据库路径>`。默认只读。需要合并时暂停写入，追加 `--backup <全新备份路径>`。脚本先备份并检查数据库，再将同权限、同会话及来源区间、相同正文和指纹的重复活动摘要标记为 `merged`。旧句柄和引用保留。需要撤销时追加 `--restore <批次UUID> --backup <另一个全新备份路径>`，仅恢复仍满足条件的该批记录。备份包含私人内容，请保存在受保护目录。
 
 > [!IMPORTANT]
 > 本项目目前正处于 **开发者内部测试阶段（Developer Internal Beta）**，主要面向核心开发者、科研合作者与 DSH 插件联调成员开放测试与评审。
@@ -73,7 +82,7 @@ export DSH_HOME="$(mktemp -d /tmp/dsh-psyche-beta.XXXXXX)"
 npm --prefix apps/webui ci
 npm run build
 npm pack
-dsh plugin --profile web add ./dsh-companion-lab-0.3.0.tgz
+dsh plugin --profile web add ./dsh-companion-lab-0.3.1.tgz
 
 # 或直接从 GitHub main 分支安装最新内测代码：
 # dsh plugin --profile web add github:albumsean441-lang/psyche-core

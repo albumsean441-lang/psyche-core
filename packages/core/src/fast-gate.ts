@@ -234,6 +234,7 @@ export class MinimalFastGate {
   }
 
   evaluateGroupGate(params: {
+    readonly localRule?: { readonly daily: number; readonly interval: number };
     readonly roleId: string;
     readonly audienceId: string;
     readonly speakerPersonId: string | null;
@@ -327,7 +328,7 @@ export class MinimalFastGate {
       const sinceLastSec = lastActMs > 0 ? Math.max(0, (params.nowMs - lastActMs) / 1000) : Infinity;
       const hasOpening = NATURAL_OPENING_RE.test(params.text);
 
-      if (row.usedToday >= this.cfg.groupInterjectMaxDaily) {
+      if (row.usedToday >= (params.localRule?.daily ?? this.cfg.groupInterjectMaxDaily)) {
         decision = {
           allow: false,
           actKind: 'skip',
@@ -336,7 +337,7 @@ export class MinimalFastGate {
           ledgerWeight: Number(weight.toFixed(4)),
           floodTriggered: false,
         };
-      } else if (sinceLastSec < this.cfg.groupInterjectMinIntervalSec) {
+      } else if (sinceLastSec < (params.localRule?.interval ?? this.cfg.groupInterjectMinIntervalSec)) {
         decision = {
           allow: false,
           actKind: 'skip',

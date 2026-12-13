@@ -341,6 +341,7 @@ describe('LivingMemory Hybrid Embeddings, Chain-of-Recall Graph & Real DSH Compa
         surface: { nodes: surfaceNodes, replaceGeneration: 0 },
         append(type, data, intent) {
           const seq = events.length;
+          assert.ok('start' in intent.surfaceOp);
           events.push({ seq, type, data, surfaceOp: intent.surfaceOp });
           const startIdx = surfaceNodes.indexOf(intent.surfaceOp.start);
           const endIdx = surfaceNodes.indexOf(intent.surfaceOp.end);

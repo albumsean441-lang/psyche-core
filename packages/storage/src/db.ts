@@ -1325,7 +1325,8 @@ export class CompanionStorage {
       ON CONFLICT(theta_hash) DO UPDATE SET
         user_disclosed_at = COALESCE(excluded.user_disclosed_at, governance_snapshots.user_disclosed_at),
         disclosure_channel = COALESCE(excluded.disclosure_channel, governance_snapshots.disclosure_channel),
-        is_silent_undated_shift = excluded.is_silent_undated_shift`,
+        is_silent_undated_shift = CASE WHEN COALESCE(excluded.user_disclosed_at,
+          governance_snapshots.user_disclosed_at) IS NULL THEN 1 ELSE 0 END`,
     ).run(
       theta.thetaHash,
       theta.roleId,

@@ -258,10 +258,10 @@ describe('DSH Context Inspector, ctx.llm Bridge, .volatile() Config & Full Host 
   it('mounts full DSH host hooks (systemPrompt, recall_read, /context, pre-step, turn-stopping) & runs agent idle consolidation write-back with real Python Sidecar', async () => {
     const dbPath = join(tmpDir, 'full-host.sqlite3');
     const listeners = new Map<string, (...args: any[]) => any>();
-    let registeredSystemSection: { name: string; order: number; text: string | ((c: any) => string) } | null = null;
+    const captured: { section?: { name: string; order: number; text: string | ((c: any) => string) } } = {};
     const registeredTools = new Map<string, any>();
     const registeredCommands = new Map<string, any>();
-    let effectTeardown: (() => Promise<void> | void) | null = null;
+    let effectTeardown: (() => Promise<void> | void) | undefined;
 
     const fakeCtx: any = {
       on(event: string, listener: (...args: any[]) => any) {
@@ -273,7 +273,7 @@ describe('DSH Context Inspector, ctx.llm Bridge, .volatile() Config & Full Host 
       },
       systemPrompt: {
         section(spec: any) {
-          registeredSystemSection = spec;
+          captured.section = spec;
           return () => {};
         },
         context() {
@@ -323,7 +323,8 @@ describe('DSH Context Inspector, ctx.llm Bridge, .volatile() Config & Full Host 
 
     try {
       assert.equal(getCompanionRuntime(fakeCtx), runtime);
-      assert.ok(registeredSystemSection !== null);
+      const registeredSystemSection = captured.section;
+      assert.ok(registeredSystemSection);
       assert.equal(registeredSystemSection!.name, 'companion-l0-frozen');
       const l0Text =
         typeof registeredSystemSection!.text === 'function'
@@ -459,6 +460,7 @@ describe('DSH Context Inspector, ctx.llm Bridge, .volatile() Config & Full Host 
           append(type, data, intent) {
             const seq = sessionEvents.length;
             sessionEvents.push({ seq, type, data, surfaceOp: intent.surfaceOp });
+            assert.ok('start' in intent.surfaceOp);
             const sIdx = surfaceNodeSeqs.indexOf(intent.surfaceOp.start);
             const eIdx = surfaceNodeSeqs.indexOf(intent.surfaceOp.end);
             if (sIdx >= 0 && eIdx >= sIdx) {

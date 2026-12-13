@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { RetrievePayload, RetrieveResponse, SidecarMeta } from '../packages/protocol/src/index.ts';
 import { CompanionStorage, TOKENIZER_VERSION, buildFtsMatchExpr, tokenize } from '../packages/storage/src/index.ts';
 import { SidecarClient, SidecarProcessManager, resolveDefaultPythonBin } from '../packages/sidecar-client/src/index.ts';
-import { apply, defaultCompanionLabConfig } from '../packages/core/src/index.ts';
+import { apply, defaultCompanionLabConfig, CompanionLabRuntime } from '../packages/core/src/index.ts';
 
 const PYTHON_BIN = resolveDefaultPythonBin();
 const PYTHON_ROOT = fileURLToPath(new URL('../python', import.meta.url));
@@ -36,6 +36,61 @@ describe('TS <-> Python Sidecar E2E Integration', () => {
   after(() => {
     procMgr.stop();
     rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('reuses the owned process after an RPC failure and closes it with the runtime', async () => {
+    const rt = new CompanionLabRuntime({
+      ...defaultCompanionLabConfig(':memory:'),
+      sidecar: { enabled: true, pythonBin: PYTHON_BIN, pythonRootDir: PYTHON_ROOT, budgetMs: 2000 },
+    });
+    let url = '';
+    try {
+      const first = await rt.ensureSidecarStarted();
+      assert.ok(first);
+      url = first.url;
+      const meta = { traceId: 'synthetic', deterministicSeed: 'synthetic',
+        algorithmId: 'baseline.chronos_aion_v1', volatileParams: {}, budgetMs: 2000 };
+      const failed = await first.callWithFallback('temporal.evaluate', meta,
+        { elapsedSec: 'not-a-number' }, () => ({ failed: true }));
+      assert.equal(failed.provenance.fallbackUsed, true);
+      rt.resetSidecarBackoff();
+      assert.equal(await rt.ensureSidecarStarted(), first);
+      assert.equal(await rt.probeSidecarHealth(2000), true);
+      const next = await first.callWithFallback('temporal.evaluate', meta,
+        { frozenProtention: null, elapsedSec: 4000 }, () => ({ stateLabel: 'fallback' }));
+      assert.equal(next.provenance.fallbackUsed, false);
+      assert.equal(next.data.stateLabel, 'INSUFFICIENT_PRIOR');
+    } finally { await rt.closeAsync(); }
+    await assert.rejects(fetch(url + '/health', { signal: AbortSignal.timeout(1000) }));
+  });
+
+  it('sends adopted expressions through Python and records only the selected cue', async () => {
+    const rt = new CompanionLabRuntime({
+      ...defaultCompanionLabConfig(join(tmpDir, 'expressions.sqlite3')),
+      sidecar: { enabled: true, url: procMgr.url, authToken, budgetMs: 2000 },
+    });
+    try {
+      const nowIso = '2026-12-01T12:00:00Z';
+      const scope = rt.createBridgeService().ensureImScopeBound('expression-test', {
+        platform: 'qq_official', botId: 'test', chatId: 'room', senderId: 'speaker',
+        conversationType: 'group', text: 'hello', directMentioned: true,
+      }, nowIso);
+      const options = { roleId: scope.roleId, audienceId: scope.audienceId, fieldType: scope.fieldType };
+      for (const phrase of ['随手记一下', '听起来很有意思']) {
+        const item = rt.expressionAdoption.proposePattern({ ...options, category: 'style',
+          patternText: phrase, evidenceQuote: phrase, confidence: 0.9, nowIso });
+        rt.expressionAdoption.reviewPattern(item.pattern.patternId, 'ADOPTED', nowIso);
+      }
+      const turn = await rt.prepareTurnCue({ sessionId: 'expression-test', turnNo: 1,
+        userText: 'hello', traceId: 'expression-1', directMentioned: true, nowIso });
+      assert.equal(turn.steerResult?.provenance.fallbackUsed, false);
+      assert.equal(turn.steerResult?.data.selectedRuleIds.length, 1);
+      const patterns = rt.storage.domain.listExpressionPatterns(options);
+      assert.equal(patterns.length, 2);
+      assert.equal(patterns.reduce((count, p) => count + p.injectionCount, 0), 1);
+      const chosen = patterns.find(p => p.injectionCount === 1)!;
+      assert.equal(turn.cue.renderedText.split(chosen.patternText).length, 2);
+    } finally { await rt.closeAsync(); }
   });
 
   it('executes full TS-tokenized FTS5 retrieval, SCP, Temporal, RecursiveObs & Fail-Open timeout', async () => {

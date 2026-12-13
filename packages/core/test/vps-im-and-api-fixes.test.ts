@@ -201,7 +201,7 @@ test('dsh-im <dsh_im_source> metadata extraction, transport tag stripping, and d
     const telemetry = runtime.storage.domain.listTurnTelemetry({ limit: 10 });
     assert.ok(telemetry.some((t) => t.sessionId === 'dsh_qq_group_42' && t.outputTokens === 42 && t.reasoningTokens === 18));
     const obsRows = runtime.storage.connection.prepare('SELECT outcome_code, missingness_class FROM channel_observations WHERE session_id = ?').all('dsh_qq_group_42') as Array<{ outcome_code: string; missingness_class: string }>;
-    assert.ok(obsRows.some((o) => o.outcome_code === 'DELIVERED_OK' && o.missingness_class === 'OPEN_OBSERVED'));
+    assert.ok(!obsRows.some((o) => o.outcome_code === 'DELIVERED_OK'), 'IM generation alone cannot establish delivery');
     assert.ok(obsRows.some((o) => o.outcome_code === 'SM_RATE_LIMITED_429' && o.missingness_class === 'STRUCTURAL_MISSING'));
   } finally {
     await runtime.closeAsync();

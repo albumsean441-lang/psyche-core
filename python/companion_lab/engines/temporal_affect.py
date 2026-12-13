@@ -89,7 +89,9 @@ def evaluate_temporal_affect(payload: dict[str, Any]) -> dict[str, Any]:
     abrupt_opaque_cut = bool(payload.get("abruptOpaqueCut", False))
 
     retention = _clip01(float(payload.get("retention", 0.0)))
-    frozen_protention = _clip01(float(payload.get("frozenProtention", 0.0)))
+    frozen = payload.get("frozenProtention")
+    has_protention = frozen is not None and math.isfinite(float(frozen))
+    frozen_protention = _clip01(float(frozen)) if has_protention else 0.0
     pre_gap_valence = max(-1.0, min(1.0, float(payload.get("preGapValence", 0.0))))
     narrative_pol = max(-1.0, min(1.0, float(payload.get("narrativePolarity", 0.0))))
     transparency_score = _clip01(float(payload.get("transparencyScore", 0.5)))
@@ -134,14 +136,15 @@ def evaluate_temporal_affect(payload: dict[str, Any]) -> dict[str, Any]:
         state_label = "CHRONOS_ONLY_ACTIVE" if gate_passed else "PURE_INACTIVITY"
     else:
         gate_passed = (
-            retention >= theta_r
+            has_protention
+            and retention >= theta_r
             and frozen_protention >= theta_pi
             and elapsed_sec >= min_gap_sec
         )
         if not gate_passed:
             intensity = 0.0
             valence = 0.0
-            state_label = "PURE_INACTIVITY"
+            state_label = "PURE_INACTIVITY" if has_protention else "INSUFFICIENT_PRIOR"
         else:
             kernel = (u ** alpha) * math.exp(alpha * (1.0 - u))
             cut_boost = 1.0 + (gamma_cut if channel_state == "SEVERED" else 0.0)
@@ -154,13 +157,32 @@ def evaluate_temporal_affect(payload: dict[str, Any]) -> dict[str, Any]:
             )
             state_label = "TEMPORAL_AFFECT_SEVERED" if channel_state == "SEVERED" else "TEMPORAL_AFFECT_ACTIVE"
 
+    # This turn can only establish a horizon for the NEXT gap. No inference
+    # from the observed gap length or a probe about a previous silence.
+    next_horizon = None
+    signals = payload.get("currentTurnSignals")
+    if isinstance(signals, dict):
+        arc = signals.get("openArc") is True
+        anchor = signals.get("returnAnchor") is True
+        closed = signals.get("closed") is True
+        next_horizon = update_aion_horizon(
+            prev_retention=retention, elapsed_sec=elapsed_sec, field_type=field_type,
+            interaction_quality=1.0 if signals.get("hasDialogue") is True else 0.0,
+            open_arc=float(arc), return_anchor=float(anchor), phase_regularity=0.0,
+            closed_flag=closed,
+        )
+        if not (arc or anchor or closed):
+            next_horizon["frozenProtention"] = None
+
     return {
         "mode": mode,
+        "protentionKnown": has_protention,
+        "nextHorizon": next_horizon,
         "stateLabel": state_label,
         "gatePassed": bool(gate_passed),
         "gatingConditions": {
             "retentionOk": retention >= theta_r,
-            "protentionOk": frozen_protention >= theta_pi,
+            "protentionOk": frozen_protention >= theta_pi if has_protention else None,
             "chronosGapOk": elapsed_sec >= min_gap_sec,
         },
         "intensity": round(intensity, 6),

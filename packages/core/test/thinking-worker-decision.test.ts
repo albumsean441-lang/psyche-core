@@ -170,7 +170,7 @@ describe('High-Thinking Adaptation, Heavy-Task Style Exemption, Engineering Tick
     const dbPath = join(tmpDir, 'tickets.sqlite3');
     const listeners = new Map<string, (...args: any[]) => any>();
     const tools = new Map<string, any>();
-    let teardown: (() => Promise<void> | void) | null = null;
+    let teardown: (() => Promise<void> | void) | undefined;
     const workerRequests: LlmTextRequest[] = [];
 
     const mockWorkerLlm: DshLlmLike = {
@@ -483,7 +483,7 @@ describe('High-Thinking Adaptation, Heavy-Task Style Exemption, Engineering Tick
     //    Low-willingness group chatter -> rejected at Stage 2 WITHOUT waking main model + telemetry logged!
     const dbPath = join(tmpDir, 'funnel.sqlite3');
     const listeners = new Map<string, (...args: any[]) => any>();
-    let teardown: (() => Promise<void> | void) | null = null;
+    let teardown: (() => Promise<void> | void) | undefined;
     const fakeCtx: any = {
       on(ev: string, fn: any) {
         listeners.set(ev, fn);

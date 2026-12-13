@@ -15,6 +15,26 @@ from companion_lab.engines.temporal_affect import (
 
 
 class TestTemporalAffectEngine(unittest.TestCase):
+    def test_missing_is_not_zero_and_current_turn_only_updates_next_gap(self) -> None:
+        payload = dict(elapsedSec=3600, retention=0.8, frozenProtention=None,
+                       currentTurnSignals={"hasDialogue": True, "returnAnchor": True})
+        unknown = evaluate_temporal_affect(payload)
+        self.assertEqual(unknown["stateLabel"], "INSUFFICIENT_PRIOR")
+        self.assertFalse(unknown["gatePassed"])
+        self.assertIsNone(unknown["gatingConditions"]["protentionOk"])
+        future = unknown["nextHorizon"]["frozenProtention"]
+        self.assertGreater(future, 0)
+        known = evaluate_temporal_affect({**payload, "frozenProtention": 0.0})
+        self.assertTrue(known["protentionKnown"])
+        self.assertEqual(known["stateLabel"], "PURE_INACTIVITY")
+        active = evaluate_temporal_affect({**payload, "frozenProtention": future,
+                                           "currentTurnSignals": {"closed": True}})
+        self.assertTrue(active["gatePassed"])
+        self.assertEqual(active["nextHorizon"]["frozenProtention"], 0.0)
+        no_evidence = evaluate_temporal_affect({**payload, "currentTurnSignals": {}})
+        self.assertIsNone(no_evidence["nextHorizon"]["frozenProtention"])
+        self.assertTrue(evaluate_temporal_affect({**payload, "mode": "chronos_only"})["gatePassed"])
+
     def test_no_protention_yields_pure_inactivity(self) -> None:
         # Clean goodnight closes protention -> no fabricated longing after long Chronos gap
         horizon = update_aion_horizon(

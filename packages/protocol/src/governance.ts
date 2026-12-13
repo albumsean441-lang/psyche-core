@@ -42,6 +42,7 @@ export interface ModelLineage {
 }
 
 export interface GovernanceLineage {
+  readonly groupRule?: { readonly threshold: number; readonly daily: number; readonly interval: number };
   readonly l0Rev: number;
   readonly l0Hash: string;
   readonly refusalPolicyVer: string;

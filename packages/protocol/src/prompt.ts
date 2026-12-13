@@ -4,9 +4,9 @@
 
 export type PromptLayer = 'L0' | 'L1' | 'L2' | 'L3';
 export type L1TransportMode = 'user-state-shift' | 'system-in-history-if-supported';
-export type CueCleanupMode = 'cold-boundary' | 'never-purge' | 'eager-per-turn';
-export type ScpMode = 'scp_idiographic' | 'ergodic_pooled' | 'dyadic_field_blind';
-export type TemporalMode = 'chronos_aion_gated' | 'chronos_only' | 'ungated_linear_longing';
+export type CueCleanupMode = 'cold-boundary' | 'never-purge' | 'eager-per-turn' | 'every-turn-replace';
+export type ScpMode = 'off' | 'scp_idiographic' | 'ergodic_pooled' | 'dyadic_field_blind' | 'scp_pooled_ablation';
+export type TemporalMode = 'off' | 'chronos_aion_gated' | 'chronos_only' | 'aion_only' | 'ungated_linear_longing';
 export type TransparencyLevel = 'opaque' | 'reactive_honest' | 'proactive_transparent';
 export type EvolutionMode = 'off' | 'observe' | 'auto';
 export type GuardrailMode = 'suspended_research' | 'compliant_guarded';

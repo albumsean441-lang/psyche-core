@@ -8,7 +8,7 @@
  *   complete `sourceEventSeqs`), so unloading this plugin never bricks DSH replay or session reads.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { VisibilityPolicy } from '../../protocol/src/index.ts';
 import type { CompanionStorage } from '../../storage/src/index.ts';
 import {
@@ -261,7 +261,13 @@ export function adaptDshSessionForCompactor(dshSession: RealDshSessionLike): Dsh
       return dshSession.id;
     },
     get surfaceNodes(): readonly DshSurfaceNodeView[] {
-      return projectDshSessionSurface(dshSession);
+      const visible = projectDshSessionSurface(dshSession);
+      // Keep protected headers and foreign projections intact. Only fold a
+      // contiguous dialogue suffix, never shadow a hidden instruction.
+      const all = dshSession.surface.nodes;
+      let i = visible.length;
+      while (i > 0 && visible[i - 1].seq === all[all.length - visible.length + i - 1]) i--;
+      return visible.slice(i);
     },
     append(_type, data): number {
       const text = data.content.map((c) => c.text).join('\n');
@@ -289,9 +295,19 @@ export function adaptDshSessionForCompactor(dshSession: RealDshSessionLike): Dsh
             start: data.surfaceOp.startSeq,
             end: data.surfaceOp.endSeq,
           };
+      // A v4 surface can also contain developer notices and projections not
+      // included in the dialogue view. Never replace a stale range.
+      const nodes = dshSession.surface.nodes;
+      const first = nodes.indexOf(data.surfaceOp.startSeq);
+      const last = nodes.indexOf(data.surfaceOp.endSeq);
+      const span = nodes.slice(first, last + 1);
+      if (first < 0 || last < first || span.length !== data.sourceEventSeqs.length ||
+          span.some((seq, i) => seq !== data.sourceEventSeqs[i])) {
+        throw new Error('companion_fold_surface_changed');
+      }
       const res = dshSession.append('user/message', msg, {
         surfaceOp,
-        sourceEventSeqs: [...data.sourceEventSeqs],
+        sourceEventSeqs: span,
       });
       return typeof res === 'number' ? res : res.seq;
     },
@@ -368,7 +384,8 @@ export class CompanionColdCompactor {
   async runColdMaintenance(params: {
     readonly session: DshSurfaceSessionLike | RealDshSessionLike;
     readonly extractBeforeFold: (nodes: readonly DshSurfaceNodeView[]) => Promise<readonly string[] | void>;
-    readonly summarizeEpisode: (nodes: readonly DshSurfaceNodeView[]) => Promise<{ readonly handle: string; readonly summary: string }>;
+    readonly summarizeEpisode: (nodes: readonly DshSurfaceNodeView[], digestKey: string) => Promise<{ readonly handle: string; readonly summary: string }>;
+    readonly onStage?: (stage: string) => void;
     readonly retainRecentTurns?: number;
     readonly minFoldNodes?: number;
     readonly storage?: CompanionStorage;
@@ -404,8 +421,23 @@ export class CompanionColdCompactor {
     let replacementSeq: number | null = null;
 
     if (plan.foldRange !== null) {
+      const { startSeq, endSeq, sourceSeqs } = plan.foldRange;
+      const scope = params.scope;
+      // No clock or generated text in the key. A failed append/flush can
+      // replay the same immutable source events after a process restart.
+      const key = 'v2_' + createHash('sha256').update(JSON.stringify([
+        scope?.roleId, scope?.audienceId, scope?.visibility, scope?.ownerPersonId ?? null,
+        session.id, startSeq, endSeq, sourceSeqs,
+        plan.extractSlice.map(n => [n.seq, n.type, n.sourceKind, n.speakerId, n.text, n.hasToolCalls]),
+      ])).digest('hex');
+      const prior = params.storage?.getMemoryById('ep_' + key);
+      if (prior && (prior.status !== 'active' && prior.status !== 'adopted')) {
+        // Do not reintroduce withdrawn or expired content on an old replay.
+        return { folded, cuesCleaned: 0, newWatermarkSeq, digestHandle, extractedHandles, replacementSeq };
+      }
       // Step 1: Extract raw dialogue into LivingMemory BEFORE folding
-      if (plan.extractSlice.length > 0) {
+      params.onStage?.('extract');
+      if (!prior && plan.extractSlice.length > 0) {
         const extracted = await params.extractBeforeFold(plan.extractSlice);
         if (Array.isArray(extracted)) {
           extractedHandles = extracted;
@@ -413,11 +445,14 @@ export class CompanionColdCompactor {
       }
 
       // Step 2: Summarize episode, register episode_digest + derived_from edges, then replace surface
-      const digest = await params.summarizeEpisode(plan.extractSlice);
+      params.onStage?.('digest');
+      const digest = prior
+        ? { handle: 'ep/' + key, summary: String(prior.content) }
+        : await params.summarizeEpisode(plan.extractSlice, key);
       const cleanSummary = digest.summary.trim();
       digestHandle = digest.handle.startsWith('ep/') ? digest.handle : `ep/${digest.handle}`;
 
-      if (params.storage && params.scope) {
+      if (!prior && params.storage && params.scope) {
         const nowIso = params.nowIso ?? new Date().toISOString();
         const registeredHandle = params.storage.registerEpisodeDigest({
           digestId: digestHandle.replace(/^ep\//, ''),
@@ -455,6 +490,7 @@ export class CompanionColdCompactor {
 
       const digestText = `[Episode digest ${digestHandle} — background continuity only]\n${cleanSummary}`;
 
+      params.onStage?.('surface');
       replacementSeq = session.append('user/message', {
         role: 'user',
         content: [{ type: 'text', text: digestText }],
@@ -471,6 +507,7 @@ export class CompanionColdCompactor {
     }
 
     // Step 3: Clean up isolated expired <cue> nodes in retained tail via native single-seq replace
+    params.onStage?.('cue-cleanup');
     for (const seq of plan.isolatedCueSeqsToNeutralize) {
       session.append('user/message', {
         role: 'user',

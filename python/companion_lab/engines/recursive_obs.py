@@ -117,6 +117,7 @@ def evaluate_recursive_observation(payload: dict[str, Any]) -> dict[str, Any]:
         "refusal": 0.45,
         "memoryMiss": 0.40,
         "latencyZ": 0.25,
+        "interruption": 0.25,
         "toneDrift": 0.30,
         "quotaNotice": 0.50,
     }

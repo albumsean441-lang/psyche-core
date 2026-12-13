@@ -444,6 +444,7 @@ test('prepareTurnCue passes httpProtocol & fallbackToDshOnError, detects HTML SP
   // 2. prepareTurnCue on public_group: must pass httpProtocol='laya' & fallbackToDshOnError=false,
   //    detect HTML SPA page, NOT call DSH llm (since fallbackToDshOnError=false), and surface health hint
   const cue1 = await runtime.prepareTurnCue({
+    traceId: 'decision-fallback',
     sessionId: 'im:group:g1',
     turnNo: 1,
     userText: '有人吗？这个怎么弄？',
@@ -461,6 +462,7 @@ test('prepareTurnCue passes httpProtocol & fallbackToDshOnError, detects HTML SP
   // 3. Once Laya endpoint returns valid JSON, hint clears
   returnHtml = false;
   const cue2 = await runtime.prepareTurnCue({
+    traceId: 'decision-recovered',
     sessionId: 'im:group:g1',
     turnNo: 2,
     userText: '有人吗？这个怎么弄？',
@@ -475,11 +477,11 @@ test('prepareTurnCue passes httpProtocol & fallbackToDshOnError, detects HTML SP
 
   // 4. Idle maintenance backfills historical memory into openai:BAAI/bge-m3 chunks
   await runtime.runIdleMaintenance({
-    sessionId: 'im:group:g1',
+    personId: null,
     roleId: 'companion-default',
     audienceId: 'im:im:group:g1',
     fieldType: 'public_group',
-    recentMessages: [],
+    windowMetrics: runtime.buildWindowMetricsFromAudit('im:im:group:g1'),
     nowIso: '2026-12-09T11:05:00Z',
     traceId: 'idle_backfill_test',
   });

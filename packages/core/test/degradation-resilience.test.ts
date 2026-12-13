@@ -105,12 +105,13 @@ test('Zero-Python graceful degradation: host mount, dialogue cue, RSI, distillat
     const dist = await runtime.cognitive.runCognitiveDistillation({
       roleId: prepared.identity.roleId,
       audienceId: prepared.identity.audienceId,
+      visibility: prepared.identity.allowedVisibilities[0],
       personId: 'p_zero_py',
       turns: [
         {
-          speaker: 'user',
+          role: 'user',
           text: '定义「第一性原理」：从不可再分的基础假设出发推导结论。边界：仅适用于闭环形式系统。\n```python\ndef add_pair(a: int, b: int) -> int:\n    return a + b\n```',
-          timestampIso: nowIso,
+          ts: nowIso,
         },
       ],
       nowIso,
@@ -189,6 +190,8 @@ test('Mid-run Sidecar unreachable URL degrades seamlessly via callWithFallback w
       audienceId: prepared.identity.audienceId,
       currentSignals: {
         fieldType: 'public_group',
+        t2Triggered: false,
+        windowTurnCount: 1,
         scenarioKey: 'default',
         scpVarResidual: 0.12,
         userContinuationDepth: 0.72,

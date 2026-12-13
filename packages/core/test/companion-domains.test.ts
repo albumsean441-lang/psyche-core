@@ -535,7 +535,7 @@ describe('Core Companion Domains: Multi-Role Config, Super-Agent Bus, RoleLife, 
     const listeners = new Map<string, (...args: any[]) => any>();
     const tools = new Map<string, any>();
     const commands = new Map<string, any>();
-    let teardown: (() => Promise<void> | void) | null = null;
+    let teardown: (() => Promise<void> | void) | undefined;
 
     const fakeCtx: any = {
       on(ev: string, fn: any) {

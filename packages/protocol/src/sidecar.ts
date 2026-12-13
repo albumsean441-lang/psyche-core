@@ -182,7 +182,13 @@ export interface TemporalEvaluatePayload {
   readonly channelState: 'OPEN' | 'SEVERED';
   readonly abruptOpaqueCut: boolean;
   readonly retention: number;
-  readonly frozenProtention: number;
+  readonly frozenProtention: number | null;
+  readonly currentTurnSignals?: {
+    readonly hasDialogue: boolean;
+    readonly closed: boolean;
+    readonly openArc: boolean;
+    readonly returnAnchor: boolean;
+  };
   readonly preGapValence: number;
   readonly narrativePolarity: number;
   readonly transparencyScore: number;
@@ -208,6 +214,7 @@ export interface RecursiveObsEvaluatePayload {
     readonly refusal: number;
     readonly memoryMiss: number;
     readonly latencyZ: number;
+    readonly interruption?: number;
     readonly toneDrift: number;
     readonly quotaNotice: number;
   };

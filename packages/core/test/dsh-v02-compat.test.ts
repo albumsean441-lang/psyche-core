@@ -534,7 +534,7 @@ test('Regression suite (P0-1..P2-3): Cordis root trap, v4 plugin source kind, un
     // P0-2: pre-step emits producer-owned `plugin:dsh-companion-lab` (never bare `'plugin'`)
     const nowIso = '2026-12-04T10:00:00.000Z';
     runtime.crossWindow.postNotice({
-      roleId: runtime.config.roleId,
+      roleId: runtime.config.roleId!,
       coalesceKey: 'p02-notice',
       kind: 'role_life_shift',
       summary: '刚才醒来精神不错',

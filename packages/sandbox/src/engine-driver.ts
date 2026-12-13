@@ -29,7 +29,7 @@ import {
   isHeavyTechnicalPrompt,
   sanitizeOutboundReply,
 } from '../../prompt/src/index.ts';
-import type { DshSurfaceNodeView } from '../../memory/src/index.ts';
+import type { DshSurfaceNodeView, DshSurfaceSessionLike } from '../../memory/src/index.ts';
 import { SidecarClient, SidecarProcessManager, resolveDefaultPythonBin } from '../../sidecar-client/src/index.ts';
 import { CompanionLabRuntime, defaultCompanionLabConfig } from '../../core/src/index.ts';
 import type {
@@ -978,7 +978,7 @@ export async function runSandboxEvolutionStep(
         ? {
             id: `sess_${params.audienceId}`,
             surfaceNodes: nodes,
-            append(_type, data) {
+            append(_type: 'user/message', data: Parameters<DshSurfaceSessionLike['append']>[1]) {
               nodes.push({
                 seq: state.turnSeqCounter + 1,
                 type: 'user/message',

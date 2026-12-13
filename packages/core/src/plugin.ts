@@ -110,7 +110,8 @@ import {
   type DshLlmRoute,
   type DshNativeLlmServiceLike,
 } from './dsh-llm-bridge.ts';
-import { MinimalFastGate } from './fast-gate.ts';
+import { MinimalFastGate, DEFAULT_FAST_GATE_CONFIG } from './fast-gate.ts';
+import { GroupTrials, type GroupRule } from './group-trials.ts';
 import {
   IdentityBindingResolver,
   extractDshImSourceFromMessages,
@@ -118,6 +119,7 @@ import {
   type DshImSourceMetadata,
 } from './identity-resolver.ts';
 import { MultiRoleConfigManager } from './multi-role-config.ts';
+import { InteractionObservations, horizonSignals } from './interaction-observations.ts';
 import { ProactiveEngine } from './proactive.ts';
 import { RoleLifeEngine } from './role-life.ts';
 import {
@@ -167,7 +169,8 @@ export interface DshContextLike {
     currentSelection?(): DshLlmRoute | null | undefined;
   };
   sessions?: {
-    flush?(session: unknown): Promise<void>;
+    flush?(session: unknown): Promise<void | boolean>;
+    get?(sessionId: string): unknown;
   };
   systemPrompt?: {
     getSectionOrder?(name: string): number;
@@ -399,6 +402,7 @@ export class CompanionLabRuntime {
   readonly circuitBreaker: ProviderCircuitBreaker;
   readonly compactor: CompanionColdCompactor;
   readonly fastGate: MinimalFastGate;
+  private readonly groupTrials: GroupTrials;
   readonly debouncer: InputDebouncer;
   embedder: EmbeddingProvider;
   private readonly injectedEmbedder: boolean;
@@ -467,31 +471,29 @@ export class CompanionLabRuntime {
       readonly recObsSummary?: Record<string, unknown>;
     }
   >();
-  private readonly theoryTrackersByAudience = new Map<
-    string,
-    {
-      varState: Record<string, unknown>;
-      retention: number;
-      frozenProtention: string | null;
-      preGapValence: number;
-      psiSensitivity: number;
-      prevConfidence: number;
-      prevT2Flags: string[];
-      probeStreak: number;
-      lastFieldType: 'public_group' | 'private_dm' | 'session_isolated';
-      lastEventMs: number;
+  private readonly observations = new InteractionObservations();
+  private readonly imConnectionProbes = new Set<() => boolean>();
+
+  get imTransportConnected(): boolean | null {
+    if (!this.imConnectionProbes.size) return null;
+    for (const probe of this.imConnectionProbes) {
+      try { if (probe()) return true; } catch { /* transport may be disposing */ }
     }
-  >();
+    return false;
+  }
   private readonly cachedThetaHashes = new Map<string, string>();
   private readonly observedSessionsById = new Map<
     string,
-    { session: DshInspectableSessionLike; lastActivityMs: number; lastMaintainedMs: number }
+    { session: DshInspectableSessionLike; agent?: DshAgentLike; lastActivityMs: number; lastMaintainedMs: number; failures: number; retryAt: number }
   >();
   private readonly maintenanceCleanups: (() => void)[] = [];
   private readonly realtimeListeners = new Set<(event: CompanionRealtimeEvent) => void>();
   private readonly lastDeliveryPlanBySession = new Map<string, RichDeliveryPlan>();
   private readonly lastDeliveryReceiptBySession = new Map<string, DeliveryReceiptReport>();
   private readonly lastInboundActKindBySession = new Map<string, 'direct_reply' | 'interjection'>();
+  private readonly admittedSpeakerBySession = new Map<string, string>();
+  private readonly pendingActByPlan = new Map<string, { kind: 'direct_reply' | 'interjection'; person: string | null }>();
+  private readonly settledPlans = new Set<string>();
   private readonly lastCompletedTurnCueBySession = new Map<
     string,
     {
@@ -547,6 +549,7 @@ export class CompanionLabRuntime {
     this.circuitBreaker = new ProviderCircuitBreaker();
     this.compactor = new CompanionColdCompactor();
     this.fastGate = new MinimalFastGate(this.storage, cfg.fastGate);
+    this.groupTrials = new GroupTrials(this.storage, this.fastGate);
     this.debouncer = new InputDebouncer(cfg.debounce, {
       nowMs: deps.nowMs,
       scheduler: deps.scheduler,
@@ -689,9 +692,13 @@ export class CompanionLabRuntime {
   private markSidecarDegraded(reason: string, clearClient = true): void {
     if (this.closed) return;
     if (clearClient && !this.injectedSidecar) {
+      // Never forget a managed process while it can still serve requests.
+      // Stop only our own child. External sidecars are owned by the operator.
+      const previous = this.sidecarProcess;
       this.sidecarClient = null;
       this.sidecarProcess = null;
       this.sidecarStartPromise = null;
+      if (previous) void previous.stopGracefully().catch(() => {});
     }
     this.sidecarStatusValue = 'degraded';
     this.sidecarLastErrorValue = reason;
@@ -706,15 +713,16 @@ export class CompanionLabRuntime {
       this.markSidecarDegraded('Sidecar process is no longer alive', true);
       return false;
     }
-    if (!this.sidecarClient) {
-      return false;
-    }
+    if (!this.sidecarClient) return Boolean(await this.ensureSidecarStarted());
+    const checking = this.sidecarClient;
 
     try {
-      const resp = await fetch(`${this.sidecarClient.url}/health`, {
+      const resp = await fetch(`${checking.url}/health`, {
         method: 'GET',
         signal: AbortSignal.timeout(Math.max(100, timeoutMs)),
       });
+      await resp.body?.cancel();
+      if (checking !== this.sidecarClient || this.closed) return false;
       if (!resp.ok) {
         this.markSidecarDegraded(`Sidecar /health returned HTTP ${resp.status}`, Boolean(this.sidecarProcess));
         return false;
@@ -723,6 +731,7 @@ export class CompanionLabRuntime {
       this.sidecarLastErrorValue = null;
       return true;
     } catch (err) {
+      if (checking !== this.sidecarClient || this.closed) return false;
       const msg = err instanceof Error ? err.message : String(err);
       this.markSidecarDegraded(`Sidecar /health unreachable: ${msg}`, Boolean(this.sidecarProcess));
       return false;
@@ -821,7 +830,7 @@ export class CompanionLabRuntime {
     return hints;
   }
 
-  recordObservedSession(session: DshInspectableSessionLike | null | undefined): void {
+  recordObservedSession(session: DshInspectableSessionLike | null | undefined, agent?: DshAgentLike): void {
     if (
       session &&
       (typeof session.snapshotEvents === 'function' ||
@@ -830,11 +839,13 @@ export class CompanionLabRuntime {
     ) {
       this.latestObservedSession = session;
       if (session.id) {
-        const prev = this.observedSessionsById.get(session.id);
         this.observedSessionsById.set(session.id, {
           session,
+          agent,
           lastActivityMs: this.nowMsFn(),
-          lastMaintainedMs: prev?.lastMaintainedMs ?? 0,
+          lastMaintainedMs: -1,
+          failures: 0,
+          retryAt: 0,
         });
       }
     }
@@ -954,6 +965,7 @@ export class CompanionLabRuntime {
   }
 
   ensureCurrentThetaSnapshot(params: {
+    readonly rule?: GroupRule;
     readonly roleId: string;
     readonly audienceKind: string;
     readonly nowIso: string;
@@ -967,7 +979,13 @@ export class CompanionLabRuntime {
     const modelId = route?.model ?? this.config.llmRoute?.model ?? 'routed';
     const reasoningEffort = this.volatileExperiment.reasoningEffort ?? null;
     const portIsolation = this.strictPrivacyIsolation ? 'strict_3d_scope' : 'relaxed_scope';
+    const policy = params.rule ?? {
+      threshold: this.volatileExperiment.decisionGroupThreshold ?? this.config.decision?.groupReplyThreshold ?? 0.6,
+      daily: this.config.fastGate?.groupInterjectMaxDaily ?? DEFAULT_FAST_GATE_CONFIG.groupInterjectMaxDaily,
+      interval: this.config.fastGate?.groupInterjectMinIntervalSec ?? DEFAULT_FAST_GATE_CONFIG.groupInterjectMinIntervalSec,
+    };
     const cacheKey = [
+      JSON.stringify(policy), this.guardrailMode,
       params.roleId,
       params.audienceKind,
       portIsolation,
@@ -1006,14 +1024,15 @@ export class CompanionLabRuntime {
         l0Hash,
         refusalPolicyVer: this.guardrailMode,
         healthCutoffVer: 'v1',
-        compactionPolicyVer: 'livingmemory_v3',
+        compactionPolicyVer: 'livingmemory_v4',
+        groupRule: policy,
         transparencyLevel: this.volatileExperiment.transparencyLevel,
         evolutionMode: this.volatileExperiment.evolutionMode ?? 'observe',
         evolvedConstraintsHash: null,
       },
       authorEffectiveAt: params.nowIso,
-      userDisclosedAt: params.nowIso,
-      disclosureChannel: 'runtime_init',
+      userDisclosedAt: null,
+      disclosureChannel: null,
     });
     this.cachedThetaHashes.set(cacheKey, snapshot.thetaHash);
     return snapshot.thetaHash;
@@ -1038,6 +1057,8 @@ export class CompanionLabRuntime {
       route: params.route,
     });
     const classified = classifyDshErrorToSm(params.errorMessage, params.statusCode);
+    this.observations.recordOutcome(params.sessionId, classified.outcomeCode);
+    this.observations.recordLatency(params.sessionId, null);
     this.ledger.recordObservation({
       obsId: `obs_err_${randomUUID().slice(0, 12)}`,
       sessionId: params.sessionId,
@@ -1077,7 +1098,11 @@ export class CompanionLabRuntime {
     });
   }
 
-  async runScheduledIdleMaintenanceTick(flush?: (session: unknown) => Promise<void>): Promise<number> {
+  async runScheduledIdleMaintenanceTick(
+    flush?: (session: unknown) => Promise<void | boolean>,
+    warn?: (message: string) => void,
+    liveSession?: (id: string) => unknown,
+  ): Promise<number> {
     if (this.closed) return 0;
     const nowMs = this.nowMsFn();
     const idleThresholdMs = Math.max(1, this.volatileExperiment.idleFoldMinutes) * 60_000;
@@ -1086,20 +1111,32 @@ export class CompanionLabRuntime {
       if (this.closed) break;
       const idleElapsedMs = nowMs - entry.lastActivityMs;
       if (idleElapsedMs < idleThresholdMs) continue;
-      if (entry.lastMaintainedMs >= entry.lastActivityMs) continue;
+      if (entry.lastMaintainedMs >= entry.lastActivityMs || nowMs < entry.retryAt) continue;
+      let stage = 'session';
       try {
-        const agentLike: DshAgentLike = {
+        if ((liveSession && liveSession(sessionId) !== entry.session) ||
+            (entry.agent && entry.agent.session !== entry.session)) {
+          this.observedSessionsById.delete(sessionId);
+          continue;
+        }
+        const agentLike: DshAgentLike = entry.agent ?? {
           id: sessionId,
           session: entry.session as RealDshSessionLike,
         };
         await this.runAgentIdleMaintenance(agentLike, {
           flush,
+          onStage: value => { stage = value; },
           nowIso: new Date(nowMs).toISOString(),
         });
         entry.lastMaintainedMs = nowMs;
         maintained += 1;
-      } catch {
-        // Never allow background idle maintenance errors to bubble into host event loop
+      } catch (error) {
+        entry.failures += 1;
+        const delay = Math.min(1800, 30 * 2 ** Math.min(entry.failures, 6));
+        entry.retryAt = nowMs + delay * 1000;
+        // Never log the exception body; it may contain a conversation or credentials.
+        warn?.('[psyche] idle maintenance failed at ' + stage + ' (' +
+          (error instanceof Error ? error.name : 'error') + '), retry in ' + delay + 's');
       }
     }
     return maintained;
@@ -1165,6 +1202,14 @@ export class CompanionLabRuntime {
       return null;
     }
     if (this.sidecarStartPromise) return this.sidecarStartPromise;
+    if (this.config.sidecar.url) {
+      this.sidecarClient = new SidecarClient({
+        baseUrl: this.config.sidecar.url, authToken: this.config.sidecar.authToken,
+        onTransportError: msg => this.markSidecarDegraded(msg, false),
+        onTransportSuccess: () => { this.sidecarStatusValue = 'ready'; this.sidecarLastErrorValue = null; },
+      });
+      return this.sidecarClient;
+    }
     if (this.sidecarRetryAfterMs > 0 && this.nowMsFn() < this.sidecarRetryAfterMs) {
       return null;
     }
@@ -1172,6 +1217,7 @@ export class CompanionLabRuntime {
     this.sidecarStatusValue = 'starting';
     this.sidecarStartPromise = (async () => {
       const proc = new SidecarProcessManager();
+      this.sidecarProcess = proc;
       try {
         const url = await proc.start({
           pythonBin: this.config.sidecar.pythonBin ?? resolveDefaultPythonBin(),
@@ -1180,7 +1226,7 @@ export class CompanionLabRuntime {
           port: this.config.sidecar.port ?? 0,
           authToken: this.config.sidecar.authToken,
           onUnexpectedExit: (info) => {
-            if (this.closed) return;
+            if (this.closed || this.sidecarProcess !== proc) return;
             this.sidecarClient = null;
             this.sidecarProcess = null;
             this.sidecarStartPromise = null;
@@ -1189,15 +1235,23 @@ export class CompanionLabRuntime {
             this.sidecarRetryAfterMs = this.nowMsFn() + 15_000;
           },
         });
-        if (this.closed) {
+        if (this.closed || this.sidecarProcess !== proc || !this.config.sidecar.enabled) {
           await proc.stopGracefully();
           return null;
         }
-        this.sidecarProcess = proc;
         this.sidecarClient = new SidecarClient({
           baseUrl: url,
           authToken: this.config.sidecar.authToken,
-          onTransportError: (errMsg) => this.markSidecarDegraded(`Sidecar RPC failed: ${errMsg}`, true),
+          // An algorithm error or a single deadline is not a process exit.
+          // A failed health probe owns recycling of an unresponsive child.
+          onTransportError: (errMsg) => {
+            if (this.sidecarProcess === proc) this.markSidecarDegraded(`Sidecar RPC failed: ${errMsg}`, false);
+          },
+          onTransportSuccess: () => {
+            if (this.sidecarProcess !== proc || this.closed) return;
+            this.sidecarStatusValue = 'ready';
+            this.sidecarLastErrorValue = null;
+          },
         });
         this.sidecarStatusValue = 'ready';
         this.sidecarLastErrorValue = null;
@@ -1205,6 +1259,7 @@ export class CompanionLabRuntime {
         return this.sidecarClient;
       } catch (err) {
         await proc.stopGracefully().catch(() => {});
+        if (this.closed || this.sidecarProcess !== proc) return null;
         this.sidecarClient = null;
         this.sidecarProcess = null;
         this.sidecarStartPromise = null;
@@ -1858,11 +1913,6 @@ export class CompanionLabRuntime {
       },
       { strictPrivacyIsolation },
     );
-    const thetaHash = this.ensureCurrentThetaSnapshot({
-      roleId: identity.roleId,
-      audienceKind: identity.audienceKind,
-      nowIso,
-    });
     const resolvedCfg = this.multiRoleConfig.resolve({
       roleId: identity.roleId,
       fieldType: identity.fieldType,
@@ -1870,6 +1920,11 @@ export class CompanionLabRuntime {
       sessionId: params.sessionId,
     });
     const effective = resolvedCfg.settings;
+    const localRule = identity.fieldType === 'public_group'
+      ? this.groupTrials.resolve(this.groupTrialContext(params.sessionId, identity, resolvedCfg)).rule : undefined;
+    const thetaHash = this.ensureCurrentThetaSnapshot({
+      roleId: identity.roleId, audienceKind: identity.audienceKind, nowIso, rule: localRule,
+    });
 
     const directMentioned =
       params.directMentioned ?? /(@[^\s]+|\[提及机器人\])/.test(params.userText);
@@ -1938,9 +1993,15 @@ export class CompanionLabRuntime {
     // 2.5 Three-Stage Group Funnel:
     //     Stage 1 (0ms FastGate) -> Stage 2 (Pre-Decision DecisionGate) -> Stage 3 (Main High-Thinking LLM)
     let groupFunnelDecision: GroupWillingnessDecision | null = null;
-    if (identity.fieldType === 'public_group' && effective.decision.enabled) {
+    // IM already applied the full gate before waking DSH. Running it again
+    // interprets the synthetic direct mention as positive feedback.
+    const admitted = this.admittedSpeakerBySession.get(params.sessionId);
+    this.admittedSpeakerBySession.delete(params.sessionId);
+    const alreadyGated = !!admitted && admitted === identity.speakerPersonId && identity.audienceId.startsWith('im:');
+    if (!alreadyGated && identity.fieldType === 'public_group' && effective.decision.enabled) {
       const nowMs = Date.parse(nowIso) || Date.now();
       const fastRes = this.fastGate.evaluateGroupGate({
+        localRule,
         roleId: identity.roleId,
         audienceId: identity.audienceId,
         speakerPersonId: identity.speakerPersonId,
@@ -1962,7 +2023,7 @@ export class CompanionLabRuntime {
           shouldReply: false,
           score: 0,
           threshold:
-            this.volatileExperiment.decisionGroupThreshold ?? effective.decision.groupReplyThreshold,
+            localRule?.threshold ?? effective.decision.groupReplyThreshold,
           backend: 'rule_only',
           fallbackUsed: false,
           latencyMs: 0,
@@ -1997,7 +2058,7 @@ export class CompanionLabRuntime {
             provider: this.config.decision?.provider,
             model: this.config.decision?.model,
             groupReplyThreshold:
-              this.volatileExperiment.decisionGroupThreshold ?? effective.decision.groupReplyThreshold,
+              localRule?.threshold ?? effective.decision.groupReplyThreshold,
             debounceCompleteThreshold:
               this.volatileExperiment.decisionDebounceThreshold ?? effective.decision.debounceCompleteThreshold,
             maxTokens: this.volatileExperiment.decisionMaxTokens ?? effective.decision.maxTokens,
@@ -2152,6 +2213,7 @@ export class CompanionLabRuntime {
       nowIso,
       rulesPerTurn: effective.expression.rulesPerTurn,
       defaultDecayHours: effective.expression.rotationDecayHours,
+      recordInjection: false,
     });
 
     const emitter = this.getEmitter(params.sessionId);
@@ -2244,23 +2306,8 @@ export class CompanionLabRuntime {
         : null;
 
     // Evaluate SCP VAR(1), Temporal Chronos/Aion, and Recursive Observation sidecar engines when healthy
-    let tracker = this.theoryTrackersByAudience.get(identity.audienceId);
     const nowEventMs = Date.parse(nowIso) || this.nowMsFn();
-    if (!tracker) {
-      tracker = {
-        varState: {},
-        retention: 0.2,
-        frozenProtention: null,
-        preGapValence: 0,
-        psiSensitivity: 0.35,
-        prevConfidence: 0.25,
-        prevT2Flags: [],
-        probeStreak: 0,
-        lastFieldType: identity.fieldType,
-        lastEventMs: nowEventMs,
-      };
-      this.theoryTrackersByAudience.set(identity.audienceId, tracker);
-    }
+    const { tracker, context: observed } = this.observations.begin(identity, params.sessionId, nowEventMs);
     const elapsedSec = Math.max(0, (nowEventMs - tracker.lastEventMs) / 1000);
     const fieldSwitched = tracker.lastFieldType !== identity.fieldType;
     const hostileLex = /(讨厌|蠢|机器人|写好的|冷冰冰|别插|闭嘴)/.test(params.userText);
@@ -2298,7 +2345,7 @@ export class CompanionLabRuntime {
                 },
                 messageText: params.userText,
                 hasTaskAnchor: params.userText.length > 16,
-                activeAudienceCount: identity.fieldType === 'public_group' ? 3 : 0,
+                activeAudienceCount: observed.activeAudienceCount,
                 thirdPartyMentions: params.userText.includes('@') ? 1 : 0,
                 symbolicDisplacement: hostileLex ? 0.5 : 0.1,
                 forgettingFactor: identity.fieldType === 'public_group' ? 0.99 : 0.98,
@@ -2321,9 +2368,11 @@ export class CompanionLabRuntime {
               { ...meta, algorithmId: 'baseline.chronos_aion_v1' },
               {
                 mode: this.volatileExperiment.temporalMode,
+                fieldType: identity.fieldType,
+                currentTurnSignals: horizonSignals(params.userText),
                 elapsedSec,
                 expectedReturnSec: identity.fieldType === 'public_group' ? 2268 : 3600,
-                channelState: 'OPEN',
+                channelState: observed.channelSuspended ? 'SEVERED' : 'OPEN',
                 abruptOpaqueCut: false,
                 retention: tracker.retention,
                 frozenProtention: tracker.frozenProtention,
@@ -2353,15 +2402,16 @@ export class CompanionLabRuntime {
           prevT2Flags: tracker.prevT2Flags,
           probeStreak: tracker.probeStreak,
           fieldSwitched,
-          channelSuspended: false,
-          continuityWiped: false,
+          channelSuspended: observed.channelSuspended,
+          continuityWiped: observed.continuityWiped,
           socialActorExpectancy: 0.5,
           functionalViolations: {
-            refusal: 0,
+            refusal: Number(observed.refusal),
             memoryMiss: /(还记得|忘了)/.test(params.userText) ? 0.5 : 0.0,
-            latencyZ: 0,
+            latencyZ: observed.latencyZ ?? 0,
             toneDrift: fieldSwitched ? 0.5 : 0.0,
-            quotaNotice: /(配额|限流)/.test(params.userText) ? 0.8 : 0.0,
+            quotaNotice: observed.quota ? 1 : /(配额|限流)/.test(params.userText) ? 0.8 : 0.0,
+            interruption: Number(observed.interrupted),
           },
           groundTruthCause: null,
           narrativeLocked: false,
@@ -2392,11 +2442,18 @@ export class CompanionLabRuntime {
         };
       }
       if (tempRes && !tempRes.provenance.fallbackUsed) {
+        const horizon = tempRes.data.nextHorizon;
         temporalSummary = {
+          protentionKnown: tempRes.data.protentionKnown ?? null,
+          gatePassed: tempRes.data.gatePassed ?? null,
           stateLabel: tempRes.data.stateLabel ?? 'PURE_INACTIVITY',
           intensity: Number(tempRes.data.intensity ?? 0) || 0,
           valence: Number(tempRes.data.valence ?? 0) || 0,
         };
+        if (Number.isFinite(horizon?.retention)) tracker.retention = horizon.retention;
+        tracker.frozenProtention = Number.isFinite(horizon?.frozenProtention) ? horizon.frozenProtention : null;
+      } else {
+        tracker.frozenProtention = null;
       }
       if (recRes && !recRes.provenance.fallbackUsed) {
         tracker.psiSensitivity = Number(recRes.data.nextPsiSensitivity ?? tracker.psiSensitivity);
@@ -2406,14 +2463,17 @@ export class CompanionLabRuntime {
         kActive = Boolean(recRes.data.kActive);
         kTopTarget = typeof recRes.data.t1Chain?.topTarget === 'string' ? recRes.data.t1Chain.topTarget : null;
         recObsSummary = {
+          observed,
           pK: Number(recRes.data.pK ?? 0) || 0,
           kActive,
           topTarget: kTopTarget,
         };
       }
       tracker.lastFieldType = identity.fieldType;
-      tracker.lastEventMs = nowEventMs;
+    } else {
+      tracker.frozenProtention = null;
     }
+    tracker.lastEventMs = nowEventMs;
 
     // Persist explainable RecallTrace for passive injection (NEVER increments active_access_count!)
     if (
@@ -2470,8 +2530,10 @@ export class CompanionLabRuntime {
       previousControllerState: this.steeringStates.get(identity.audienceId) ?? {},
       candidateExpressionRules: rotatedExpressions.map((p) => ({
         memId: p.patternId,
-        text: p.usageGuide ? `${p.patternText}（${p.usageGuide}）` : p.patternText,
-        lastInjectedAt: p.lastInjectedAt,
+        cueText: [p.patternText, p.usageGuide, p.avoidWhen ? '避免用于' + p.avoidWhen : null].filter(Boolean).join(' · '),
+        injections: p.injectionCount,
+        hoursSinceLast: p.lastInjectedAt && Number.isFinite(Date.parse(p.lastInjectedAt))
+          ? Math.max(0, (nowEventMs - Date.parse(p.lastInjectedAt)) / 3_600_000) : null,
         recoveryHours: p.rotationDecayHours,
       })),
       userText: params.userText,
@@ -2567,7 +2629,8 @@ export class CompanionLabRuntime {
     } else if (restGate.delayInstruction) {
       extraDirectives.push(restGate.delayInstruction);
     }
-    if (rotatedExpressions.length > 0 && extraDirectives.length < 4) {
+    const expressionFallback = !steerResult || steerResult.provenance.fallbackUsed;
+    if (expressionFallback && rotatedExpressions.length > 0 && extraDirectives.length < 4) {
       const exprHint = rotatedExpressions
         .map((p) => (p.avoidWhen ? `${p.patternText}（避开：${p.avoidWhen}）` : p.patternText))
         .join('；');
@@ -2618,6 +2681,14 @@ export class CompanionLabRuntime {
       exitIntentDetected: steerResult?.data.exitIntentDetected ?? false,
       guardrailMode,
     });
+    if (cue.emitted) {
+      for (const p of rotatedExpressions) {
+        if ((expressionFallback || steerResult?.data.selectedRuleIds?.includes(p.patternId)) &&
+            cue.renderedText.includes(p.patternText)) {
+          this.storage.domain.recordExpressionPatternInjection(p.patternId, nowIso);
+        }
+      }
+    }
 
     if (groupFunnelDecision) {
       this.storage.domain.recordTurnTelemetry({
@@ -2796,6 +2867,15 @@ export class CompanionLabRuntime {
       createdAtIso: nowIso,
     };
     this.lastDeliveryPlanBySession.set(params.sessionId, richPlan);
+    if (scope.fieldType === 'public_group') {
+      this.pendingActByPlan.set(richPlan.planId, {
+        kind: this.lastInboundActKindBySession.get(params.sessionId) ?? 'direct_reply',
+        person: this.lastAdmittedPerson.get(params.sessionId) ?? null,
+      });
+      this.lastInboundActKindBySession.delete(params.sessionId);
+      this.lastAdmittedPerson.delete(params.sessionId);
+      if (this.pendingActByPlan.size > 512) this.pendingActByPlan.delete(this.pendingActByPlan.keys().next().value!);
+    }
     this.emitRealtimeEvent({
       type: 'delivery_planned',
       sessionId: params.sessionId,
@@ -2822,12 +2902,37 @@ export class CompanionLabRuntime {
     }
   }
 
-  /**
-   * Pre-LLM inbound gate evaluation for channel-native IM bridges (`dsh-companion-im`).
-   * Runs 3D Scope binding, HarassmentGuard, 0ms FastGate, and DecisionGate BEFORE
-   * waking DSH's main model so silent group messages cost zero main-LLM tokens and
-   * never emit `TURN_BLOCKED`.
-   */
+  private readonly lastAdmittedPerson = new Map<string, string | null>();
+
+  private groupTrialContext(sessionId: string, scope: { roleId: string; audienceId: string },
+    resolved: ReturnType<MultiRoleConfigManager['resolve']>) {
+    const source = resolved.provenance['decision.groupReplyThreshold'];
+    const layered = source && source !== 'default';
+    return {
+      sessionId, roleId: scope.roleId, audienceId: scope.audienceId, now: this.nowMsFn(),
+      baseSource: layered ? 'config_' + source : 'global',
+      evolution: this.volatileExperiment.evolutionMode ?? 'observe',
+      base: {
+        threshold: layered ? resolved.settings.decision.groupReplyThreshold :
+          this.volatileExperiment.decisionGroupThreshold ?? this.config.decision?.groupReplyThreshold ??
+          resolved.settings.decision.groupReplyThreshold,
+        daily: this.config.fastGate?.groupInterjectMaxDaily ?? DEFAULT_FAST_GATE_CONFIG.groupInterjectMaxDaily,
+        interval: this.config.fastGate?.groupInterjectMinIntervalSec ?? DEFAULT_FAST_GATE_CONFIG.groupInterjectMinIntervalSec,
+      },
+    };
+  }
+
+  manageGroupTrial(sessionId: string, request: Record<string, unknown>) {
+    this.syncLiveConfig();
+    const scope = this.resolver.resolve(sessionId, undefined, { strictPrivacyIsolation: true });
+    if (scope.fieldType !== 'public_group' || !this.storage.getSessionBinding(sessionId)) {
+      throw new Error('仅可操作当前已绑定的群聊');
+    }
+    const resolved = this.multiRoleConfig.resolve({ ...scope, sessionId });
+    const context = this.groupTrialContext(sessionId, scope, resolved);
+    return this.groupTrials.manage(context, request);
+  }
+
   async evaluateInboundForIm(params: {
     readonly sessionId: string;
     readonly envelope: CompanionInboundEnvelope;
@@ -2859,12 +2964,13 @@ export class CompanionLabRuntime {
       },
       { strictPrivacyIsolation: this.strictPrivacyIsolation },
     );
-    const { settings } = this.multiRoleConfig.resolve({
+    const resolvedGroup = this.multiRoleConfig.resolve({
       roleId: scope.roleId,
       fieldType: scope.fieldType,
       audienceId: scope.audienceId,
       sessionId: params.sessionId,
     });
+    const { settings } = resolvedGroup;
     const guardrailMode = this.guardrailMode;
     const debouncePolicy = resolveDebouncePolicyForField(scope.fieldType, this.config.debounce);
 
@@ -2926,16 +3032,20 @@ export class CompanionLabRuntime {
       };
     }
 
+    const quotedBot = !!params.envelope.replyToMessageId &&
+      !!this.lastDeliveryReceiptBySession.get(params.sessionId)?.providerMessageIds?.includes(params.envelope.replyToMessageId);
     if (scope.fieldType === 'public_group' && settings.decision.enabled) {
+      const localRule = this.groupTrials.resolve(this.groupTrialContext(params.sessionId, scope, resolvedGroup)).rule;
       const directMentioned = Boolean(params.envelope.directMentioned) && !params.envelope.isThirdPartyBot;
       const nowMs = Date.parse(nowIso) || Date.now();
       const fastRes = this.fastGate.evaluateGroupGate({
+        localRule,
         roleId: scope.roleId,
         audienceId: scope.audienceId,
         speakerPersonId: scope.speakerPersonId,
         text: params.envelope.text,
         directMentioned,
-        quotedReplyToRole: Boolean(params.envelope.replyToMessageId),
+        quotedReplyToRole: quotedBot,
         nowMs,
       });
       const hardStage1Stop =
@@ -2946,6 +3056,7 @@ export class CompanionLabRuntime {
 
       if (hardStage1Stop) {
         const thetaHash = this.ensureCurrentThetaSnapshot({
+          rule: localRule,
           roleId: scope.roleId,
           audienceKind: scope.audienceKind,
           nowIso,
@@ -2997,7 +3108,7 @@ export class CompanionLabRuntime {
           senderName: params.envelope.senderName,
           recentTurns: params.recentTurns,
           directMentioned: false,
-          quotedReplyToRole: Boolean(params.envelope.replyToMessageId),
+          quotedReplyToRole: quotedBot,
           senderIsThirdPartyBot: Boolean(params.envelope.isThirdPartyBot),
           interjectionWeight: fastRes.ledgerWeight,
           config: {
@@ -3018,8 +3129,7 @@ export class CompanionLabRuntime {
             dshModel: this.config.decision?.dshModel,
             provider: this.config.decision?.provider,
             model: this.config.decision?.model,
-            groupReplyThreshold:
-              this.volatileExperiment.decisionGroupThreshold ?? settings.decision.groupReplyThreshold,
+            groupReplyThreshold: localRule.threshold,
             debounceCompleteThreshold:
               this.volatileExperiment.decisionDebounceThreshold ??
               settings.decision.debounceCompleteThreshold,
@@ -3036,6 +3146,7 @@ export class CompanionLabRuntime {
         });
         if (!decision.shouldReply) {
           const thetaHash = this.ensureCurrentThetaSnapshot({
+            rule: localRule,
             roleId: scope.roleId,
             audienceKind: scope.audienceKind,
             nowIso,
@@ -3078,7 +3189,9 @@ export class CompanionLabRuntime {
             },
           };
         }
-        this.lastInboundActKindBySession.set(params.sessionId, 'interjection');
+        this.lastInboundActKindBySession.set(params.sessionId, quotedBot ? 'direct_reply' : 'interjection');
+        this.lastAdmittedPerson.set(params.sessionId, scope.speakerPersonId);
+        if (scope.speakerPersonId) this.admittedSpeakerBySession.set(params.sessionId, scope.speakerPersonId);
         return {
           shouldEnter: true,
           skipReason: null,
@@ -3100,9 +3213,11 @@ export class CompanionLabRuntime {
     }
 
     if (scope.fieldType === 'public_group') {
+      this.lastAdmittedPerson.set(params.sessionId, scope.speakerPersonId);
+      if (scope.speakerPersonId) this.admittedSpeakerBySession.set(params.sessionId, scope.speakerPersonId);
       this.lastInboundActKindBySession.set(
         params.sessionId,
-        params.envelope.directMentioned ? 'direct_reply' : 'interjection',
+        params.envelope.directMentioned || quotedBot ? 'direct_reply' : 'interjection',
       );
     }
 
@@ -3126,9 +3241,22 @@ export class CompanionLabRuntime {
   }
 
   settleImDeliveryReceipt(report: DeliveryReceiptReport): void {
+    const pending = report.planId ? this.pendingActByPlan.get(report.planId) : undefined;
+    if (report.planId) {
+      const key = JSON.stringify([report.sessionId, report.planId]);
+      if (this.settledPlans.has(key)) return;
+      this.settledPlans.add(key);
+      if (this.settledPlans.size > 2048) this.settledPlans.delete(this.settledPlans.values().next().value!);
+      this.pendingActByPlan.delete(report.planId);
+    }
     const settledAtIso = report.settledAtIso ?? new Date().toISOString();
     const normalized: DeliveryReceiptReport = { ...report, settledAtIso };
     this.lastDeliveryReceiptBySession.set(report.sessionId, normalized);
+    if (report.deliveryMode === 'dry_run' || report.deliveryMode === 'local') {
+      this.emitRealtimeEvent({ type: 'delivery_settled', sessionId: report.sessionId, at: settledAtIso, receipt: normalized });
+      return;
+    }
+    this.observations.recordOutcome(report.sessionId, report.outcomeCode);
     const scope = this.resolver.resolve(report.sessionId, undefined, {
       strictPrivacyIsolation: this.strictPrivacyIsolation,
     });
@@ -3137,12 +3265,12 @@ export class CompanionLabRuntime {
       report.outcomeCode === 'DELIVERED_OK' &&
       report.deliveredCount > 0
     ) {
-      const actKind = this.lastInboundActKindBySession.get(report.sessionId) ?? 'direct_reply';
+      const actKind = pending?.kind ?? this.lastInboundActKindBySession.get(report.sessionId) ?? 'direct_reply';
       this.fastGate.recordGroupDeliveredReply({
         roleId: scope.roleId,
         audienceId: scope.audienceId,
         actKind,
-        speakerPersonId: scope.speakerPersonId,
+        speakerPersonId: pending?.person ?? scope.speakerPersonId,
         nowMs: Date.parse(settledAtIso) || Date.now(),
       });
     }
@@ -3162,7 +3290,7 @@ export class CompanionLabRuntime {
       sessionId: report.sessionId,
       roleId: scope.roleId,
       audienceId: scope.audienceId,
-      personId: scope.speakerPersonId,
+      personId: pending?.person ?? scope.speakerPersonId,
       thetaHash,
       outcomeCode: report.outcomeCode,
       vetoLayer: isStructuralMissing ? 'upstream' : 'none',
@@ -3293,9 +3421,9 @@ export class CompanionLabRuntime {
       followupTopic: r.followupTopic,
     });
 
-    return Object.freeze({
+    return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.3.0',
+      pluginVersion: '0.3.1',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,
@@ -3323,6 +3451,12 @@ export class CompanionLabRuntime {
       evaluateInbound: (params) => this.evaluateInboundForIm(params),
       planOutbound: (params) => this.planOutboundDelivery(params).richPlan,
       settleDelivery: (report) => this.settleImDeliveryReceipt(report),
+      noteSessionReset: (sessionId: string) => this.observations.resetSession(sessionId),
+      registerImConnectionProbe: (probe) => {
+        this.imConnectionProbes.add(probe);
+        return () => { this.imConnectionProbes.delete(probe); };
+      },
+      manageGroupTrial: (sessionId: string, request: Record<string, unknown>) => this.manageGroupTrial(sessionId, request),
       setOutboxTransport: (transport: BridgeOutboxTransport | null) => {
         if (!transport) {
           this.outbox.setTransport(null);
@@ -3599,6 +3733,7 @@ export class CompanionLabRuntime {
     readonly minFoldNodes?: number;
     readonly scopeVisibility?: VisibilityPolicy;
     readonly candidateMutations?: PromptEvolvePayload['candidateMutations'];
+    readonly onStage?: (stage: string) => void;
     readonly enableLlmMutation?: boolean;
     readonly llm?: DshLlmLike;
     readonly thetaTemplate?: Omit<CreateThetaInput, 'roleId' | 'authorEffectiveAt'>;
@@ -3653,6 +3788,7 @@ export class CompanionLabRuntime {
     if (params.session) {
       const sessionId = params.session.id;
       const foldRes = await this.compactor.runColdMaintenance({
+        onStage: params.onStage,
         session: params.session,
         retainRecentTurns: params.retainRecentTurns,
         minFoldNodes: params.minFoldNodes,
@@ -3685,8 +3821,7 @@ export class CompanionLabRuntime {
           extractedHandles.push(...out.extractedHandles);
           return out.extractedHandles;
         },
-        summarizeEpisode: async (extractSlice) => {
-          const digestKey = `${sessionId}_${Date.parse(params.nowIso) || Date.now()}`;
+        summarizeEpisode: async (extractSlice, digestKey) => {
           if (activeLlm && extractSlice.length > 0) {
             try {
               const transcript = extractSlice
@@ -3730,6 +3865,7 @@ export class CompanionLabRuntime {
 
     // Step 2: LivingMemory consolidation (read-only Python -> transactional TS write-back)
     //         + Atom 3-stage TTL lifecycle + Missed-day catchup decay + Embedding fingerprint check
+    params.onStage?.('consolidation');
     const atomLifecycle = this.storage.living.runAtomLifecycle(params.nowIso);
     const missedDaysDecay = this.storage.living.applyMissedDaysDecay(params.nowIso, {
       fieldType: params.fieldType,
@@ -4049,7 +4185,8 @@ export class CompanionLabRuntime {
   async runAgentIdleMaintenance(
     agent: DshAgentLike,
     opts: {
-      readonly flush?: (session: unknown) => Promise<void>;
+      readonly flush?: (session: unknown) => Promise<void | boolean>;
+      readonly onStage?: (stage: string) => void;
       readonly nowIso?: string;
       readonly retainRecentTurns?: number;
       readonly minFoldNodes?: number;
@@ -4063,6 +4200,7 @@ export class CompanionLabRuntime {
     });
     const work = async () => {
       const result = await this.runIdleMaintenance({
+        onStage: opts.onStage,
         roleId: scope.roleId,
         audienceId: scope.audienceId,
         personId: scope.speakerPersonId,
@@ -4077,7 +4215,8 @@ export class CompanionLabRuntime {
         llm: opts.llm,
       });
       if (opts.flush) {
-        await opts.flush(agent.session);
+        opts.onStage?.('flush');
+        if (await opts.flush(agent.session) === false) throw new Error('no_session_durability_listener');
       }
       return result;
     };
@@ -4204,6 +4343,7 @@ export class CompanionLabRuntime {
       turnMeta?.totalMs ??
       (prep ? Math.max(1, this.nowMsFn() - prep.startedAtMs) : null);
     const styleSummary = computeStyleTelemetry([sanitizedAudit.text], 0.38);
+    this.observations.recordLatency(sessionId, totalMs);
 
     this.storage.domain.recordTurnTelemetry({
       traceId: prep?.traceId ?? `turn_${sessionId}_t${turnNo}_${randomUUID().slice(0, 6)}`,
@@ -4226,7 +4366,7 @@ export class CompanionLabRuntime {
       cueHandles: prep?.cueHandles ?? [],
       styleMetrics: {
         charLen: sanitizedAudit.text.length,
-        avgLength: styleSummary.avgChars,
+        avgLength: styleSummary.meanChars,
         questionEndingRate: styleSummary.questionEndingRate,
       },
       sidecarTrace: {
@@ -4240,6 +4380,9 @@ export class CompanionLabRuntime {
       createdAt: nowIso,
     });
 
+    // A successful generation is not a transport receipt. IM settles separately.
+    if (scope.audienceId.startsWith('im:')) return;
+    this.observations.recordOutcome(sessionId, 'DELIVERED_OK');
     this.ledger.recordObservation({
       obsId: `obs_ok_${randomUUID().slice(0, 12)}`,
       sessionId,
@@ -4662,7 +4805,7 @@ export function mountCompanionLab(
   try {
     const candidate =
       (ctx as { get?: (key: string) => unknown }).get?.('root') ??
-      (ctx as Record<string, unknown>).root;
+      (ctx as DshContextLike & { root?: object }).root;
     if (candidate && typeof candidate === 'object') {
       rootCtx = candidate as object;
       MOUNTED_RUNTIMES.set(rootCtx, runtime);
@@ -5147,7 +5290,7 @@ export function mountCompanionLab(
       if (!userText) return decision;
 
       const nowIso = new Date().toISOString();
-      runtime.recordObservedSession(agent.session);
+      runtime.recordObservedSession(agent.session, agent);
       if (imMeta) {
         runtime.ensureImScopeBound(agent.id, imMeta, nowIso);
       }
@@ -5266,7 +5409,7 @@ export function mountCompanionLab(
       const agent = payload?.agent as DshAgentLike | undefined;
       const turn = Number(payload?.turn ?? -1);
       if (!agent?.session || !agent.id) return undefined;
-      runtime.recordObservedSession(agent.session);
+      runtime.recordObservedSession(agent.session, agent);
       const events = readDshSessionEvents(agent.session);
       let matchedReplyText = '';
       let attemptUsage: {
@@ -5421,10 +5564,15 @@ export function mountCompanionLab(
       try {
         await runtime.tickets.flushDue();
         await runtime.outbox.flushDue();
-        if (config.sidecar.enabled) {
+        if (runtime.config.sidecar.enabled) {
           await runtime.probeSidecarHealth(500);
         }
-        await runtime.runScheduledIdleMaintenanceTick(ctx.sessions?.flush);
+        const sessions = ctx.sessions;
+        await runtime.runScheduledIdleMaintenanceTick(
+          sessions?.flush?.bind(sessions),
+          message => ctx.logger?.warn?.(message),
+          sessions?.get?.bind(sessions),
+        );
       } catch {
         // Guard against unhandled timer rejections
       } finally {

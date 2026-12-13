@@ -1,6 +1,6 @@
 {
   "name": "dsh-companion-lab",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "license": "AGPL-3.0-only",
   "description": "psyche-core: LivingMemory v2 x Living Cognitive Engine (7-state RSI, 3-tier distillation, Super-Agent companion runtime, and WebUI console) for DeepSeek Harness",
@@ -34,6 +34,7 @@
   },
   "files": [
     "lib/**",
+    "scripts/episode-repair.py",
     "cordis.patch.yml",
     "assets/icon-180.png",
     "locale/*.json",

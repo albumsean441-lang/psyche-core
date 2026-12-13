@@ -323,7 +323,13 @@ export class SidecarProcessManager {
         clearTimeout(timer);
         resolve();
       };
-      const timer = setTimeout(done, timeoutMs);
+      const timer = setTimeout(() => {
+        // A sent TERM is not an exit. Escalate only for this owned ChildProcess.
+        if (proc.exitCode === null && proc.signalCode === null) {
+          try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+        }
+        done();
+      }, timeoutMs);
       timer.unref?.();
       proc.once('close', done);
       proc.once('exit', done);

@@ -69,6 +69,8 @@ function seedRuntime(runtime: CompanionLabRuntime): void {
 
   runtime.storage.applyConsolidationIntents(
     {
+      scannedCount: 2,
+      stats: { reinforcedCount: 0, agedCount: 0, conflictCount: 1, supersededCount: 1 },
       memoryUpdates: [],
       newConflicts: [
         {

@@ -3,6 +3,8 @@ export {
   buildScopedPersonHandle,
   type ApplyConsolidationResult,
   type ForkOverrides,
+  type RoleL0RevisionRow,
+  type GroupInterjectionLedgerRow,
   type InsertMemoryInput,
   type RegisterEpisodeDigestInput,
   type UpsertMemoryVecChunkInput,

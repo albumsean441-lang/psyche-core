@@ -89,7 +89,7 @@ test('dsh-companion-lab/client declares all accessed Cordis services and renders
 
   const registered = new Map<string, { meta: any; render: (props: any) => any }>();
   let currentStatus: 'loading' | 'unavailable' | 'ready' = 'loading';
-  const readyValue = defaultCompanionLabConfig();
+  const readyValue = defaultCompanionLabConfig(':memory:');
 
   const ctx = createStrictCordisProxy(mod.inject, {
     slots: {

@@ -9,6 +9,7 @@ export interface WebUiRouteTable {
     readonly version: string;
     readonly uptimeSec: number;
     readonly sidecarReady: boolean;
+    readonly imTransportConnected?: boolean | null;
     readonly authRequired: boolean;
     readonly guardrailMode: string;
     readonly strictPrivacyIsolation: boolean;
