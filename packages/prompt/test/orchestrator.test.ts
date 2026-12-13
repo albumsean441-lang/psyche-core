@@ -9,6 +9,14 @@ import {
 } from '../src/index.ts';
 
 describe('Anthropomorphic Output Orchestrator & Extended Outbound Hygiene', () => {
+  it('preserves the full reply when a channel has fewer bubbles than requested', () => {
+    for (const separator of ['{{split}}', '\n\n', '\r\n\r\n']) {
+      const raw = ['第一条', '第二条', '结尾'].join(separator);
+      assert.deepEqual(segmentReply(raw, { maxBubbles: 2 }), ['第一条', '第二条\n\n结尾']);
+      assert.deepEqual(segmentReply(raw, { maxBubbles: 1 }), ['第一条\n\n第二条\n\n结尾']);
+    }
+  });
+
   it('segments natural prose while strictly protecting URLs, code blocks, decimals, quotes, and coalescing punctuation', () => {
     const withProtected =
       '你可以看看 https://example.org/docs/v1.2?a=1&b=2 这篇说明，里面写到“千万别把引文硬拆成两段！不然看着很怪。”还有版本号 3.14 别改错了！另外 e.g. 这种缩写也不用切。最后记得早点歇着？！';

@@ -247,12 +247,24 @@ export class RoleLifeEngine {
       { baselineJoy: state.baselineJoy, halfLifeMin },
     );
 
-    // Passive energy drift: slowly tires while awake, slowly recovers ONLY if backed by active sleeping receipt
+    // Sleep and long idle gaps restore energy. Short awake intervals consume it.
     let energy = state.energy;
+    let moodDesc = state.moodDesc;
     if (state.sleepState === 'sleeping' && state.sleepStartedAt) {
       energy = clampEnergy(energy + elapsedMin * 0.14);
     } else if (state.sleepState === 'awake') {
-      energy = clampEnergy(energy - elapsedMin * 0.035);
+      if (elapsedMin >= 360) {
+        // Multi-hour idle gap (e.g. overnight/cross-day inactivity): passively recover circadian energy
+        // toward resting baseline (76) so roles never stay permanently exhausted at 0 after idle days.
+        const restHours = (elapsedMin - 180) / 60;
+        const recovered = energy + restHours * 11;
+        energy = clampEnergy(Math.max(energy, Math.min(76, recovered)));
+        if (energy >= 55 && moodDesc === '有点犯困、节奏放慢') {
+          moodDesc = '状态平稳';
+        }
+      } else {
+        energy = clampEnergy(energy - elapsedMin * 0.035);
+      }
     }
 
     // Decay 24h workload exponentially
@@ -262,6 +274,7 @@ export class RoleLifeEngine {
     return {
       ...state,
       ...decayed,
+      moodDesc,
       valence: va.valence,
       arousal: va.arousal,
       energy,

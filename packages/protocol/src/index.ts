@@ -6,3 +6,4 @@ export type * from './cognitive.ts';
 export * from './empirical-priors.ts';
 export type * from './sidecar.ts';
 export type * from './api.ts';
+export * from './im-bridge.ts';

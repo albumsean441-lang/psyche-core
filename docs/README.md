@@ -13,10 +13,11 @@
 
 | 文档 | 核心内容 | 推荐读者 |
 | --- | --- | --- |
+| [COMPANION_BRIDGE_CONTRACT_V1.md](./COMPANION_BRIDGE_CONTRACT_V1.md) | 与 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im) 共享的入站门控、投递计划、消息回执和 Outbox 接口 | IM 插件开发者、联调人员 |
 | **[ARCHITECTURE.md](./ARCHITECTURE.md)** | 系统设计哲学与四大硬不变量、Monorepo 分层拓扑、单轮端到端生命周期（含 Mermaid 架构图与时序图）、**DeepSeek Harness `0.1.x → 0.2.x`（Session Format v4 / `dsh-llm` / `dsh-tools` / `dsh-system-prompt` / `dsh-app-boot`）完整宿主适配契约**、L0 冻结与 KV Cache 保护机制 | 全体开发者、DSH 插件集成工程师 |
 | **[DATA_MODEL_AND_MEMORY.md](./DATA_MODEL_AND_MEMORY.md)** | **SQLite Schema v6 全量数据字典**（全部数据表、视图、FTS5 虚拟表、索引与 v5→v6 迁移）、单源中英双语分词与向量空间安全不变量、**LivingMemory v2**（6 类 `memory_atoms` 衰减曲线、三阶段淘汰、主动强化防回音室、漏跑日衰减、双路四模意图动态检索 + PPR + MMR + 双域槽位、5 大 Agentic 工具、`ProfileManager`、冷缓存 `Extract-Before-Fold`）、**Super-Agent 跨窗协调总线**（`DurableEffectRunner`、`SuperAgentOutbox`、`CrossWindowBridge`、后台高思考工单 `EngineeringTicketManager`、5 层稀疏配置继承） | 存储/后端工程师、记忆系统研究者 |
 | **[COGNITIVE_ENGINE_AND_ALGORITHMS.md](./COGNITIVE_ENGINE_AND_ALGORITHMS.md)** | **Living Cognitive Engine v0.3.0**（7 状态前沿 RSI 状态机 + `QUARANTINE` 熔断、TextGrad + MAP-Elites、18 段实证黄金切片 `SHADOW_REPLAY`、上下文 Thompson Sampling、多目标 Wald SPRT 与原子回滚/黑名单、二阶元演化；三阶认知蒸馏 Tier-1/2/3 与 AST+子进程沙箱）、**原创理论引擎**（SCP 4D RLS-VAR(1) 非遍历性、Chronos/Aion 双重时间性与 RwD/RQA、递归观察 K/T1/T2、可定年治理快照 $\Theta_t$ 与 P6 结构性缺失）、**陪伴动力学与双模护栏**（`suspended_research` vs `compliant_guarded`、`RoleLifeEngine`、`ProactiveEngine`、`HarassmentGuard`、`StyleTelemetry` 重任务豁免、四后端 `DecisionGate`）、**公域群聊实证先验与防噪**、**TS ↔ Python JSON-RPC 2.0 全部 15 个方法与优雅降级矩阵** | 科研合作者、算法工程师、评测/实验设计者 |
-| **[DEVELOPER_AND_BETA_GUIDE.md](./DEVELOPER_AND_BETA_GUIDE.md)** | 本地开发环境搭建、构建与全量测试矩阵（73 TS + 43 Python + DSH 0.2.x 契约校验 + 离线沙箱仿真 CLI）、**`packages/api-server` 全量 REST API 规范**（全部 `GET`/`POST`/`PATCH`/`PUT` 端点、鉴权与双语 `degradationHints`）、WebUI 5 面板说明、**开发者内部测试 Runbook**（隔离 `$DSH_HOME` 安装验证、无 Python 降级验证、`/context` 与 `/companion` 排障、脱敏反馈规范、已知内测边界）以及安全/隐私与 AGPL-3.0 威胁模型 | 内测参与者、前端/全栈工程师、QA |
+| **[DEVELOPER_AND_BETA_GUIDE.md](./DEVELOPER_AND_BETA_GUIDE.md)** | 本地开发环境搭建、构建与全量测试矩阵（TypeScript + Python + DSH 0.2.x 契约校验 + 离线沙箱仿真 CLI）、**`packages/api-server` 全量 REST API 规范**（全部 `GET`/`POST`/`PATCH`/`PUT` 端点、鉴权与双语 `degradationHints`）、WebUI 5 面板说明、**开发者内部测试 Runbook**（隔离 `$DSH_HOME` 安装验证、无 Python 降级验证、`/context` 与 `/companion` 排障、脱敏反馈规范、已知内测边界）以及安全/隐私与 AGPL-3.0 威胁模型 | 内测参与者、前端/全栈工程师、QA |
 
 ---
 

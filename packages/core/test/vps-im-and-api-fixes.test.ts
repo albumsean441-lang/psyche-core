@@ -333,7 +333,7 @@ test('dsh-im QQ group turns with stripped @mention never return pre-step reject 
 
   try {
     const preStep = listeners.get('agent/pre-step')![0];
-    // Exact QQ payload from @xmanrui/dsh-im after mention stripping: no @bot token, no channel/chatId fields
+    // QQ payload shape after mention stripping: no @bot token, no channel/chatId fields
     const qqMessages = [
       {
         role: 'user',
@@ -341,7 +341,7 @@ test('dsh-im QQ group turns with stripped @mention never return pre-step reject 
         content: [
           {
             type: 'text',
-            text: '<dsh_im_source>{"conversationType":"group","senderId":"2789508A0EE7E504FE4F021C6730A47C","senderName":"晨曦"}</dsh_im_source>\n\n早上好',
+            text: '<dsh_im_source>{"conversationType":"group","senderId":"USER_A","senderName":"测试成员甲"}</dsh_im_source>\n\n早上好',
           },
         ],
       },

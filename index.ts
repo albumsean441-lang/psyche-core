@@ -62,6 +62,7 @@ export {
   evaluateGroupSkipRequest,
   formatContextBudgetReport,
   getCompanionRuntime,
+  getGlobalCompanionBridge,
   inject,
   inspectSessionEvents,
   inspectSessionJsonlFile,

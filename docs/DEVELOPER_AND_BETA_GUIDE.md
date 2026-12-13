@@ -22,15 +22,16 @@
 
 ```bash
 # 1. 构建宿主纯 ESM 产物 (lib/) + WebUI 静态包 (apps/webui/dist/)
+npm --prefix apps/webui ci
 npm run build
 
-# 仅构建宿主纯 ESM (54 个 JS 文件，通过 Node 24 stripTypeScriptTypes 剥离类型)
+# 仅构建宿主纯 ESM（Node 24 stripTypeScriptTypes）
 npm run build:host
 
 # 仅构建 WebUI 静态包
 npm run build:webui
 
-# 2. 运行全部 TypeScript 单元测试（当前 14 套件 / 73 用例，原生 Node 24 执行）
+# 2. 运行 TypeScript 全量测试，跨语言用例需要 python 命令和 numpy
 npm run test:ts
 
 # 3. 运行全部 Python Sidecar 单元测试（当前 11 模块 / 43 用例）
@@ -70,6 +71,7 @@ npm pack
 
 ### 2.1 鉴权约定
 
+- 通过 DSH 的 `webServer` 挂载时，`/api/companion` 路由要求 DSH 登录。宿主提供已验证的会话后可直接调用。下方的令牌设置适用于独立 HTTP 服务。
 - 启动时若配置了 `apiServer.authToken` 或环境变量 `COMPANION_API_TOKEN`（通过 `authTokenEnv`）：
   - **`GET /api/companion/health` 保持免鉴权**（供健康探针与 WebUI 识别 `authRequired: true` 弹出登录条）。
   - 其余全部 `/api/companion/*` 接口均校验请求头 `Authorization: Bearer <token>` 或 `X-Companion-Token: <token>`，失败返回 `401 { error: 'unauthorized' }`。
@@ -84,6 +86,7 @@ npm pack
 | `GET /api/companion/health` | 无 | 返回运行态健康快照：`status`, `version`, `uptimeSec`, `sidecarReady`, `sidecarStatus`, `sidecarLastError`, `embeddingModelId`, `authRequired`, `guardrailMode`, `strictPrivacyIsolation`, `decisionBackend`, `reasoningEffort`, `defaultRoleId`, `dbKind`, `staticReady`, **`degradationHints[]`**（中英双语降级建议） |
 | `GET /api/companion/overview` | `?roleId=&audienceId=` | 聚合拉取 WebUI 首屏全部数据集（health、roles、l0、memories、factAtoms、profiles、recallTraces、recallEdges、conflicts、evolution、governance、contextReport、snaGraph、tickets、config、cognitiveSummary） |
 | `GET /api/companion/roles` | 无 | 列出所有角色及其共享 `role_life_state`（作息、精力、四维情绪与 VA 投影） |
+| `GET /api/companion/session-snapshot` | 必填 `?sessionId=` | 查询会话状态、最近的投递计划与回执。缺少会话 ID 时返回 400。 |
 | `GET /api/companion/l0` | `?roleId=` | 查询角色当前生效冻结 L0 文本、哈希、编译指纹与最近 12 个 `role_l0_revisions` 版本 |
 
 #### B. LivingMemory v2（活记忆、事实原子、原始出处、画像、冲突与维护）

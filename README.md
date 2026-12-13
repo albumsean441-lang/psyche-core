@@ -15,7 +15,7 @@
 > [!IMPORTANT]
 > 本项目目前正处于 **开发者内部测试阶段（Developer Internal Beta）**，主要面向核心开发者、科研合作者与 DSH 插件联调成员开放测试与评审。
 > - **当前重点**：验证最新 **DeepSeek Harness `0.2.x`**（`0.2.2-rc.5` / `0.2.3-alpha.3`）宿主兼容性、LivingMemory v2 × 七状态 RSI 长期稳定性、双模护栏实验与零 Python 优雅降级路径。
-> - **后续规划**：公开社区运营、面向普通用户的零门槛发行与外围 IM/多模态官方适配插件（见 [TODO.md](./TODO.md)）将在内部测试验证稳定后逐步推进。
+> - **QQ 联调**可使用 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)。将两个插件装在同一 DSH 实例中，即可通过 [CompanionBridgeContract v1](./docs/COMPANION_BRIDGE_CONTRACT_V1.md) 连接群聊门控、消息分段、回执和主动消息队列。
 > - **内测提示**：建议始终在隔离的临时 `$DSH_HOME` 中安装与联调；配置键、内部 SQLite Schema 及非稳定实验参数在内测期间仍可能按实证反馈迭代调整。
 
 ---
@@ -70,12 +70,16 @@ export DSH_HOME="$(mktemp -d /tmp/dsh-psyche-beta.XXXXXX)"
 # $env:DSH_HOME = "$env:TEMP\dsh-psyche-beta"
 
 # 2. 源码构建并打包本地内测包（或直接从仓库地址安装）
+npm --prefix apps/webui ci
 npm run build
 npm pack
 dsh plugin --profile web add ./dsh-companion-lab-0.3.0.tgz
 
 # 或直接从 GitHub main 分支安装最新内测代码：
 # dsh plugin --profile web add github:albumsean441-lang/psyche-core
+
+# 需要 QQ 机器人和会话内 IM 时可额外安装
+# dsh plugin --profile web add github:albumsean441-lang/psyche-dsh-im
 
 # 3. 核查合并后的 Cordis 配置树
 dsh --profile web --dump-config
@@ -130,9 +134,10 @@ dsh plugin --profile web remove dsh-companion-lab
 
 ```bash
 # 1. 构建宿主纯 ESM 产物 (lib/) 与 WebUI 静态产物 (apps/webui/dist/)
+npm --prefix apps/webui ci
 npm run build
 
-# 2. 运行全部 TypeScript 单元测试（Node 24 原生执行，14 套件 / 73 用例）
+# 2. 完整测试需要命令 python 指向已安装 numpy 的 Python 3.10+ 环境
 npm run test:ts
 
 # 3. 运行全部 Python Sidecar 单元测试（11 模块 / 43 用例）
