@@ -287,7 +287,20 @@ def consolidate_memories(payload: dict[str, Any]) -> dict[str, Any]:
                 }
 
         # Pass 2: Bi-temporal old/new conflict detection (strictly within identical visibility & owner)
-        candidates = [r for r in rows if str(r["source_kind"]) != "episode_digest"]
+        # A deterministic episode is a transcript fragment, not a mutable fact.
+        # Earlier builds sometimes indexed IM headers instead of the speaker's words.
+        # Keep aging and recall independent from the factual conflict pass.
+        candidates = [
+            r for r in rows
+            if r["source_kind"] != "episode_digest"
+            and not (
+                r["source_kind"] == "extract_deterministic"
+                and (
+                    r["kind"] == "episode"
+                    or re.match(r"^\s*(?:<dsh_im_|<system-reminder\b|\[model changed:)", r["content"], re.I)
+                )
+            )
+        ]
         tok_cache: dict[str, tuple[set[str], set[str]]] = {}
         for r in candidates:
             mid = str(r["mem_id"])

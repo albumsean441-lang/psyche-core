@@ -377,7 +377,7 @@ export class CompanionApiServer {
     this.staticDir = resolveDefaultWebuiDistDir(options.staticDir);
     this.allowCors = options.allowCors !== false;
     this.maxBodyBytes = Math.max(64 * 1024, options.maxBodyBytes ?? 4 * 1024 * 1024);
-    this.version = options.version ?? '0.3.1';
+    this.version = options.version ?? '0.3.2';
     this.getLatestSession = options.getLatestSession;
   }
 
@@ -798,7 +798,7 @@ export class CompanionApiServer {
       sql += ' AND c.status = ?';
       args.push(status);
     }
-    sql += ' ORDER BY c.created_at DESC LIMIT ?';
+    sql += " ORDER BY (c.status = 'pending') DESC, julianday(c.created_at) DESC, c.conflict_id LIMIT ?";
     args.push(limit);
 
     const rows = db.prepare(sql).all(...(args as any[])) as Record<string, unknown>[];
@@ -829,6 +829,11 @@ export class CompanionApiServer {
          WHERE conflict_id = ?`,
       ).run(decision, isPending ? null : decidedBy, isPending ? null : nowIso, conflictId);
 
+      // Resolving a pair closes only its conflict edge. Other pairs can share either memory.
+      db.prepare(
+        "UPDATE recall_edges SET invalid_at = ? WHERE src_handle = ? AND dst_handle = ? AND edge_type = 'conflicts_with'",
+      ).run(isPending ? null : nowIso, 'mem/' + newMemId, 'mem/' + oldMemId);
+
       if (decision === 'approved') {
         db.prepare(
           `UPDATE memories SET status = 'aged', superseded_by = ?, closed_at = COALESCE(closed_at, ?) WHERE mem_id = ?`,
@@ -853,8 +858,10 @@ export class CompanionApiServer {
         db.prepare(`UPDATE memories SET status = 'retracted' WHERE mem_id = ?`).run(newMemId);
         db.prepare(`UPDATE memories SET status = 'active', superseded_by = NULL WHERE mem_id = ?`).run(oldMemId);
       } else if (decision === 'both_valid') {
-        db.prepare(`UPDATE memories SET status = 'active', superseded_by = NULL WHERE mem_id = ?`).run(oldMemId);
-        db.prepare(`UPDATE memories SET status = 'active' WHERE mem_id = ?`).run(newMemId);
+        // Coexistence does not undo independent archival, supersession or withdrawal.
+        db.prepare(
+          "UPDATE memories SET status = 'active' WHERE mem_id IN (?, ?) AND status = 'proposed' AND superseded_by IS NULL AND archived_at IS NULL AND closed_at IS NULL",
+        ).run(oldMemId, newMemId);
       }
 
       const updated = db

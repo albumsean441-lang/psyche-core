@@ -250,6 +250,22 @@ test('CompanionApiServer serves live endpoints, enforces Bearer auth, runs atomi
     assert.equal(overview.evolution.constraints.length, 1);
     assert.ok(overview.snaGraph.nodes.length >= 2);
 
+    // Coexistence closes this edge without undoing a separate archive decision.
+    const db = runtime.storage.connection;
+    db.prepare("INSERT INTO recall_edges(src_handle,dst_handle,edge_type,weight,valid_at) VALUES(?,?,'conflicts_with',0.85,?)")
+      .run('mem/mem_new_coffee', 'mem/mem_old_tea', new Date().toISOString());
+    const resolve = (decision: string) => fetch(`${info.url}/api/companion/conflicts/cnf_drink_01/resolve`, {
+      method: 'POST', headers: authHeaders, body: JSON.stringify({ decision }),
+    });
+    const liveConflicts = () => db.prepare("SELECT 1 FROM recall_edges WHERE edge_type='conflicts_with' AND invalid_at IS NULL").get();
+    runtime.storage.living.archiveMemory('mem_old_tea', 'operator', new Date().toISOString());
+    assert.equal((await resolve('both_valid')).status, 200);
+    assert.equal(runtime.storage.getMemoryById('mem_old_tea')?.status, 'aged');
+    assert.equal(runtime.storage.getMemoryById('mem_new_coffee')?.status, 'active');
+    assert.equal(liveConflicts(), undefined);
+    assert.equal((await resolve('pending')).status, 200);
+    assert.ok(liveConflicts());
+    runtime.storage.living.restoreArchivedMemory('mem_old_tea', new Date().toISOString());
     // 4. Transactional conflict adjudication (`approved` supersedes old memory + weaves edge)
     const adjRes = await fetch(`${info.url}/api/companion/conflicts/cnf_drink_01/resolve`, {
       method: 'POST',

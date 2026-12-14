@@ -138,7 +138,13 @@ export function App() {
     action: ConflictAdjudicationAction,
   ) => {
     const existing = dataset.conflicts.find((c) => c.conflictId === conflictId);
-    const updated = await defaultApiClient.adjudicateConflict(conflictId, action, isLive, existing);
+    let updated;
+    try {
+      updated = await defaultApiClient.adjudicateConflict(conflictId, action, isLive, existing);
+    } catch {
+      setToast({ text: '未能保存裁决，请刷新后重试。', warn: true });
+      return;
+    }
     setDataset((prev) => {
       const nextConflicts = prev.conflicts.map((c) =>
         c.conflictId === conflictId ? updated : c,
@@ -153,7 +159,8 @@ export function App() {
         if (action === 'rejected' && m.memId === updated.newMemId) {
           return { ...m, status: 'retracted' as const };
         }
-        if (action === 'both_valid' && m.memId === updated.newMemId) {
+        if (action === 'both_valid' && m.status === 'proposed' && !m.supersededBy &&
+            (m.memId === updated.newMemId || m.memId === updated.oldMemId)) {
           return { ...m, status: 'active' as const };
         }
         return m;
@@ -334,7 +341,7 @@ export function App() {
               <span className="brand-square" />
               <span className="brand-title">PSYCHE-CORE</span>
             </div>
-            <div className="brand-sub">DSH COMPANION LAB · v0.3.0</div>
+            <div className="brand-sub">DSH COMPANION LAB · v0.3.2</div>
           </div>
 
           <nav className="nav-cell" aria-label="Primary Views">

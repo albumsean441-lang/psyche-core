@@ -1,6 +1,6 @@
 # psyche-core (`dsh-companion-lab`)
 
-> **v0.3.1 · 开发者内部测试阶段（Developer Internal Beta）**
+> **v0.3.2 · 开发者内部测试阶段（Developer Internal Beta）**
 > **LivingMemory v2 × Living Cognitive Engine** for **DeepSeek Harness (DSH `0.1.0-rc.5 .. 0.2.x`)** — 面向核心开发者与科研合作者的渠道无关认知陪伴实验运行时，内置七状态递归自改进（RSI）状态机、三阶认知蒸馏管线、Super-Agent 跨窗连续性与 WebUI 观测/治理控制台。
 
 [![Stage: Developer Internal Beta](https://img.shields.io/badge/Stage-Developer%20Internal%20Beta-D97706.svg)](#当前状态开发者内部测试阶段)
@@ -11,6 +11,12 @@
 ---
 
 ## 当前状态：开发者内部测试阶段
+
+### 0.3.2 记忆冲突裁决
+
+- 记忆抽取与摘要只使用对话正文。IM 路由、引用背景、附件标记、系统提醒和模型切换提示不会成为发言人的新事实。
+- 普通对话片段仍会参与记忆衰减。冲突检测跳过规则抽取的对话片段，继续检查结构化事实和计划变化。
+- 控制台分开显示待裁决与已处理记录。裁决为「无冲突」会关闭对应的冲突关系，并保留因其他原因而归档或撤回的记忆状态。升级不会批量改写已有记忆。
 
 ### 0.3.1 运行与维护
 
@@ -82,7 +88,7 @@ export DSH_HOME="$(mktemp -d /tmp/dsh-psyche-beta.XXXXXX)"
 npm --prefix apps/webui ci
 npm run build
 npm pack
-dsh plugin --profile web add ./dsh-companion-lab-0.3.1.tgz
+dsh plugin --profile web add ./dsh-companion-lab-0.3.2.tgz
 
 # 或直接从 GitHub main 分支安装最新内测代码：
 # dsh plugin --profile web add github:albumsean441-lang/psyche-core

@@ -119,6 +119,7 @@ import {
   type DshImSourceMetadata,
 } from './identity-resolver.ts';
 import { MultiRoleConfigManager } from './multi-role-config.ts';
+import { memoryDialogueText } from '../../protocol/src/transport-text.ts';
 import { InteractionObservations, horizonSignals } from './interaction-observations.ts';
 import { ProactiveEngine } from './proactive.ts';
 import { RoleLifeEngine } from './role-life.ts';
@@ -3423,7 +3424,7 @@ export class CompanionLabRuntime {
 
     return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.3.1',
+      pluginVersion: '0.3.2',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,
@@ -3821,7 +3822,8 @@ export class CompanionLabRuntime {
           extractedHandles.push(...out.extractedHandles);
           return out.extractedHandles;
         },
-        summarizeEpisode: async (extractSlice, digestKey) => {
+        summarizeEpisode: async (rawSlice, digestKey) => {
+          const extractSlice = rawSlice.map(n => ({ ...n, text: memoryDialogueText(n.text) })).filter(n => n.text);
           if (activeLlm && extractSlice.length > 0) {
             try {
               const transcript = extractSlice

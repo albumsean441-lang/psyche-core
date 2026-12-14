@@ -110,6 +110,7 @@ export function LivingMemoryView({
   } | null>(null);
   const [loadingSources, setLoadingSources] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<boolean>(false);
+  const [showResolved, setShowResolved] = useState(false);
 
   const audienceOptions = useMemo(() => {
     const set = new Set<string>(memories.map((m) => m.audienceId));
@@ -161,6 +162,7 @@ export function LivingMemoryView({
   const realityCount = memories.filter((m) => m.epistemicKind === 'reality').length;
   const nonRealityCount = memories.length - realityCount;
   const pendingConflictsCount = conflicts.filter((c) => c.status === 'pending').length;
+  const visibleConflicts = conflicts.filter(c => (c.status !== 'pending') === showResolved);
 
   // FadeMem decay SVG curve helper for selected memory
   const decayW = 360;
@@ -681,12 +683,23 @@ export function LivingMemoryView({
               <h2 className="section-title">新旧记忆冲突待决队列与人工裁决</h2>
             </div>
             <span className={`tag ${pendingConflictsCount > 0 ? 'tag-red' : 'tag-ink'}`}>
-              PENDING: {pendingConflictsCount} / {conflicts.length}
+              待裁决 {pendingConflictsCount}
             </span>
           </div>
 
           <div className="panel-body stack-md">
-            {conflicts.map((cnf) => {
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              <button type="button" aria-pressed={!showResolved} className={showResolved ? 'btn' : 'btn btn-primary'}
+                onClick={() => setShowResolved(false)}>待裁决 · {pendingConflictsCount}</button>
+              <button type="button" aria-pressed={showResolved} className={showResolved ? 'btn btn-primary' : 'btn'}
+                onClick={() => setShowResolved(true)}>已处理 · {conflicts.length - pendingConflictsCount}</button>
+            </div>
+            {visibleConflicts.length === 0 && (
+              <p role="status" style={{ color: 'var(--ink-secondary)', fontSize: 13 }}>
+                {showResolved ? '暂无已处理的记录。' : '当前没有待裁决的记忆冲突。'}
+              </p>
+            )}
+            {visibleConflicts.map((cnf) => {
               const oldMem = memoryById.get(cnf.oldMemId);
               const newMem = memoryById.get(cnf.newMemId);
               const isPending = cnf.status === 'pending';
@@ -725,7 +738,7 @@ export function LivingMemoryView({
                                 : 'tag-muted'
                         }`}
                       >
-                        {cnf.status}
+                        {{ pending: '待裁决', approved: '采纳新记忆', both_valid: '无冲突', rejected: '驳回新记忆' }[cnf.status]}
                       </span>
                     </div>
                   </div>
@@ -788,7 +801,7 @@ export function LivingMemoryView({
                   </div>
 
                   <div style={{ fontSize: 12, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-                    {cnf.preReason}
+                    {isPending ? cnf.preReason : `原预判 · ${cnf.preReason}`}
                   </div>
 
                   {/* Manual Adjudication Controls */}
@@ -808,21 +821,21 @@ export function LivingMemoryView({
                           className="btn btn-primary"
                           onClick={() => onAdjudicateConflict(cnf.conflictId, 'approved')}
                         >
-                          APPROVE SUPERSEDE
+                          采纳新记忆
                         </button>
                         <button
                           type="button"
                           className="btn"
                           onClick={() => onAdjudicateConflict(cnf.conflictId, 'both_valid')}
                         >
-                          BOTH VALID
+                          无冲突，保留两者
                         </button>
                         <button
                           type="button"
                           className="btn btn-red"
                           onClick={() => onAdjudicateConflict(cnf.conflictId, 'rejected')}
                         >
-                          REJECT NEW
+                          驳回新记忆
                         </button>
                       </>
                     ) : (
@@ -835,7 +848,7 @@ export function LivingMemoryView({
                         }}
                       >
                         <span className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
-                          ADJUDICATED: {cnf.status.toUpperCase()}
+                          {cnf.resolvedBy ?? '已裁决'}
                           {cnf.resolvedAt ? ` · ${shortDate(cnf.resolvedAt)}` : ''}
                         </span>
                         <button
@@ -843,7 +856,7 @@ export function LivingMemoryView({
                           className="btn btn-ghost"
                           onClick={() => onAdjudicateConflict(cnf.conflictId, 'pending')}
                         >
-                          REOPEN
+                          重新审查
                         </button>
                       </div>
                     )}

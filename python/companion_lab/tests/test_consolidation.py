@@ -127,6 +127,35 @@ def _insert_mem(conn: sqlite3.Connection, row: dict) -> None:
 
 
 class TestConsolidationEngine(unittest.TestCase):
+    def test_transport_episodes_are_not_competing_facts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "episodes.sqlite3"
+            conn = sqlite3.connect(path)
+            conn.executescript(SCHEMA)
+            for kind, title in [
+                ("episode", "<dsh_im_source>{"),
+                ("episode", "图书馆旁的周末读书会"),
+                ("semantic_fact", "<system-reminder>"),
+                ("semantic_fact", "早餐咖啡偏好"),
+            ]:
+                for day, content in [(1, "喜欢喝冰拿铁"), (2, "现在已经改成只喝热美式")]:
+                    key = f"{title}_{day}"
+                    timestamp = f"2026-11-0{day}T10:00:00Z"
+                    _insert_mem(conn, {
+                        "mem_id": key, "kind": kind, "title": title, "checksum": key,
+                        "source_kind": "extract_deterministic",
+                        "content": f"{title} {content}", "first_person_cue": content,
+                        "event_at": timestamp, "ingested_at": timestamp,
+                    })
+            conn.commit()
+            conn.close()
+            result = consolidate_memories({
+                "dbPath": str(path), "roleId": "psyche", "audienceId": "aud_priv",
+                "nowIso": "2026-11-03T00:00:00Z",
+            })
+            self.assertEqual([c["oldMemId"] for c in result["newConflicts"]], ["早餐咖啡偏好_1"])
+            self.assertEqual(result["newConflicts"][0]["status"], "approved")
+
     def test_fademem_aging_access_reinforcement_and_essential_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "cons.sqlite3"

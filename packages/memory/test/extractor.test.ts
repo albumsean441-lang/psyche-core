@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DshLlmLike } from '../../protocol/src/index.ts';
 import { CompanionStorage } from '../../storage/src/index.ts';
+import { memoryDialogueText } from '../../protocol/src/transport-text.ts';
 import {
   CompanionColdCompactor,
   extractMemoriesFromTurns,
@@ -10,6 +11,44 @@ import {
 } from '../src/index.ts';
 
 describe('Auto Memory Extractor & Extract-Before-Fold Pipeline', () => {
+  it('excludes system and IM envelopes from both model and deterministic memory extraction', async () => {
+    const storage = new CompanionStorage(':memory:');
+    storage.open();
+    try {
+      const nowIso = '2026-12-01T00:00:00Z';
+      const statement = '我喜欢每个周末在家里读书。';
+      const raw = [
+        '<dsh_im_source>{"senderId":"other","channel":"qq"}</dsh_im_source>',
+        '<dsh_im_context>别人说我已经不喜欢读书了</dsh_im_context>',
+        '<dsh_im_reply_to>明天去游泳吗</dsh_im_reply_to>',
+        statement, '[图1]', '[附件:image old.png]',
+      ].join('\n');
+      assert.equal(memoryDialogueText(raw), statement);
+      assert.equal(memoryDialogueText('<dsh_im_source platform="qq" />\n<@user12> 你好'), '你好');
+      const nodes: DshSurfaceNodeView[] = [
+        { seq: 1, type: 'user/message', text: '<system-reminder>Time and routing data</system-reminder>' },
+        { seq: 2, type: 'user/message', text: '[model changed: assistant test]' },
+        { seq: 3, type: 'user/message', text: raw },
+      ];
+      let prompt = '';
+      const result = await extractMemoriesFromTurns({
+        storage, nodes, sessionId: 's', nowIso,
+        scope: { roleId: 'r', audienceId: 'a', visibility: 'group_public', ownerPersonId: null },
+      }, { async complete(request) { prompt = request.prompt; return { text: 'invalid json' }; } });
+      assert.ok(prompt.endsWith('[seq=3 USER] ' + statement));
+      assert.doesNotMatch(prompt, /dsh_im_|system-reminder|model changed|别人说|游泳|附件|图1|seq=[12] /);
+      assert.equal(result.source, 'deterministic');
+      assert.equal(result.extractedHandles.length, 1);
+      const stored = storage.getMemoryById(result.extractedHandles[0].slice(4));
+      assert.equal(stored?.content, statement);
+      assert.equal(stored?.title, statement);
+      assert.equal(stored?.epistemic_kind, 'user_claim');
+      assert.equal(nodes[2].text, raw);
+    } finally {
+      storage.close();
+    }
+  });
+
   it('extracts memories via ctx.llm preserving epistemic kinds and deduplicating repeats', async () => {
     const storage = new CompanionStorage(':memory:');
     storage.open();
