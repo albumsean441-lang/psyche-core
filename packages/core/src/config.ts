@@ -541,6 +541,8 @@ export function resolveCompanionLabConfig(raw: Record<string, unknown> | Compani
       ),
     },
     fastGate: {
+      groupQuietSeconds: Math.max(30, Math.min(3600, Math.round(readNum(rawFastGate.groupQuietSeconds) ?? DEFAULT_FAST_GATE_CONFIG.groupQuietSeconds))),
+      groupHabitMode: readEnum(rawFastGate.groupHabitMode, ['off','observe','apply']) ?? 'observe',
       privateClosingWindowSec: Math.max(
         0,
         Math.round(readNum(rawFastGate.privateClosingWindowSec) ?? DEFAULT_FAST_GATE_CONFIG.privateClosingWindowSec),
@@ -792,6 +794,8 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
         groupInterjectMaxDaily: volatileNum(DEFAULT_FAST_GATE_CONFIG.groupInterjectMaxDaily, 1),
         groupFeedbackWindowSec: volatileNum(DEFAULT_FAST_GATE_CONFIG.groupFeedbackWindowSec, 30),
         groupFeedbackIgnoreTurns: volatileNum(DEFAULT_FAST_GATE_CONFIG.groupFeedbackIgnoreTurns, 1),
+        groupQuietSeconds: volatileNum(DEFAULT_FAST_GATE_CONFIG.groupQuietSeconds, 30),
+        groupHabitMode: volatileUnion(['off','observe','apply'], 'observe'),
       })
       .default({}),
   });

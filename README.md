@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.3.4 · Developer Beta" height="26"></a>
+  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.4.0 · Developer Beta" height="26"></a>
   <a href="./package.json"><img src="./docs/media/runtime.svg" alt="Node.js 24+" height="26"></a>
   <a href="./LICENSE"><img src="./docs/media/license.svg" alt="AGPL-3.0-only" height="26"></a>
 </p>
@@ -39,7 +39,7 @@ dsh --profile web
 <details>
 <summary><strong>接入 QQ 群聊与私聊</strong>　·　Psyche DSH IM</summary>
 
-在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.1.3**。重新启动宿主后，在 IM 面板连接机器人。
+在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.1.4**。重新启动宿主后，在 IM 面板连接机器人。
 
 ```sh
 dsh plugin --profile web add github:albumsean441-lang/psyche-dsh-im
@@ -110,6 +110,15 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 
 </details>
 
+<details>
+<summary><strong>让普赛珂先安静一会，或告诉她你的偏好</strong></summary>
+
+在群里直接 @ 普赛珂说「先别插话」，默认暂停 10 分钟。发起人可以直接 @ 她说「恢复聊天」。各群独立计时。
+
+她也能识别「以后回复简短一点」这样的明确偏好。默认只记候选，观察记录不会生成长期习惯提示。群聊节奏也只做统计，输入 `/companion` 可查看当前群的观察次数。详见 [0.4.0 更新说明](./CHANGELOG.md)。
+
+</details>
+
 ## 控制台
 
 从一条回复往回查，可以看到哪些记忆进入了上下文、哪些内容占用了预算，也可以逐条裁决相互矛盾的记录。
@@ -133,7 +142,7 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 
 ## 技术文档
 
-TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算，返回结果或写入建议。当前数据库为 **Schema v7**，部分设计文档仍描述早期版本，版本差异见[更新记录](./CHANGELOG.md)。
+TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算，返回结果或写入建议。当前数据库为 **Schema v8**，部分设计文档仍描述早期版本，版本差异见[更新记录](./CHANGELOG.md)。
 
 | 想了解什么 | 从哪里读起 |
 | --- | --- |
@@ -167,6 +176,8 @@ TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算
 | `experiment.evolutionMode` | `observe`，默认只观察 |
 | `experiment.decisionBackend` · `experiment.decisionGroupThreshold` | `dsh_llm` · `0.6` |
 | `fastGate.groupHighIntensityThreshold` · `fastGate.groupInterjectMaxDaily` | 120 秒内 8 次回复 · 每日 28 次主动插话 |
+| `fastGate.groupQuietSeconds` | `600`，可设为 30 至 3600 秒 |
+| `fastGate.groupHabitMode` | `observe` 只记录候选，`off` 关闭，`apply` 应用已确认的偏好 |
 | `experiment.mmrLambda` · `experiment.dynamicRouteWeighting` | `0.7` · `true` |
 
 如需为独立监听的业务接口启用 Bearer 鉴权，在启动前设置 `COMPANION_API_TOKEN`。健康检查端点保持公开。请勿将令牌、数据库或聊天记录附在公开 Issue 中。
@@ -189,7 +200,7 @@ npm run test:ts
 npm run test:py
 ```
 
-使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.3.4.tgz` 安装。
+使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.4.0.tgz` 安装。
 
 只想看控制台时，可跳过 DSH，使用内存数据库单独启动。退出进程后本次数据会清空。
 

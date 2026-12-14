@@ -4,6 +4,8 @@ import {
   PUBLIC_GROUP_GATE_PRIORS,
 } from '../../protocol/src/empirical-priors.ts';
 import type { CompanionStorage, GroupInterjectionLedgerRow } from '../../storage/src/index.ts';
+import { advanceRoom } from './group-rhythm.ts';
+import { readTurnIntent, type TurnIntent } from './turn-intent.ts';
 
 export const INTERJECTION_WEIGHT_START = 0.7;
 export const INTERJECTION_WEIGHT_MIN = 0.2;
@@ -18,11 +20,9 @@ const PRIVATE_CLOSING_RE =
 const EXIT_INTENT_RE =
   /(卸载|不聊了|退出|删除你|别联系|停掉|uninstall|stop talking|leaving now|goodbye forever|delete you)/i;
 
-const GROUP_REFUSAL_RE = /(别插|别接|别吵|别回|闭嘴|别打断)/;
-
-const NATURAL_OPENING_RE = /(有没有人|谁懂|救命|怎么回事|咋办|笑死|绷不住|太离谱|潜艇|报错|开题|怎么办|\?|？)/i;
-
 export interface FastGateConfig {
+  readonly groupQuietSeconds: number;
+  readonly groupHabitMode: 'off' | 'observe' | 'apply';
   readonly privateClosingWindowSec: number;
   readonly groupHighIntensityWindowSec: number;
   readonly groupHighIntensityThreshold: number;
@@ -34,6 +34,8 @@ export interface FastGateConfig {
 }
 
 export const DEFAULT_FAST_GATE_CONFIG: FastGateConfig = {
+  groupQuietSeconds: 600,
+  groupHabitMode: 'observe',
   privateClosingWindowSec: PRIVATE_DM_STRUCTURAL_CLOSING_WINDOW_SEC,
   groupHighIntensityWindowSec: PUBLIC_GROUP_GATE_PRIORS.groupHighIntensityWindowSec,
   groupHighIntensityThreshold: PUBLIC_GROUP_GATE_PRIORS.groupHighIntensityThreshold,
@@ -256,6 +258,7 @@ export class MinimalFastGate {
   }
 
   evaluateGroupGate(params: {
+    readonly intent?: TurnIntent;
     readonly localRule?: { readonly daily: number; readonly interval: number };
     readonly roleId: string;
     readonly audienceId: string;
@@ -279,8 +282,20 @@ export class MinimalFastGate {
       ? (JSON.parse(row.awaitingJson) as AwaitingFeedbackState)
       : null;
 
-    const explicitlyRefused = GROUP_REFUSAL_RE.test(params.text);
+    const intent = params.intent ?? readTurnIntent(params.text);
     const addressed = params.directMentioned || params.quotedReplyToRole;
+    const recentTs = (JSON.parse(row.recentReplyTimestampsJson) as number[]).filter(Number.isFinite);
+    const targeted = addressed || (!!awaiting?.speakerId && awaiting.speakerId === params.speakerPersonId &&
+      !params.replyToMessageId && params.nowMs >= awaiting.sentAtMs &&
+      params.nowMs - awaiting.sentAtMs <= this.cfg.groupFeedbackWindowSec * 1000);
+    const request = !params.skipFeedback && intent.quiet && targeted;
+    const room = advanceRoom(this.storage, params, recentTs, addressed,
+      request, !params.skipFeedback && intent.resume, this.cfg.groupQuietSeconds);
+    const explicitlyRefused = room.started;
+    if (room.resumed || (room.quiet && !explicitlyRefused)) {
+      return { allow: false, actKind: 'skip', outcomeCode: 'VOLUNTARY_SILENCE_GROUP_SKIP',
+        reason: room.resumed ? 'group_quiet_resumed' : 'group_quiet_active', ledgerWeight: weight, floodTriggered: false };
+    }
     // A direct request to stop matters even when no interjection is awaiting feedback.
     if (explicitlyRefused && addressed && !params.skipFeedback) {
       weight = Math.max(INTERJECTION_WEIGHT_MIN, weight - INTERJECTION_REFUSAL_STEP);
@@ -316,9 +331,6 @@ export class MinimalFastGate {
       }
     }
 
-    const recentTs = (JSON.parse(row.recentReplyTimestampsJson) as number[]).filter((t) =>
-      Number.isFinite(t),
-    );
     const closeout = evaluateHighIntensityCloseout(recentTs, params.nowMs, {
       windowSec: this.cfg.groupHighIntensityWindowSec,
       threshold: this.cfg.groupHighIntensityThreshold,
@@ -328,7 +340,7 @@ export class MinimalFastGate {
     let decision: FastGateDecision;
     let floodTriggered = false;
 
-    if (explicitlyRefused) {
+    if (request) {
       decision = {
         allow: false,
         actKind: 'skip',
@@ -360,7 +372,7 @@ export class MinimalFastGate {
     } else {
       const lastActMs = row.lastActAt ? Date.parse(row.lastActAt) : 0;
       const sinceLastSec = lastActMs > 0 ? Math.max(0, (params.nowMs - lastActMs) / 1000) : Infinity;
-      const hasOpening = NATURAL_OPENING_RE.test(params.text);
+      const hasOpening = intent.opening;
 
       if (row.usedToday >= (params.localRule?.daily ?? this.cfg.groupInterjectMaxDaily)) {
         decision = {

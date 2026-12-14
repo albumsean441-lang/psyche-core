@@ -10,7 +10,6 @@ import type {
   CompanionStorage,
   ExpressionPatternRow,
   ExpressionPatternStatus,
-  GroupHabitRow,
   RelationshipFieldKind,
   RelationshipLedgerRow,
   RelationshipLedgerStatus,
@@ -392,7 +391,7 @@ export class RelationshipGovernanceService {
    * Read-only authoritative projection for the current `(roleId, audienceId)`.
    * Only `ADOPTED` entries take effect (human-curated authority lock).
    */
-  getAuthorityLock(roleId: string, audienceId: string): {
+  getAuthorityLock(roleId: string, audienceId: string, personId?: string | null): {
     readonly preferredAddress: string | null;
     readonly roleRelation: string | null;
     readonly boundaries: readonly string[];
@@ -405,6 +404,7 @@ export class RelationshipGovernanceService {
     const notes: string[] = [];
 
     for (const entry of adopted) {
+      if (personId !== undefined && entry.personId && entry.personId !== personId) continue;
       if (entry.fieldKind === 'preferred_address' && !preferredAddress) {
         preferredAddress = entry.valueText;
       } else if (entry.fieldKind === 'role_relation' && !roleRelation) {
@@ -421,83 +421,7 @@ export class RelationshipGovernanceService {
 
 // ---- 4. Group Social Habits & Model-Initiated Silent Completion (`group_skip`) ----
 
-export class GroupSocialHabitService {
-  private readonly storage: CompanionStorage;
-
-  constructor(storage: CompanionStorage) {
-    this.storage = storage;
-  }
-
-  learnHabit(params: {
-    readonly roleId: string;
-    readonly audienceId: string;
-    readonly label: string;
-    readonly situation: string;
-    readonly action: string;
-    readonly boundaries?: string;
-    readonly cues?: readonly string[];
-    readonly evidenceHandles: readonly string[];
-    readonly memberHandle?: string | null;
-    readonly nowIso: string;
-  }): GroupHabitRow {
-    if (params.evidenceHandles.length === 0) {
-      throw new Error('GroupSocialHabit requires at least one authenticated evidence handle');
-    }
-    const row: GroupHabitRow = {
-      habitId: `ghb_${randomUUID().slice(0, 12)}`,
-      roleId: params.roleId,
-      audienceId: params.audienceId,
-      label: params.label.trim().slice(0, 48),
-      situation: params.situation.trim().slice(0, 240),
-      action: params.action.trim().slice(0, 240),
-      boundaries: (params.boundaries ?? '').trim().slice(0, 240),
-      cuesJson: JSON.stringify(params.cues ?? []),
-      evidenceHandlesJson: JSON.stringify([...new Set(params.evidenceHandles)]),
-      memberHandle: params.memberHandle ?? null,
-      positiveReceipts: 0,
-      neutralReceipts: 0,
-      negativeReceipts: 0,
-      status: 'ACTIVE',
-      createdAt: params.nowIso,
-      updatedAt: params.nowIso,
-    };
-    this.storage.domain.upsertGroupHabit(row);
-    return row;
-  }
-
-  /**
-   * Receipt-backed feedback: silence (`no_reply`) is strictly mapped to `neutral`,
-   * enforcing "没有回应不算喜欢". Auto-pauses a habit if negative receipts dominate.
-   */
-  recordFeedback(
-    habitId: string,
-    signal: 'positive_reply' | 'no_reply' | 'negative_pushback',
-    nowIso: string,
-  ): void {
-    const outcome =
-      signal === 'positive_reply'
-        ? 'positive'
-        : signal === 'negative_pushback'
-          ? 'negative'
-          : 'neutral';
-    this.storage.domain.recordGroupHabitFeedback(habitId, outcome, nowIso);
-
-    if (outcome === 'negative') {
-      const row = this.storage.connection
-        .prepare('SELECT positive_receipts, negative_receipts FROM group_habits WHERE habit_id = ?')
-        .get(habitId) as { positive_receipts?: number; negative_receipts?: number } | undefined;
-      if (row && Number(row.negative_receipts ?? 0) >= 2 && Number(row.negative_receipts ?? 0) > Number(row.positive_receipts ?? 0)) {
-        this.storage.connection
-          .prepare("UPDATE group_habits SET status = 'PAUSED', updated_at = ? WHERE habit_id = ?")
-          .run(nowIso, habitId);
-      }
-    }
-  }
-
-  listActive(roleId: string, audienceId: string): GroupHabitRow[] {
-    return this.storage.domain.listGroupHabits(roleId, audienceId, true);
-  }
-}
+export { GroupSocialHabitService } from './speaker-style.ts';
 
 export interface GroupSkipToolResult {
   readonly accepted: boolean;

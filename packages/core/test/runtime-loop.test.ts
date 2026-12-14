@@ -174,7 +174,7 @@ describe('Minimal Runtime Loop: Debounce, 0ms Fast Gate & Idle Evolution', () =>
       text: '@Psyche 看一下这行',
       directMentioned: true,
       quotedReplyToRole: false,
-      nowMs: baseMs + 26000,
+      nowMs: baseMs + 46000,
     });
     assert.equal(mentionBypass.allow, true);
     assert.ok(mentionBypass.ledgerWeight > 0.7);
@@ -187,7 +187,7 @@ describe('Minimal Runtime Loop: Debounce, 0ms Fast Gate & Idle Evolution', () =>
       text: '别插嘴谢谢',
       directMentioned: true,
       quotedReplyToRole: false,
-      nowMs: baseMs + 30000,
+      nowMs: baseMs + 50000,
     });
     assert.equal(refused.allow, false);
     assert.ok(refused.ledgerWeight < mentionBypass.ledgerWeight);

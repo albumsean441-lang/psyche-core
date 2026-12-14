@@ -643,23 +643,12 @@ describe('Core Companion Domains: Multi-Role Config, Super-Agent Bus, RoleLife, 
       });
       assert.equal(secondPick[0].patternId, p2.pattern.patternId);
 
-      // 3. Group Social Habits ("没有回应不算喜欢" + negative pushback auto-pause)
-      const habit = runtime.groupHabits.learnHabit({
-        roleId: 'psyche',
-        audienceId: 'aud_grp_gov',
-        label: '接梗调侃',
-        situation: '群友发离谱报错截图',
-        action: '简短补一句轻松吐槽',
-        evidenceHandles: ['behavior-evidence-01'],
-        nowIso: now,
-      });
-      runtime.groupHabits.recordFeedback(habit.habitId, 'no_reply', now);
-      let activeHabits = runtime.groupHabits.listActive('psyche', 'aud_grp_gov');
-      assert.equal(activeHabits[0].positiveReceipts, 0);
-      assert.equal(activeHabits[0].neutralReceipts, 1);
-      runtime.groupHabits.recordFeedback(habit.habitId, 'negative_pushback', now);
-      runtime.groupHabits.recordFeedback(habit.habitId, 'negative_pushback', now);
-      assert.equal(runtime.groupHabits.listActive('psyche', 'aud_grp_gov').length, 0, 'habit auto-paused after negative pushback');
+      // Prior releases accepted any non-empty string. Only a bound turn may now issue evidence.
+      assert.throws(() => runtime.groupHabits.learnHabit({
+        roleId: 'psyche', audienceId:'aud_grp_gov', memberHandle:'someone', mode:'apply',
+        evidenceHandles:['behavior-evidence-01'], nowIso:now,
+      }), /evidence/);
+      assert.equal(runtime.groupHabits.listActive('psyche','aud_grp_gov').length,0);
 
       // 4. `group_skip` DSH tool: accepted on non-@ group turn, REJECTED on direct @-mention!
       assert.ok(tools.has('group_skip'));
@@ -699,7 +688,7 @@ describe('Core Companion Domains: Multi-Role Config, Super-Agent Bus, RoleLife, 
       assert.ok(statusCmd.text.includes('mode=**suspended_research**'));
 
       // 6a. In default `suspended_research` mode: provocation NEVER mechanically rejects;
-      //     instead channels into role_life_state (higher anger / lower joy) + relationship_ledger + L1/L3 cues!
+      //     scope the conflict to one person and retain relationship notes and cues.
       const liveNow = new Date().toISOString();
       const stateBefore = runtime.roleLife.getOrCreateState('psyche', liveNow);
       let injectedConflictCue = false;
@@ -722,8 +711,11 @@ describe('Core Companion Domains: Multi-Role Config, Super-Agent Bus, RoleLife, 
       }
       assert.equal(injectedConflictCue, true, 'expected live affect-relationship conflict cues injected');
       const stateAfter = runtime.storage.domain.getRoleLifeState('psyche')!;
-      assert.ok(stateAfter.anger > stateBefore.anger, `expected anger to rise (${stateBefore.anger} -> ${stateAfter.anger})`);
-      assert.ok(stateAfter.joy < stateBefore.joy, `expected joy to drop (${stateBefore.joy} -> ${stateAfter.joy})`);
+      assert.equal(stateAfter.anger, stateBefore.anger);
+      assert.equal(stateAfter.joy, stateBefore.joy);
+      const tone = runtime.storage.connection.prepare(
+        "SELECT tension FROM speaker_interaction_state WHERE role_id='psyche' AND audience_id='aud_grp_gov'").get();
+      assert.ok(Number(tone?.tension) > 0);
       const lockAfter = runtime.relationships.getAuthorityLock('psyche', 'aud_grp_gov');
       assert.ok(
         lockAfter.notes.some((n) => n.includes('冲突摩擦')),

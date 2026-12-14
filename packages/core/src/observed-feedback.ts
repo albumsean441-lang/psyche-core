@@ -1,15 +1,13 @@
 import type { CompanionStorage } from '../../storage/src/index.ts';
 import type { EvolutionWindowMetrics } from '../../protocol/src/index.ts';
-import { horizonSignals } from './interaction-observations.ts';
+import { readTurnIntent } from './turn-intent.ts';
 
 /** Bounded linguistic proxies, not a measurement of the speaker's mental state.
  * Missing continuity and alignment have neutral priors; omit them from empirical means.
  */
-export function turnSignals(text: string, elapsed: number | null, expected: number, friction: boolean) {
-  const horizon = horizonSignals(text);
-  const corrected = /你(?:刚才|好像|又)?(?:弄错|搞错|理解错|记错|听错|说错|误会)|(?:不是这个|不是这个意思|不是我说的|我的意思是|答非所问)|\byou (?:misunderstood|got it wrong)\b/i.test(text);
-  const confirmed = /(?:说得对|对[，, ]*就是|没错|是这个意思|解决了|有帮助|多谢|谢谢你)|\b(?:exactly|that worked)\b/i.test(text);
-  const hostile = friction || /(?:闭嘴|滚开|别插嘴|你真蠢|烦死你了)/.test(text);
+export function turnSignals(text: string, elapsed: number | null, expected: number, friction: boolean, intent = readTurnIntent(text)) {
+  const { horizon, corrected, confirmed } = intent;
+  const hostile = friction || intent.hostile;
   const feedback = corrected ? -1 : confirmed ? 1 : 0;
   const units = Array.from(text.replace(/\s+/gu, '')).length;
   return {

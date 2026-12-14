@@ -59,6 +59,8 @@
         debounce:
           enabled: true
         fastGate:
+          groupQuietSeconds: 600
+          groupHabitMode: observe
           groupHighIntensityWindowSec: 120
           groupHighIntensityThreshold: 8
           groupHighIntensityCooldownSec: 180

@@ -84,6 +84,12 @@ function RuntimeEvidence({ dataset }: Props) {
             <div>同轮对照 {paired.length} 次，平均误差越低越好。共享 {meanError('groupError')}，个体 {meanError('individualError')}。</div>
             <div>群内直接互动 {contacts.length} 轮，其中 {contacts.filter(t => t.temporal.clock === 'direct_learned').length} 轮使用个人回访间隔。</div>
           </div>}
+          {traces.some(t => t.trajectory.sharedIntent !== undefined) && <div style={{ fontSize: 13, lineHeight: 1.8 }}>
+            <strong>分人互动</strong>　复用入站判断 {traces.filter(t => t.trajectory.sharedIntent).length} 轮，
+            记录待观察偏好 {traces.filter(t => t.trajectory.habitCandidate).length} 轮。
+            <div>语气提示进入上下文 {traces.filter(t => t.trajectory.toneEmitted).length} 轮，
+              习惯提示进入上下文 {traces.filter(t => t.trajectory.habitEmitted).length} 轮。观察模式只记录习惯候选。</div>
+          </div>}
           {feedback.length > 0 && <div style={{ fontSize: 13, lineHeight: 1.8 }}>
             <strong>主动插话反馈</strong>　最近 {dataset.turnMetrics.length} 条通道记录中有 {feedback.length} 次可关联的完整投送。
             <div>原发言人引用 {feedback.filter(v => v === 'quoted').length} 次，再次提及 {feedback.filter(v => v === 'mentioned').length} 次，
@@ -93,7 +99,7 @@ function RuntimeEvidence({ dataset }: Props) {
           <div style={{ fontSize: 12, lineHeight: 1.7 }}>
             {traces.length ? <>有 {traces.length} 轮记录了提示来源，其中 {traces.filter(t => t.trajectory.restored).length} 轮恢复了个人轨迹。
               {traces.some(t => t.trajectory.readFailed) && <strong>有轨迹读取失败，请检查存储。</strong>}</> : '当前窗口暂无提示来源记录。'}
-            注入只统计出现在本轮提示中的纠正、续聊或中断解释，无法证明模型采纳。早期版本未记录的项目显示为「—」。
+            注入只统计实际进入本轮提示的内容，无法证明模型采纳。早期版本未记录的项目显示为「—」。
           </div>
         </>}
       </div>

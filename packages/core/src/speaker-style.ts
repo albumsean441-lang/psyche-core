@@ -1,0 +1,180 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { CompanionStorage, GroupHabitRow } from '../../storage/src/index.ts';
+import { PREFERENCES, type Preference, type TurnIntent } from './turn-intent.ts';
+
+type Scope = { roleId: string; audienceId: string; personId: string };
+type Mode = 'off' | 'observe' | 'apply';
+type Source = Scope & { intent: TurnIntent; eventKey: string; nowMs: number };
+type State = { warmth: number; tension: number; last_ms: number; recent_keys: string };
+type Attempt = { habit_id: string; sent_ms: number; receipt_hashes: string };
+export type MemberStyle = {
+  warmth: number; tension: number; tone?: string; directive?: string; habitId?: string;
+  candidate: boolean; replay: boolean;
+};
+
+const hash = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const bounds = (n: number) => Math.max(0, Math.min(3, n));
+const keyOf = (s: Scope) => [s.roleId, s.audienceId, s.personId] as const;
+const quietStyle = (): MemberStyle => ({warmth:0, tension:0, candidate:false, replay:true});
+const RECEIPT_WINDOW = 600_000;
+
+/** A transient relationship state, separate from the role's shared energy and schedule. */
+export function nextAffect(previous: Pick<State,'warmth'|'tension'>, elapsedMs: number,
+  intent: TurnIntent, friction: boolean) {
+  const minutes = Math.max(0, elapsedMs) / 60_000;
+  const warmth = previous.warmth * 2 ** (-minutes / 90);
+  const tension = previous.tension * 2 ** (-minutes / 120);
+  const hurt = friction || intent.hostile;
+  return {
+    warmth: bounds(warmth + (hurt ? -0.5 : intent.confirmed || intent.repair ? 0.5 : 0)),
+    tension: bounds(tension + (hurt ? 1 : intent.repair ? -Math.min(1, tension * 0.35) : 0)),
+  };
+}
+
+export class GroupSocialHabitService {
+  private readonly storage: CompanionStorage;
+  private readonly issued = new Map<string, Source>();
+  constructor(storage: CompanionStorage) { this.storage = storage; }
+
+  /** Called only on an identified, directly addressed, admitted human turn. */
+  issueEvidence(source: Source): string {
+    const token = randomUUID();
+    this.issued.set(token, source);
+    if (this.issued.size > 512) this.issued.delete(this.issued.keys().next().value!);
+    return token;
+  }
+
+  /** Consume a single, scope-bound approval. Content comes exclusively from the original turn. */
+  learnHabit(input: {
+    roleId: string; audienceId: string; memberHandle: string; evidenceHandles: readonly string[];
+    nowIso: string; mode: Mode;
+  }): GroupHabitRow | null {
+    const [token] = input.evidenceHandles;
+    const evidence = this.issued.get(token);
+    const now = Date.parse(input.nowIso);
+    if (input.evidenceHandles.length !== 1 || !evidence || !evidence.personId ||
+        input.roleId !== evidence.roleId || input.audienceId !== evidence.audienceId ||
+        input.memberHandle !== evidence.personId || !Number.isFinite(now) ||
+        Math.abs(now - evidence.nowMs) > 120_000) throw new Error('Invalid or expired personal habit evidence');
+    this.issued.delete(token);
+    const pref = evidence.intent.preference;
+    if (!pref || input.mode === 'off') return null;
+    const scope = keyOf(evidence);
+    const db = this.storage.connection;
+    const tag = 'speaker.v1.' + pref.key;
+    const old = db.prepare(`SELECT habit_id, evidence_handles_json, status, created_at, negative_receipts, positive_receipts
+      FROM group_habits WHERE role_id=? AND audience_id=? AND member_handle=? AND label=?
+      AND status!='RETIRED' LIMIT 1`).get(...scope,tag) as {
+        habit_id: string; evidence_handles_json: string; status: string; created_at: string;
+        negative_receipts: number; positive_receipts: number;
+      } | undefined;
+    if (pref.revoke) {
+      if (old) {
+        db.prepare("UPDATE group_habits SET status='RETIRED',updated_at=? WHERE habit_id=?").run(input.nowIso,old.habit_id);
+        db.prepare('DELETE FROM group_habit_attempts WHERE habit_id=?').run(old.habit_id);
+      }
+      return null;
+    }
+    const proofs: string[] = old ? JSON.parse(old.evidence_handles_json) : [];
+    const proof = hash(...scope, evidence.eventKey);
+    if (proofs.includes(proof)) return null;
+    proofs.push(proof);
+    const blocked = old && old.negative_receipts >= 2 && old.negative_receipts > old.positive_receipts;
+    const active = !blocked && input.mode === 'apply' && proofs.length >= 2;
+    const row: GroupHabitRow = {
+      habitId: old?.habit_id ?? 'ghb_' + randomUUID(), roleId:input.roleId, audienceId:input.audienceId,
+      label:tag, situation:PREFERENCES[pref.key].label, action:PREFERENCES[pref.key].directive,
+      boundaries:'本人直接表达，仅限本群和本人', cuesJson:'[]', evidenceHandlesJson:JSON.stringify(proofs.slice(-12)),
+      memberHandle:input.memberHandle, positiveReceipts:old?.positive_receipts ?? 0, neutralReceipts:0,
+      negativeReceipts:old?.negative_receipts ?? 0, status:active?'ACTIVE':'PAUSED',
+      createdAt:old?.created_at ?? input.nowIso, updatedAt:input.nowIso,
+    };
+    this.storage.domain.upsertGroupHabit(row);
+    return row;
+  }
+
+  observe(s: Scope & {
+    intent: TurnIntent; nowIso: string; eventKey: string; friction: boolean;
+    mode: Mode; token?: string; group: boolean; direct: boolean;
+  }): MemberStyle {
+    const now = Date.parse(s.nowIso);
+    if (!s.personId || !s.eventKey || !Number.isFinite(now)) return quietStyle();
+    return this.storage.transaction(db => {
+      const scope = keyOf(s);
+      const previous = db.prepare('SELECT * FROM speaker_interaction_state WHERE role_id=? AND audience_id=? AND person_id=?')
+        .get(...scope) as State | undefined;
+      const seen: string[] = previous ? JSON.parse(previous.recent_keys) : [];
+      const key = hash(...scope,s.eventKey);
+      if ((previous && previous.last_ms > now) || seen.includes(key)) {
+        if (s.token) this.issued.delete(s.token);
+        return quietStyle();
+      }
+      const state = nextAffect(previous ?? {warmth:0,tension:0}, now - (previous?.last_ms ?? now),
+        s.intent,s.friction);
+      db.prepare(`INSERT INTO speaker_interaction_state(role_id,audience_id,person_id,last_ms,warmth,tension,recent_keys)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(role_id,audience_id,person_id) DO UPDATE SET
+        last_ms=excluded.last_ms,warmth=excluded.warmth,tension=excluded.tension,recent_keys=excluded.recent_keys`)
+        .run(...scope,now,state.warmth,state.tension,JSON.stringify([...seen,key].slice(-32)));
+      const style: MemberStyle = {...state,candidate:false,replay:false};
+      if (s.direct && state.tension >= 0.75) {
+        style.tone = '对这位发言人保持平和，先回应当前内容，避免打趣或翻旧账。';
+      } else if (s.direct && state.warmth >= 1) {
+        style.tone = '对这位发言人可以自然亲切些，仍尊重对方的边界。';
+      }
+      if (!s.group || !s.direct || s.mode === 'off') return style;
+      const source = s.token && this.issued.get(s.token);
+      if (source && source.eventKey === s.eventKey && source.intent === s.intent &&
+          Math.abs(now-source.nowMs) <= 120_000) {
+        const changed = this.learnHabit({roleId:s.roleId,audienceId:s.audienceId,memberHandle:s.personId,
+          evidenceHandles:[s.token!],nowIso:s.nowIso,mode:s.mode});
+        style.candidate = changed?.status === 'PAUSED';
+      }
+      // Explicit current boundaries apply immediately. Learned preferences require opt-in.
+      if (s.intent.preference?.key === 'noTeasing' && !s.intent.preference.revoke) {
+        style.tone = PREFERENCES.noTeasing.directive;
+      }
+      if (s.mode !== 'apply' || s.intent.preference || s.intent.feedback) return style;
+      const active = db.prepare(`SELECT habit_id,label FROM group_habits WHERE role_id=? AND audience_id=?
+        AND member_handle=? AND status='ACTIVE' AND label IN ('speaker.v1.noTeasing','speaker.v1.concise','speaker.v1.noQuestions')
+        ORDER BY (label='speaker.v1.noTeasing') DESC, updated_at DESC LIMIT 1`).get(...scope) as
+        {habit_id:string;label:string} | undefined;
+      if (active) {
+        style.habitId = active.habit_id;
+        style.directive = PREFERENCES[active.label.slice('speaker.v1.'.length) as Preference].directive;
+      }
+      return style;
+    });
+  }
+
+  // Register only after the matching cue was emitted and the whole reply really arrived.
+  delivered(scope: Scope, habitId: string, ids: readonly string[], sent: number) {
+    if (!ids.length || !Number.isFinite(sent)) return;
+    this.storage.connection.prepare(`INSERT INTO group_habit_attempts(role_id,audience_id,person_id,habit_id,sent_ms,receipt_hashes)
+      SELECT role_id,audience_id,member_handle,habit_id,?,? FROM group_habits
+      WHERE role_id=? AND audience_id=? AND member_handle=? AND habit_id=? AND status='ACTIVE'
+      ON CONFLICT(role_id,audience_id,person_id) DO UPDATE SET habit_id=excluded.habit_id,
+      sent_ms=excluded.sent_ms,receipt_hashes=excluded.receipt_hashes WHERE excluded.sent_ms>sent_ms`)
+      .run(sent,JSON.stringify(ids.filter(Boolean).slice(-32).map(id=>hash(id))),...keyOf(scope),habitId);
+  }
+
+  feedback(scope: Scope, intent: TurnIntent, quote: string, nowIso: string) {
+    if (!intent.feedback || !quote) return false;
+    const outcome = intent.feedback;
+    return this.storage.transaction(db => {
+      const p = keyOf(scope);
+      const trial = db.prepare('SELECT * FROM group_habit_attempts WHERE role_id=? AND audience_id=? AND person_id=?')
+        .get(...p) as Attempt | undefined;
+      const age = Date.parse(nowIso) - (trial?.sent_ms ?? 0);
+      if (!trial || !(age > 0 && age <= RECEIPT_WINDOW) || !JSON.parse(trial.receipt_hashes).includes(hash(quote))) return false;
+      db.prepare('DELETE FROM group_habit_attempts WHERE role_id=? AND audience_id=? AND person_id=?').run(...p);
+      this.storage.domain.recordGroupHabitFeedback(trial.habit_id,outcome,nowIso);
+      db.prepare(`UPDATE group_habits SET status='PAUSED' WHERE habit_id=? AND status='ACTIVE'
+        AND negative_receipts >= 2 AND negative_receipts > positive_receipts`).run(trial.habit_id);
+      return true;
+    });
+  }
+
+  listActive(roleId: string, audienceId: string): GroupHabitRow[] {
+    return this.storage.domain.listGroupHabits(roleId, audienceId, true);
+  }
+}

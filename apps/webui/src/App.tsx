@@ -341,7 +341,7 @@ export function App() {
               <span className="brand-square" />
               <span className="brand-title">PSYCHE-CORE</span>
             </div>
-            <div className="brand-sub">DSH COMPANION LAB · v0.3.4</div>
+            <div className="brand-sub">DSH COMPANION LAB · v0.4.0</div>
           </div>
 
           <nav className="nav-cell" aria-label="Primary Views">
