@@ -23,6 +23,7 @@ export interface DshImSourceMetadata {
   readonly botId?: string;
   readonly sentAt?: string;
   readonly isThirdPartyBot?: boolean;
+  readonly directMentioned?: boolean;
 }
 
 const DEFAULT_ENVELOPE_RE = /<message\b[^>]*\bsender="([^"]+)"[^>]*\bid="([^"]+)"/i;
@@ -79,6 +80,7 @@ export function parseDshImSourceFromText(text: string): DshImSourceMetadata | nu
         botId,
         sentAt,
         isThirdPartyBot,
+        directMentioned: typeof parsed.directMentioned === 'boolean' ? parsed.directMentioned : undefined,
       };
     } catch {
       // Ignore malformed JSON tag

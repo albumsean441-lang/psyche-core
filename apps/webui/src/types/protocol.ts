@@ -569,6 +569,8 @@ export interface SimulationSummary {
 }
 
 export interface TurnMetricRecord {
+  /** A complete external interjection with both a plan and a generation reference. */
+  readonly interjectionFeedback?: string;
   readonly turnNo: number;
   readonly ts: string;
   readonly fieldType: FieldType;

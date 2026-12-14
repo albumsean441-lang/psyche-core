@@ -357,6 +357,9 @@ export class CompanionConsoleClient {
         return {
           turnNo,
           ts: obs.occurredAt,
+          interjectionFeedback: obs.outcomeCode === 'DELIVERED_OK' && notes.actKind === 'interjection' &&
+            notes.planId && notes.generationTraceId && !notes.interrupted && Number(notes.deliveredCount) > 0 &&
+            notes.deliveredCount === notes.totalCount ? String(notes.feedback ?? 'unresolved') : undefined,
           fieldType: audKind,
           audienceId: obs.audienceId,
           speakerId: obs.personId ?? obs.sessionId,

@@ -171,6 +171,7 @@ export interface ScpEvaluatePayload {
   readonly ridgeLambda: number;
   readonly diagPrior: number;
   readonly prevVarState: Readonly<Record<string, unknown>> | null;
+  readonly groupPrior?: { A: number[][]; B: number[][]; contributors: number } | null;
   readonly betweenPersonCov: readonly (readonly number[])[] | null;
 }
 

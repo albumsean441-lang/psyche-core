@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DeliveryOutcomeCode } from '../../protocol/src/index.ts';
 import type { CompanionStorage } from '../../storage/src/index.ts';
+import { STRUCTURAL_DEFAULT_TEMPORAL_AFFECT_PRIORS } from '../../protocol/src/empirical-priors.ts';
 
 type Scope = {
   roleId: string;
@@ -22,6 +23,8 @@ function fresh(scope: Scope, at: number) {
     probeStreak: 0,
     lastFieldType: scope.fieldType,
     lastEventMs: at,
+    lastDirectMs: null as number | null,
+    directGapsSec: [] as number[],
   };
 }
 
@@ -53,6 +56,10 @@ function checkpoint(s: Partial<Tracker>) {
     : {};
   return {
     varState,
+    lastDirectMs: typeof s.lastDirectMs === 'number' && Number.isSafeInteger(s.lastDirectMs) && s.lastDirectMs > 0
+      ? s.lastDirectMs : null,
+    directGapsSec: Array.isArray(s.directGapsSec)
+      ? s.directGapsSec.filter(x => Number.isFinite(x) && x >= 300).slice(-12) : [],
     retention: bounded(s.retention, 0),
     frozenProtention: Number.isFinite(s.frozenProtention) ? bounded(s.frozenProtention, 0) : null,
     preGapValence: bounded(s.preGapValence, 0, -1),
@@ -63,6 +70,21 @@ function checkpoint(s: Partial<Tracker>) {
       : [],
     probeStreak: Math.floor(bounded(s.probeStreak, 0, 0, 10000)),
   };
+}
+
+/** Estimate the next direct contact using only completed, earlier gaps. */
+export function directReturnClock(tracker: Tracker, now: number, missing: boolean) {
+  const prior = STRUCTURAL_DEFAULT_TEMPORAL_AFFECT_PRIORS.expectedReturnSec;
+  const gaps = [...tracker.directGapsSec].sort((a,b) => a-b);
+  const n = gaps.length;
+  const elapsed = !missing && tracker.lastDirectMs !== null && tracker.lastDirectMs <= now
+    ? (now - tracker.lastDirectMs) / 1000 : null;
+  // Shrink a short history towards the structural prior, on the log scale for long-tailed gaps.
+  const median = n ? (gaps[Math.floor((n-1)/2)] + gaps[Math.floor(n/2)]) / 2 : prior;
+  const expected = n < 5 ? prior : Math.round(prior * (Math.min(172800, median) / prior) ** (n / (n + 5)));
+  if (elapsed !== null && elapsed >= 300) tracker.directGapsSec = [...tracker.directGapsSec, elapsed].slice(-12);
+  tracker.lastDirectMs = now;
+  return { elapsed, expected, samples: n, learned: n >= 5 };
 }
 
 function touch<T>(map: Map<string, T>, key: string, value: T, limit: number) {
@@ -97,7 +119,7 @@ export class InteractionObservations {
     this.channel(sessionId).reset = true;
     // A reset must also cancel pending continuations for the *other* speakers in this session.
     this.storage?.connection.prepare(
-      "UPDATE interaction_trajectories SET state_json = json_set(state_json,'$.frozenProtention',NULL,'$.retention',0,'$.probeStreak',0) WHERE json_extract(state_json,'$.session') = ?"
+      "UPDATE interaction_trajectories SET state_json = json_set(state_json,'$.frozenProtention',NULL,'$.retention',0,'$.probeStreak',0,'$.lastDirectMs',NULL,'$.directGapsSec',json('[]')) WHERE json_extract(state_json,'$.session') = ?"
     ).run(digest(sessionId));
   }
 
@@ -114,6 +136,33 @@ export class InteractionObservations {
     }
     c.samples.push(ms);
     if (c.samples.length > 32) c.samples.shift();
+  }
+
+  /** Pool only past, numeric normal equations. No shared lag vector, identifiers or private chats. */
+  groupPrior(scope: Scope, nowMs: number) {
+    if (!this.storage || scope.fieldType !== 'public_group' || !scope.speakerPersonId || scope.nameCollision) return null;
+    try {
+      const rows = this.storage.connection.prepare(
+        "SELECT json_extract(state_json,'$.varState') AS state FROM interaction_trajectories " +
+        "WHERE role_id=? AND audience_id=? AND field_type='public_group' AND last_event_ms<? " +
+        "AND json_extract(state_json,'$.varState.n_eff')>0 ORDER BY last_event_ms DESC, person_id LIMIT 128"
+      ).all(scope.roleId, scope.audienceId, nowMs);
+      const A = Array.from({length:8}, () => Array<number>(8).fill(0));
+      const B = Array.from({length:8}, () => Array<number>(4).fill(0));
+      let contributors = 0;
+      for (const row of rows) {
+        const state = checkpoint({varState: JSON.parse(String(row.state))}).varState;
+        if (!state.A || !state.B || !state.n_eff) continue;
+        const a = state.A as number[][], b = state.B as number[][];
+        if (Math.abs(a[0][0] - state.n_eff) > 1e-4) continue;
+        for (let i=0;i<8;i++) {
+          for (let j=0;j<8;j++) A[i][j] += a[i][j];
+          for (let j=0;j<4;j++) B[i][j] += b[i][j];
+        }
+        contributors++;
+      }
+      return contributors >= 2 && A[0][0] >= 25 ? { A, B, contributors } : null;
+    } catch { return null; }
   }
 
   begin(scope: Scope, sessionId: string, nowMs: number, turnKey?: string) {
@@ -148,6 +197,8 @@ export class InteractionObservations {
       } catch { readFailed = true; }
     }
     if (c.reset) {
+      tracker.lastDirectMs = null;
+      tracker.directGapsSec = [];
       tracker.frozenProtention = null;
       tracker.retention = 0;
       tracker.probeStreak = 0;

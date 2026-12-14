@@ -153,7 +153,7 @@ class RidgeRLSVAR1:
         z_t = np.concatenate(([1.0], prev_e, u_vec))
 
         y_pred = z_t @ self.W
-        pred_err = float(np.linalg.norm(y_t - y_pred))
+        pred_err = float(np.linalg.norm(y_t - y_pred)) if self.last_e is not None else 0.0
         self.last_prediction_error = pred_err
 
         if self.last_e is not None:
@@ -253,6 +253,25 @@ def compute_audience_gaze(
     return round(_sigmoid(raw - 1.2), 6)
 
 
+def _group_error(prior: Any, lag: np.ndarray, exog: np.ndarray, target: np.ndarray) -> float | None:
+    """Fit a shared ridge predictor to scoped sufficient statistics, using the speaker's own lag."""
+    if not isinstance(prior, dict):
+        return None
+    try:
+        if not 2 <= int(prior["contributors"]) <= 128:
+            return None
+        a, b = np.asarray(prior["A"], dtype=float), np.asarray(prior["B"], dtype=float)
+        if a.shape != (8, 8) or b.shape != (8, 4) or not np.isfinite(a).all() or not np.isfinite(b).all():
+            return None
+        if a[0, 0] < MIN_EFFECTIVE_N_FOR_D_ERG or not np.allclose(a, a.T):
+            return None
+        weights = np.linalg.solve(a + 2.0 * np.eye(8), b)
+        err = float(np.linalg.norm(target - np.concatenate(([1.0], lag, exog)) @ weights))
+        return round(err, 6) if np.isfinite(err) else None
+    except (KeyError, TypeError, ValueError, OverflowError, np.linalg.LinAlgError):
+        return None
+
+
 def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
     """Main entry point for SCP evaluation RPC."""
     mode = str(payload.get("mode", "scp_idiographic"))
@@ -312,7 +331,20 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
         diag_prior=eff_diag,
         state=payload.get("prevVarState"),
     )
+    # Never let the item being scored qualify its own personal predictor.
+    prior_n = var.n_eff
+    initialized = var.last_e is not None
+    use_group = field_type == "public_group" and mode == "scp_idiographic"
+    shared_err = (_group_error(payload.get("groupPrior"), var.last_e, exog_vec, effectiveness.to_vector())
+                  if initialized and use_group else None)
     var_metrics = var.update(effectiveness, exog_vec)
+    individual_err = var_metrics["prediction_error"] if initialized else None
+    if not initialized:
+        source, error = "initial", None
+    elif use_group and prior_n < MIN_EFFECTIVE_N_FOR_D_ERG:
+        source, error = ("group", shared_err) if shared_err is not None else ("insufficient", None)
+    else:
+        source, error = "individual", individual_err
 
     between_cov = payload.get("betweenPersonCov")
     if mode == "ergodic_pooled":
@@ -324,7 +356,7 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
             var.n_eff,
         )
 
-    p5_discontinuity = round(var_metrics["prediction_error"], 6) if rule_switch > 0.5 else 0.0
+    p5_discontinuity = (error or 0.0) if rule_switch > 0.5 else 0.0
 
     steering_hint: str | None = None
     if field_type == "public_group" and attack["is_playful_task_banter"]:
@@ -340,6 +372,11 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
         "symbolicCompetitionIndex": kappa_comp,
         "attackClassification": attack,
         "nEff": var_metrics["n_eff"],
+        "priorNEff": round(prior_n, 6),
+        "predictionSource": source,
+        "predictionError": error,
+        "individualError": individual_err,
+        "groupError": shared_err,
         "ergodicityStatus": erg_status,
         "dErg": d_erg,
         "p5DiscontinuityNorm": p5_discontinuity,

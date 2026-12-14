@@ -1,6 +1,6 @@
 # psyche-core (`dsh-companion-lab`)
 
-> **v0.3.3 · 开发者内部测试阶段（Developer Internal Beta）**
+> **v0.3.4 · 开发者内部测试阶段（Developer Internal Beta）**
 > **LivingMemory v2 × Living Cognitive Engine** for **DeepSeek Harness (DSH `0.1.0-rc.5 .. 0.2.x`)** — 面向核心开发者与科研合作者的渠道无关认知陪伴实验运行时，内置七状态递归自改进（RSI）状态机、三阶认知蒸馏管线、Super-Agent 跨窗连续性与 WebUI 观测/治理控制台。
 
 [![Stage: Developer Internal Beta](https://img.shields.io/badge/Stage-Developer%20Internal%20Beta-D97706.svg)](#当前状态开发者内部测试阶段)
@@ -11,6 +11,13 @@
 ---
 
 ## 当前状态：开发者内部测试阶段
+
+### 0.3.4 群聊冷启动、回访与交付反馈
+
+- SCP 首轮只建立状态。个体预测前有效样本量不足 25 时，尝试用同一角色、同一群最近最多 128 人的历史矩阵拟合共享预测。至少需要两名贡献者和合计 25 个有效样本。条件不足时显示「样本不足」。个人轨迹独立更新，只有成熟个体预测配合明确纠正才参与纠偏提示。
+- 群聊会话的普通间隔和用户直接找机器人的间隔分开记录。直接互动以一小时为初始预期，至少积累五次相隔五分钟以上的间隔后，从最近十二次间隔的中位数逐步学习。群中普通发言不会消费个人的续聊预期。以上为保守的工程默认值，尚需真实反馈验证。
+- 完整送达且绑定生成记录的主动插话才计入额度。只跟踪最近一次待反馈插话，区分原发言人引用、再次提及、拒绝、连续未接话及到期。旁人的普通发言不计为反馈。控制台分列共享与个人预测误差、回访时间来源及可关联的插话反馈。
+- 保持 SQLite v7，按需读取现有轨迹，无需导入历史聊天或重建库。推荐与 IM 0.1.3 搭配使用。
 
 ### 0.3.3 交互轨迹与运行证据
 
@@ -95,7 +102,7 @@ export DSH_HOME="$(mktemp -d /tmp/dsh-psyche-beta.XXXXXX)"
 npm --prefix apps/webui ci
 npm run build
 npm pack
-dsh plugin --profile web add ./dsh-companion-lab-0.3.3.tgz
+dsh plugin --profile web add ./dsh-companion-lab-0.3.4.tgz
 
 # 或直接从 GitHub main 分支安装最新内测代码：
 # dsh plugin --profile web add github:albumsean441-lang/psyche-core

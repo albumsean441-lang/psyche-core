@@ -19,6 +19,36 @@ from companion_lab.engines.sna import Interaction, compute_symbolic_capital
 
 
 class TestScpFieldEngine(unittest.TestCase):
+    def test_group_prior_is_used_before_update_without_overwriting_personal_learning(self) -> None:
+        a, b = np.zeros((8, 8)), np.zeros((8, 4))
+        a[0, 0] = 40
+        b[0] = 21
+        prior = {"contributors": 2, "A": a.tolist(), "B": b.tolist()}
+        payload = {"fieldType": "public_group", "groupPrior": prior, "currentEffectiveness": {
+            "maintenance": .5, "engagementDepth": .5, "criterionAlignment": .5, "adverseHostility": .5}}
+        first = evaluate_scp_field(payload)
+        self.assertEqual(first["predictionSource"], "initial")
+        self.assertIsNone(first["predictionError"])
+        payload["prevVarState"] = first["nextVarState"]
+        for step in range(1, 31):
+            result = evaluate_scp_field(payload)
+            expected = "individual" if step == 30 else "group"
+            self.assertEqual(result["predictionSource"], expected)
+            self.assertEqual(result["groupError"], 0)
+            self.assertEqual(result["predictionError"], result[expected+"Error"])
+            without = evaluate_scp_field({**payload, "groupPrior": None})
+            self.assertEqual(result["nextVarState"], without["nextVarState"])
+            if step < 30:
+                self.assertIsNone(without["predictionError"])
+            if step == 29:
+                self.assertLess(result["priorNEff"], 25)
+                self.assertGreater(result["nEff"], 25)
+            payload["prevVarState"] = result["nextVarState"]
+        for invalid in ({}, {**prior, "contributors": 1}, {**prior, "A": [[float("nan")]]}):
+            self.assertIsNone(evaluate_scp_field({**payload, "groupPrior": invalid})["groupError"])
+        for field in ("private_dm", "session_isolated"):
+            self.assertIsNone(evaluate_scp_field({**payload, "fieldType": field})["groupError"])
+
     def test_plural_effectiveness_non_aggregable_and_ridge_var_small_sample_guard(self) -> None:
         # Refinement #1: N_eff < 25 MUST return INSUFFICIENT_N and d_erg = None
         var = RidgeRLSVAR1(forgetting_factor=0.98, ridge_lambda=2.0, diag_prior=0.25)

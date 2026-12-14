@@ -86,6 +86,9 @@ describe('TS <-> Python Sidecar E2E Integration', () => {
     try {
       const first = await turn('roomA', 'alex', 1, '我待会回来继续，测试原文保密');
       assert.equal(first.trace.temporal.stateLabel, 'INSUFFICIENT_PRIOR');
+      assert.equal(first.trace.scp.predictionSource, 'initial');
+      assert.equal(first.trace.scp.predictionError, null);
+      assert.equal(first.trace.temporal.clock, 'direct_prior');
       assert.equal(first.trace.trajectory.checkpointed, true);
       assert.equal(first.result.identity.speakerPersonId, 'person:qq:alex');
       const dbText = String(rt.storage.connection.prepare('SELECT state_json FROM interaction_trajectories').get()!.state_json);
@@ -99,6 +102,8 @@ describe('TS <-> Python Sidecar E2E Integration', () => {
       const resumed = await turn('roomA', 'alex', 4, '我回来了，接着刚才的说吧');
       assert.equal(resumed.trace.trajectory.restored, true);
       assert.equal(resumed.trace.scp.nEff, 1);
+      assert.equal(resumed.trace.scp.predictionSource, 'insufficient');
+      assert.equal(resumed.trace.temporal.elapsedSec, 3600);
       assert.equal(resumed.trace.temporal.gatePassed, true);
       assert.equal(resumed.trace.trajectory.evidenceCue, 'temporal_resume');
       assert.equal(resumed.trace.trajectory.evidenceCueEmitted, true);
@@ -117,6 +122,49 @@ describe('TS <-> Python Sidecar E2E Integration', () => {
       assert.ok(metrics.pKMax > 0.55);
       assert.ok(metrics.pKMean < metrics.pKMax);
       assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM interaction_trajectories').get()?.n, 3);
+    } finally { await rt.closeAsync(); }
+  });
+
+  it('switches a cold speaker from scoped group to personal prediction and preserves direct returns through ambient turns', async () => {
+    const cfg = defaultCompanionLabConfig(join(tmpDir, 'group-shared.sqlite3'));
+    const rt = new CompanionLabRuntime({
+      ...cfg, sidecar: {enabled:true, url:procMgr.url, authToken, budgetMs:2000},
+      experiment: {...cfg.experiment,sidecarBudgetMs:2000},
+    });
+    let n=0;
+    const turn = async (speaker:string, text:string, addressed=true) => {
+      const traceId = 'group-'+(++n);
+      const nowIso = new Date(Date.parse('2026-12-01T04:00:00Z') + n*600000).toISOString();
+      rt.ensureImScopeBound('g',{channel:'qq_official',conversationType:'group',chatId:'g',botId:'bot',
+        senderId:speaker},nowIso);
+      await rt.prepareTurnCue({sessionId:'g',turnNo:n,traceId,nowIso,userText:text,
+        speakerChannelHint:'qq_official',speakerExternalUserId:speaker,directMentioned:true,imAddressed:addressed});
+      rt.finalizeDeliveredTurn('g','嗯。',nowIso,{outputTokens:3,turnNo:n});
+      const row=rt.storage.connection.prepare('SELECT sidecar_trace_json FROM turn_telemetry WHERE trace_id=?').get(traceId);
+      return JSON.parse(String(row!.sidecar_trace_json));
+    };
+    try {
+      for (const name of ['alpha','beta']) {
+        for (let i=0;i<15;i++) await turn(name,'测试一下');
+      }
+      const init=await turn('new','我待会回来继续');
+      assert.equal(init.scp.predictionSource,'initial');
+      const ambient=await turn('new','群里的普通聊天',false);
+      assert.equal(ambient.temporal.clock,'group');
+      assert.equal(ambient.temporal.protentionKnown,false);
+      assert.equal(ambient.scp.predictionSource,'group');
+      assert.equal(ambient.scp.predictionError,ambient.scp.groupError);
+      assert.equal(typeof ambient.scp.individualError,'number');
+      const resume=await turn('new','回来继续刚才的');
+      assert.equal(resume.temporal.elapsedSec,1200);
+      assert.equal(resume.temporal.protentionKnown,true);
+      assert.equal(resume.trajectory.evidenceCue,'temporal_resume');
+      for (let i=3;i<30;i++) await turn('new','测试一下');
+      const mature=await turn('new','继续聊');
+      assert.equal(mature.temporal.clock,'direct_learned');
+      assert.equal(mature.scp.predictionSource,'individual');
+      assert.equal(mature.scp.predictionError,mature.scp.individualError);
+      assert.ok(mature.scp.priorNEff>=25);
     } finally { await rt.closeAsync(); }
   });
 

@@ -108,10 +108,14 @@ export function isClosingText(text: string): boolean {
   return PRIVATE_CLOSING_RE.test(clean);
 }
 
+type FeedbackOutcome = 'quoted' | 'mentioned' | 'ignored' | 'refused' | 'expired' | 'superseded';
+
 interface AwaitingFeedbackState {
   readonly actKind: 'interjection';
   readonly sentAtMs: number;
   readonly speakerId: string | null;
+  readonly providerMessageIds?: readonly string[];
+  readonly observationId?: string;
   messagesSinceAct: number;
 }
 
@@ -233,6 +237,24 @@ export class MinimalFastGate {
     return this.loadOrInitLedger(roleId, audienceId, nowMs);
   }
 
+  quotesInterjection(role: string, audience: string, id: string, nowMs: number): boolean {
+    const saved = this.storage.getGroupInterjectionLedger(role, audience)?.awaitingJson;
+    if (!saved) return false;
+    const a = JSON.parse(saved) as AwaitingFeedbackState;
+    return nowMs >= a.sentAtMs && nowMs - a.sentAtMs <= this.cfg.groupFeedbackWindowSec * 1000 &&
+      !!a.providerMessageIds?.includes(id);
+  }
+
+  private annotateFeedback(roleId: string, audienceId: string, pending: AwaitingFeedbackState,
+    outcome: FeedbackOutcome, at: number) {
+    if (!pending.observationId) return;
+    this.storage.connection.prepare(
+      "UPDATE channel_observations SET notes_json=json_set(notes_json,'$.feedback',?,'$.feedbackAt',?) " +
+      "WHERE obs_id=? AND role_id=? AND audience_id=? AND outcome_code='DELIVERED_OK' " +
+      "AND json_extract(notes_json,'$.actKind')='interjection' AND json_extract(notes_json,'$.feedback') IS NULL"
+    ).run(outcome, new Date(at).toISOString(), pending.observationId, roleId, audienceId);
+  }
+
   evaluateGroupGate(params: {
     readonly localRule?: { readonly daily: number; readonly interval: number };
     readonly roleId: string;
@@ -241,6 +263,8 @@ export class MinimalFastGate {
     readonly text: string;
     readonly directMentioned: boolean;
     readonly quotedReplyToRole: boolean;
+    readonly replyToMessageId?: string;
+    readonly skipFeedback?: boolean;
     readonly nowMs: number;
   }): FastGateDecision {
     let row = this.loadOrInitLedger(params.roleId, params.audienceId, params.nowMs);
@@ -257,28 +281,38 @@ export class MinimalFastGate {
 
     const explicitlyRefused = GROUP_REFUSAL_RE.test(params.text);
     const addressed = params.directMentioned || params.quotedReplyToRole;
-
-    // 1. Settle pending feedback ledger from any earlier unprompted interjection
-    if (explicitlyRefused) {
+    // A direct request to stop matters even when no interjection is awaiting feedback.
+    if (explicitlyRefused && addressed && !params.skipFeedback) {
       weight = Math.max(INTERJECTION_WEIGHT_MIN, weight - INTERJECTION_REFUSAL_STEP);
-      refusals += 1;
-      awaiting = null;
-    } else if (awaiting !== null) {
-      const elapsedSec = Math.max(0, (params.nowMs - awaiting.sentAtMs) / 1000);
-      if (addressed && elapsedSec <= this.cfg.groupFeedbackWindowSec) {
-        weight = Math.min(INTERJECTION_WEIGHT_MAX, weight + INTERJECTION_ACK_STEP);
-        acked += 1;
-        awaiting = null;
-      } else {
-        awaiting.messagesSinceAct += 1;
-        if (
-          elapsedSec > this.cfg.groupFeedbackWindowSec ||
-          awaiting.messagesSinceAct >= this.cfg.groupFeedbackIgnoreTurns
-        ) {
+      refusals++;
+    }
+
+    // A different member's conversation and absence of evidence are neutral.
+    if (awaiting && params.nowMs >= awaiting.sentAtMs) {
+      let result: FeedbackOutcome | undefined;
+      if (params.nowMs - awaiting.sentAtMs > this.cfg.groupFeedbackWindowSec * 1000) {
+        result = 'expired';
+      } else if (!params.skipFeedback && awaiting.speakerId && awaiting.speakerId === params.speakerPersonId) {
+        const quoted = !!params.replyToMessageId && awaiting.providerMessageIds?.includes(params.replyToMessageId);
+        if (explicitlyRefused) {
+          if (!addressed) {
+            weight = Math.max(INTERJECTION_WEIGHT_MIN, weight - INTERJECTION_REFUSAL_STEP);
+            refusals++;
+          }
+          result = 'refused';
+        } else if (quoted || (!params.replyToMessageId && params.directMentioned)) {
+          weight = Math.min(INTERJECTION_WEIGHT_MAX, weight + INTERJECTION_ACK_STEP);
+          acked += 1;
+          result = quoted ? 'quoted' : 'mentioned';
+        } else if (!params.replyToMessageId && ++awaiting.messagesSinceAct >= this.cfg.groupFeedbackIgnoreTurns) {
           weight = Math.max(INTERJECTION_WEIGHT_MIN, weight - INTERJECTION_IGNORE_STEP);
           ignored += 1;
-          awaiting = null;
+          result = 'ignored';
         }
+      }
+      if (result) {
+        this.annotateFeedback(params.roleId, params.audienceId, awaiting, result, params.nowMs);
+        awaiting = null;
       }
     }
 
@@ -394,6 +428,8 @@ export class MinimalFastGate {
     readonly roleId: string;
     readonly audienceId: string;
     readonly actKind: 'direct_reply' | 'interjection';
+    readonly providerMessageIds?: readonly string[];
+    readonly observationId?: string;
     readonly speakerPersonId: string | null;
     readonly nowMs: number;
   }): GroupInterjectionLedgerRow {
@@ -404,12 +440,17 @@ export class MinimalFastGate {
     recentTs.push(params.nowMs);
     const bounded = recentTs.slice(-64);
 
+    if (params.actKind === 'interjection' && row.awaitingJson) {
+      this.annotateFeedback(params.roleId, params.audienceId, JSON.parse(row.awaitingJson), 'superseded', params.nowMs);
+    }
     const awaiting: AwaitingFeedbackState | null =
       params.actKind === 'interjection'
         ? {
             actKind: 'interjection',
             sentAtMs: params.nowMs,
             speakerId: params.speakerPersonId,
+            providerMessageIds: params.providerMessageIds?.slice(-32),
+            observationId: params.observationId,
             messagesSinceAct: 0,
           }
         : row.awaitingJson

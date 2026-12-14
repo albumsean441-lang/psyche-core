@@ -40,8 +40,14 @@ function RuntimeEvidence({ dataset }: Props) {
       catch { return {}; }
     });
   const traces = turns.filter(t => t.trajectory);
+  const predictions = turns.filter(t => t.scp?.predictionSource);
+  const paired = predictions.filter(t => Number.isFinite(t.scp.groupError) && Number.isFinite(t.scp.individualError));
+  const meanError = (key: 'groupError' | 'individualError') =>
+    paired.length ? (paired.reduce((sum, t) => sum + t.scp[key], 0) / paired.length).toFixed(3) : '—';
+  const contacts = turns.filter(t => t.temporal?.clock?.startsWith('direct_'));
+  const feedback = dataset.turnMetrics.flatMap(t => t.interjectionFeedback ? [t.interjectionFeedback] : []);
   const stages = [
-    ['SCP 个体轨迹', turns.filter(t => t.scp).length, '有效样本量 ≥ 25', turns.filter(t => t.scp?.nEff >= 25).length, 'scp_correction'],
+    ['SCP 个体轨迹', turns.filter(t => t.scp).length, '预测前有效样本量 ≥ 25', turns.filter(t => t.scp?.priorNEff >= 25).length, 'scp_correction'],
     ['Chronos / Aion', turns.filter(t => t.temporal).length, '时间门控通过', turns.filter(t => t.temporal?.gatePassed).length, 'temporal_resume'],
     ['递归观察', turns.filter(t => t.recursiveObs).length, 'K 激活', turns.filter(t => t.recursiveObs?.kActive).length, 'recursive_'],
   ] as const;
@@ -62,7 +68,7 @@ function RuntimeEvidence({ dataset }: Props) {
                 <strong>{label}</strong>
                 <div className="mono" style={{ fontSize: 24 }}>{count} <span style={{ fontSize: 12 }}>轮返回结果</span></div>
                 <div style={{ fontSize: 12 }}>{condition} · {source === 'scp_correction' &&
-                  !turns.some(t => typeof t.scp?.nEff === 'number') ? '—' : triggers}</div>
+                  !turns.some(t => typeof t.scp?.priorNEff === 'number') ? '—' : triggers}</div>
                 <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
                   证据提示已注入 · {traces.length ? traces.filter(t => t.trajectory.evidenceCueEmitted &&
                     String(t.trajectory.evidenceCue).startsWith(source)).length : '—'}
@@ -70,6 +76,20 @@ function RuntimeEvidence({ dataset }: Props) {
               </div>
             ))}
           </div>
+          {predictions.length > 0 && <div style={{ fontSize: 13, lineHeight: 1.8 }}>
+            <strong>预测来源</strong>　初始化 {predictions.filter(t => t.scp.predictionSource === 'initial').length}　
+            样本不足 {predictions.filter(t => t.scp.predictionSource === 'insufficient').length}　
+            同群共享 {predictions.filter(t => t.scp.predictionSource === 'group').length}　
+            个体 {predictions.filter(t => t.scp.predictionSource === 'individual').length}
+            <div>同轮对照 {paired.length} 次，平均误差越低越好。共享 {meanError('groupError')}，个体 {meanError('individualError')}。</div>
+            <div>群内直接互动 {contacts.length} 轮，其中 {contacts.filter(t => t.temporal.clock === 'direct_learned').length} 轮使用个人回访间隔。</div>
+          </div>}
+          {feedback.length > 0 && <div style={{ fontSize: 13, lineHeight: 1.8 }}>
+            <strong>主动插话反馈</strong>　最近 {dataset.turnMetrics.length} 条通道记录中有 {feedback.length} 次可关联的完整投送。
+            <div>原发言人引用 {feedback.filter(v => v === 'quoted').length} 次，再次提及 {feedback.filter(v => v === 'mentioned').length} 次，
+              明确拒绝 {feedback.filter(v => v === 'refused').length} 次，连续未接话 {feedback.filter(v => v === 'ignored').length} 次。
+              过期、被后续插话替代或尚无反馈的记录不计为拒绝。</div>
+          </div>}
           <div style={{ fontSize: 12, lineHeight: 1.7 }}>
             {traces.length ? <>有 {traces.length} 轮记录了提示来源，其中 {traces.filter(t => t.trajectory.restored).length} 轮恢复了个人轨迹。
               {traces.some(t => t.trajectory.readFailed) && <strong>有轨迹读取失败，请检查存储。</strong>}</> : '当前窗口暂无提示来源记录。'}
