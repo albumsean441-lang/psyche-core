@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import type { DeliveryOutcomeCode } from '../../protocol/src/index.ts';
+import type { CompanionStorage } from '../../storage/src/index.ts';
 
 type Scope = {
   roleId: string;
@@ -25,11 +27,43 @@ function fresh(scope: Scope, at: number) {
 
 type Platform = {
   outcome: DeliveryOutcomeCode | null;
+  person?: string | null;
   latencyMs: number | null;
   latencyZ: number | null;
   samples: number[];
   reset: boolean;
 };
+
+type Tracker = ReturnType<typeof fresh>;
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+
+function bounded(x: unknown, fallback: number, min = 0, max = 1) {
+  return typeof x === 'number' && Number.isFinite(x) ? Math.max(min, Math.min(max, x)) : fallback;
+}
+
+// Project the RPC result onto a fixed numeric schema. Never persist RPC extras,
+// message bodies, display names or a model's free-form explanation.
+function checkpoint(s: Partial<Tracker>) {
+  const v = s.varState ?? {};
+  const vector = (x: unknown, n: number) => Array.isArray(x) && x.length === n && x.every(Number.isFinite);
+  const matrix = (x: unknown, n: number) => Array.isArray(x) && x.length === 8 && x.every(row => vector(row, n));
+  const varState = matrix(v.A, 8) && matrix(v.B, 4) && matrix(v.W, 4) && vector(v.last_e, 4)
+    ? { A: v.A, B: v.B, W: v.W, last_e: v.last_e,
+        n_eff: bounded(v.n_eff, 0, 0, 1e6), last_prediction_error: bounded(v.last_prediction_error, 0, 0, 1e6) }
+    : {};
+  return {
+    varState,
+    retention: bounded(s.retention, 0),
+    frozenProtention: Number.isFinite(s.frozenProtention) ? bounded(s.frozenProtention, 0) : null,
+    preGapValence: bounded(s.preGapValence, 0, -1),
+    psiSensitivity: bounded(s.psiSensitivity, 0.35, 0.1, 2),
+    prevConfidence: bounded(s.prevConfidence, 0.25),
+    prevT2Flags: Array.isArray(s.prevT2Flags)
+      ? s.prevT2Flags.filter(x => typeof x === 'string' && /^(CLOSURE_CONFIDENCE|CLOSURE_RESIGNATION|FIELD_SWITCH_RESET|NARRATIVE_LOCKED|UNILATERAL_REFRAMING_RISK|SUSPENSION_CHANNEL|SUSPENSION_CONTINUITY)$/.test(x)).slice(0, 7)
+      : [],
+    probeStreak: Math.floor(bounded(s.probeStreak, 0, 0, 10000)),
+  };
+}
 
 function touch<T>(map: Map<string, T>, key: string, value: T, limit: number) {
   map.delete(key);
@@ -38,8 +72,10 @@ function touch<T>(map: Map<string, T>, key: string, value: T, limit: number) {
   return value;
 }
 
-/** Bounded, process-local observations. No message bodies, no cross-group person history. */
+/** Session outcomes are transient. Identified speakers can resume a scoped checkpoint. */
 export class InteractionObservations {
+  private readonly storage?: CompanionStorage;
+  constructor(storage?: CompanionStorage) { this.storage = storage; }
   private people = new Map<string, ReturnType<typeof fresh>>();
   private channels = new Map<string, Platform>();
   private participants = new Map<string, Map<string, number>>();
@@ -50,13 +86,19 @@ export class InteractionObservations {
     }, 512);
   }
 
-  recordOutcome(sessionId: string, outcome: DeliveryOutcomeCode): void {
-    this.channel(sessionId).outcome = outcome;
+  recordOutcome(sessionId: string, outcome: DeliveryOutcomeCode, person?: string | null): void {
+    const channel = this.channel(sessionId);
+    channel.outcome = outcome;
+    channel.person = person;
   }
 
   resetSession(sessionId: string): void {
     this.channels.delete(sessionId);
     this.channel(sessionId).reset = true;
+    // A reset must also cancel pending continuations for the *other* speakers in this session.
+    this.storage?.connection.prepare(
+      "UPDATE interaction_trajectories SET state_json = json_set(state_json,'$.frozenProtention',NULL,'$.retention',0,'$.probeStreak',0) WHERE json_extract(state_json,'$.session') = ?"
+    ).run(digest(sessionId));
   }
 
   recordLatency(sessionId: string, ms: number | null): void {
@@ -74,16 +116,55 @@ export class InteractionObservations {
     if (c.samples.length > 32) c.samples.shift();
   }
 
-  begin(scope: Scope, sessionId: string, nowMs: number) {
+  begin(scope: Scope, sessionId: string, nowMs: number, turnKey?: string) {
     const c = this.channel(sessionId);
     const group = scope.fieldType === 'public_group';
     const person = scope.nameCollision ? null : scope.speakerPersonId;
-    const key = JSON.stringify([scope.roleId, scope.audienceId, person, person ? null : sessionId]);
+    const key = JSON.stringify([scope.roleId, scope.audienceId, scope.fieldType, person, person ? null : sessionId]);
     const trackable = !scope.nameCollision && (!group || !!person);
     // Anonymous speakers in a public group never inherit another person's trajectory.
-    const tracker = trackable
+    const persistent = !!(this.storage && person && scope.fieldType !== 'session_isolated' && turnKey);
+    const ids = [scope.roleId, scope.audienceId, person, scope.fieldType] as const;
+    const event = digest(JSON.stringify([sessionId, turnKey ?? nowMs]));
+    let restored = false;
+    let replay = false;
+    let readFailed = false;
+    const tracker = !persistent && trackable
       ? touch(this.people, key, this.people.get(key) ?? fresh(scope, nowMs), 4096)
       : fresh(scope, nowMs);
+    if (persistent) {
+      try {
+        const row = this.storage!.connection.prepare(
+          'SELECT last_event_ms,last_turn_key,state_json FROM interaction_trajectories WHERE role_id=? AND audience_id=? AND person_id=? AND field_type=?'
+        ).get(...ids);
+        if (row) {
+          replay = row.last_turn_key === event || Number(row.last_event_ms) > nowMs;
+          if (!replay) {
+            const saved = JSON.parse(String(row.state_json));
+            Object.assign(tracker, checkpoint(saved), { lastEventMs: Number(row.last_event_ms) });
+            restored = true;
+          }
+        }
+      } catch { readFailed = true; }
+    }
+    if (c.reset) {
+      tracker.frozenProtention = null;
+      tracker.retention = 0;
+      tracker.probeStreak = 0;
+    }
+    const commit = () => {
+      if (!persistent || replay || readFailed) return false;
+      try {
+        const value = JSON.stringify({ ...checkpoint(tracker), session: digest(sessionId) });
+        const change = this.storage!.connection.prepare(
+          'INSERT INTO interaction_trajectories(role_id,audience_id,person_id,field_type,last_event_ms,last_turn_key,state_json) ' +
+          'VALUES (?,?,?,?,?,?,?) ON CONFLICT(role_id,audience_id,person_id,field_type) DO UPDATE SET ' +
+          'last_event_ms=excluded.last_event_ms,last_turn_key=excluded.last_turn_key,state_json=excluded.state_json ' +
+          'WHERE excluded.last_event_ms >= interaction_trajectories.last_event_ms AND excluded.last_turn_key <> interaction_trajectories.last_turn_key'
+        ).run(...ids, nowMs, event, value);
+        return change.changes === 1;
+      } catch { return false; } // A checkpoint failure cannot block the reply.
+    };
     let activeAudienceCount = 0;
     if (group) {
       const groupKey = JSON.stringify([scope.roleId, scope.audienceId]);
@@ -92,7 +173,7 @@ export class InteractionObservations {
       if (person) touch(seen, person, nowMs, 512);
       activeAudienceCount = seen.size;
     }
-    const outcome = c.outcome;
+    const outcome = c.person && c.person !== person ? null : c.outcome;
     const context = {
       priorOutcome: outcome,
       channelSuspended: outcome === 'SM_UPSTREAM_OUTAGE' || outcome === 'SM_CIRCUIT_BREAKER' || outcome === 'SM_HEALTH_CUTOFF',
@@ -103,12 +184,14 @@ export class InteractionObservations {
       latencyMs: c.latencyMs,
       latencyZ: c.latencyZ,
       trackable,
+      restored, replay, readFailed,
       activeAudienceCount,
     };
     c.outcome = null;
+    c.person = null;
     c.latencyMs = c.latencyZ = null;
     c.reset = false;
-    return { tracker, context };
+    return { tracker, context, commit };
   }
 }
 

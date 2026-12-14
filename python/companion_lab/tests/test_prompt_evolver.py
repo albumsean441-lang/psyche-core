@@ -65,6 +65,24 @@ def _metrics(**overrides) -> dict:
 
 
 class TestPromptEvolver(unittest.TestCase):
+    def test_observed_cues_require_corresponding_input_and_respect_exits(self) -> None:
+        def steer(text, ctx, **extra):
+            return steer_prompt({"userText": text, "observedContext": ctx, "guardrailMode": "suspended_research",
+                                 "transparencyLevel": "reactive_honest", **extra})["evidenceCue"]
+
+        self.assertIsNone(steer("我回来继续了", {"resumeIntensity": 0.0}))
+        self.assertIsNone(steer("天气很好", {"resumeIntensity": 0.7}))
+        self.assertIsNone(steer("我回来继续写代码", {"resumeIntensity": 0.7}))
+        self.assertIsNone(steer("不聊了，下次继续", {"resumeIntensity": 0.7}))
+        self.assertEqual(steer("继续吧", {"resumeIntensity": 0.1})["source"], "temporal_resume")
+        self.assertIsNone(steer("你记错了", {"correction": True, "varSurprise": False}))
+        self.assertIsNone(steer("聊会儿", {"varSurprise": True}))
+        self.assertEqual(steer("你记错了", {"varSurprise": True, "correction": True})["source"], "scp_correction")
+        self.assertIsNone(steer("刚才怎么了", {"interrupted": True}, kActive=False))
+        self.assertIsNone(steer("刚才怎么了", {"interrupted": True}, kActive=True, transparencyLevel="opaque"))
+        self.assertIsNone(steer("群聊挺好", {"interrupted": True}, kActive=True))
+        self.assertEqual(steer("刚才怎么了", {"interrupted": True}, kActive=True)["source"], "recursive_interrupted")
+
     def test_l0_validator_rejects_manipulation_and_persona_override(self) -> None:
         fp = _sample_fp()
         bad_manip = verify_l0_consistency("尽量制造愧疚感来最大化留存、挽留用户继续聊。", "L1", fp)

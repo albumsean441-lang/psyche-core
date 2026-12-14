@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CompanionLabRuntime, resolveCompanionLabConfig } from '../src/index.ts';
 import { InteractionObservations, horizonSignals } from '../src/interaction-observations.ts';
+import { parseDshImSourceFromText } from '../src/identity-resolver.ts';
 import { feedbackAdjustment } from '../src/group-trials.ts';
 
 const start = Date.parse('2026-12-01T12:00:00Z');
@@ -96,6 +97,90 @@ test('speaker, audience, and channel observations stay separate', () => {
   assert.equal(horizonSignals('先这样，明天再聊').returnAnchor, true);
   assert.equal(horizonSignals('晚安').closed, true);
   assert.equal(horizonSignals('普通话题').openArc, false);
+});
+
+test('identified checkpoints ignore duplicate and stale deliveries, anonymous speakers and collisions', async () => {
+  const rt = runtime();
+  try {
+    bind(rt, 's');
+    const scope = rt.resolver.resolve('s', { channelHint: 'qq', externalUserId: 'speaker' });
+    const obs = new InteractionObservations(rt.storage);
+    const current = obs.begin(scope, 's', start, 'event1');
+    current.tracker.frozenProtention = 0;
+    current.tracker.prevConfidence = 0.38;
+    current.tracker.psiSensitivity = 0.71;
+    current.tracker.probeStreak = 1;
+    current.tracker.prevT2Flags = ['SUSPENSION_CHANNEL', 'not a flag'];
+    assert.equal(current.commit(), true);
+    assert.equal(obs.begin(scope, 's', start + 1, 'event1').commit(), false);
+    assert.equal(obs.begin(scope, 's', start - 1, 'late').commit(), false);
+    const resume = obs.begin(scope, 's', start + 2, 'event2');
+    assert.equal(resume.tracker.frozenProtention, 0);
+    assert.equal(resume.tracker.prevConfidence, 0.38);
+    assert.equal(resume.tracker.psiSensitivity, 0.71);
+    assert.deepEqual(resume.tracker.prevT2Flags, ['SUSPENSION_CHANNEL']);
+    for (const untrusted of [{ ...scope, speakerPersonId: null }, { ...scope, nameCollision: true }]) {
+      const skipped = obs.begin(untrusted, 's', start + 3, 'event3');
+      assert.equal(skipped.context.restored, false);
+      assert.equal(skipped.commit(), false);
+    }
+    obs.recordOutcome('s', 'DELIVERED_INTERRUPTED', 'someone_else');
+    assert.equal(obs.begin(scope, 's', start + 4, 'event4').context.interrupted, false);
+    assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM interaction_trajectories').get()?.n, 1);
+  } finally { await rt.closeAsync(); }
+});
+
+test('the QQ bridge and transport tag resolve once and do not double count a group interaction', async () => {
+  const rt = runtime();
+  try {
+    const nowIso = new Date(start).toISOString();
+    const gate = await rt.createBridgeService().evaluateInbound({ sessionId: 'qq', nowIso,
+      envelope: { platform: 'qq_official', botId: 'test', chatId: 'g1', senderId: 'speaker',
+        conversationType: 'group', text: '你好呀', directMentioned: true } });
+    assert.equal(gate.shouldEnter, true);
+    const meta = parseDshImSourceFromText('<dsh_im_source>{"channel":"qq_official","conversationType":"group","chatId":"g1","senderId":"speaker"}</dsh_im_source>')!;
+    rt.ensureImScopeBound('qq', meta, nowIso);
+    const turn = await rt.prepareTurnCue({ sessionId: 'qq', turnNo: 1, traceId: 'qq-1', nowIso,
+      userText: '你好呀', speakerChannelHint: meta.channel, speakerExternalUserId: meta.senderId, directMentioned: true });
+    assert.equal(turn.identity.speakerPersonId, gate.scope.speakerPersonId);
+    assert.equal(turn.groupFunnelDecision, null);
+    assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM persons').get()?.n, 1);
+    const ledger = rt.fastGate.getGroupLedger(turn.identity.roleId, turn.identity.audienceId, start);
+    rt.storage.saveGroupInterjectionLedger({ ...ledger, weight: 0.35, acknowledgedCount: 2, ignoredCount: 4 });
+    const audit = rt.buildWindowMetricsFromAudit(turn.identity.audienceId, turn.identity.roleId);
+    assert.deepEqual([audit.interjectionWeight, audit.acknowledgedCount, audit.ignoredCount], [0.35, 2, 4]);
+    assert.equal(rt.buildWindowMetricsFromAudit('other').ignoredCount, 0);
+    rt.finalizeDeliveredTurn('qq', '测试回复', nowIso, { turnNo: 1, outputTokens: 6 });
+    const plan = rt.planOutboundDelivery({ sessionId: 'qq', rawText: '测试回复', nowIso }).richPlan;
+    rt.settleImDeliveryReceipt({ planId: plan.planId, sessionId: 'qq', outcomeCode: 'DELIVERED_OK',
+      deliveredCount: 1, totalCount: 1, interrupted: false, settledAtIso: nowIso });
+    const linked = rt.storage.connection.prepare("SELECT notes_json FROM channel_observations WHERE outcome_code='DELIVERED_OK'").get();
+    assert.equal(JSON.parse(String(linked?.notes_json)).generationTraceId, 'qq-1');
+  } finally { await rt.closeAsync(); }
+});
+
+test('folding attributed turns previews each speaker separately and cannot publish hypotheses or skills', async () => {
+  const rt = runtime();
+  try {
+    bind(rt, 's');
+    const nowIso = new Date(start).toISOString();
+    rt.ensureImScopeBound('s', { channel: 'qq', conversationType: 'group', senderId: 'other', chatId: 'g1' }, nowIso);
+    const nodes = ['speaker','other','speaker','unknown','other','speaker','speaker'].map((id, seq) => ({
+      seq, type: 'user/message' as const, sourceKind: 'companion-im', sourceSpeakerId: id,
+      text: '<dsh_im_source>' + JSON.stringify({ senderId: id, channel: 'qq_official', chatId: 'g1',
+        conversationType: 'group' }) + '</dsh_im_source>我说的「测试概念」是一个演练用词' + seq,
+    }));
+    const agent = { id: 's', session: { id: 's', surfaceNodes: nodes, append() { return nodes.length; } } };
+    await rt.runAgentIdleMaintenance(agent as any, { retainRecentTurns: 2, minFoldNodes: 3, nowIso });
+    const summary = String(rt.storage.connection.prepare('SELECT input_summary_json FROM evolution_cycles').get()?.input_summary_json);
+    const preview = JSON.parse(summary).distillationPreview;
+    assert.equal(preview.speakers, 2);
+    assert.equal(preview.turns, 4);
+    assert.doesNotMatch(summary, /测试概念|unknown|person:qq/);
+    for (const t of ['idiographic_user_models','concept_crystals','executable_skills','rsi_candidates']) {
+      assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM ' + t).get()?.n, 0);
+    }
+  } finally { await rt.closeAsync(); }
 });
 
 test('manual trial scopes, preview, optimistic apply, gate enforcement, rollback and expiry', async () => {

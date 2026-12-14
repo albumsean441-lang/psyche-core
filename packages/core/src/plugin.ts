@@ -63,6 +63,7 @@ import {
   AgenticRecallBudget,
   CompanionColdCompactor,
   ProfileManager,
+  computeLocalHashEmbedding,
   createDefaultEmbeddingProvider,
   embeddingContentHash,
   executeForgetLongTermMemory,
@@ -114,13 +115,16 @@ import { MinimalFastGate, DEFAULT_FAST_GATE_CONFIG } from './fast-gate.ts';
 import { GroupTrials, type GroupRule } from './group-trials.ts';
 import {
   IdentityBindingResolver,
+  canonicalImChannel,
+  parseDshImSourceFromText,
   extractDshImSourceFromMessages,
   stripInjectedTransportTags,
   type DshImSourceMetadata,
 } from './identity-resolver.ts';
 import { MultiRoleConfigManager } from './multi-role-config.ts';
 import { memoryDialogueText } from '../../protocol/src/transport-text.ts';
-import { InteractionObservations, horizonSignals } from './interaction-observations.ts';
+import { InteractionObservations } from './interaction-observations.ts';
+import { observedWindow, turnSignals } from './observed-feedback.ts';
 import { ProactiveEngine } from './proactive.ts';
 import { RoleLifeEngine } from './role-life.ts';
 import {
@@ -470,9 +474,11 @@ export class CompanionLabRuntime {
       readonly scpSummary?: Record<string, unknown>;
       readonly temporalSummary?: Record<string, unknown>;
       readonly recObsSummary?: Record<string, unknown>;
+      readonly signals?: Record<string, unknown>;
+      readonly trajectory?: Record<string, unknown>;
     }
   >();
-  private readonly observations = new InteractionObservations();
+  private readonly observations: InteractionObservations;
   private readonly imConnectionProbes = new Set<() => boolean>();
 
   get imTransportConnected(): boolean | null {
@@ -492,8 +498,13 @@ export class CompanionLabRuntime {
   private readonly lastDeliveryPlanBySession = new Map<string, RichDeliveryPlan>();
   private readonly lastDeliveryReceiptBySession = new Map<string, DeliveryReceiptReport>();
   private readonly lastInboundActKindBySession = new Map<string, 'direct_reply' | 'interjection'>();
-  private readonly admittedSpeakerBySession = new Map<string, string>();
-  private readonly pendingActByPlan = new Map<string, { kind: 'direct_reply' | 'interjection'; person: string | null }>();
+  private readonly admittedSpeakerBySession = new Map<string, {
+    person: string; audience: string; guard: ReturnType<HarassmentGuard['evaluate']>;
+  }>();
+  private readonly pendingActByPlan = new Map<string, {
+    kind: 'direct_reply' | 'interjection'; person: string | null; traceId?: string;
+  }>();
+  private readonly pendingGeneration = new Map<string, { traceId: string; digest: string }>();
   private readonly settledPlans = new Set<string>();
   private readonly lastCompletedTurnCueBySession = new Map<
     string,
@@ -545,6 +556,7 @@ export class CompanionLabRuntime {
     this.nowMsFn = deps.nowMs ?? (() => Date.now());
     this.storage = new CompanionStorage(cfg.dbPath);
     this.storage.open();
+    this.observations = new InteractionObservations(this.storage);
     this.ledger = new GovernanceLedger(this.storage);
     this.resolver = new IdentityBindingResolver(this.storage, cfg.roleId);
     this.circuitBreaker = new ProviderCircuitBreaker();
@@ -888,6 +900,7 @@ export class CompanionLabRuntime {
   }
 
   ensureImScopeBound(sessionId: string, imMeta: DshImSourceMetadata, nowIso: string): void {
+    imMeta = { ...imMeta, channel: canonicalImChannel(imMeta.channel) };
     const roleId = this.config.autoBindDefaultScope?.roleId ?? this.config.roleId ?? 'companion-default';
     const activeRev = this.upsertRolePreservingRevision(roleId, nowIso, this.config.l0Persona?.roleName);
 
@@ -1640,6 +1653,8 @@ export class CompanionLabRuntime {
               tokenizerVersion: TOKENIZER_VERSION,
               queryVector: req.queryVector ?? null,
               embeddingModelId: req.embeddingModelId ?? null,
+              localQuery128: req.embeddingModelId && !req.embeddingModelId.startsWith('local-ngram-hash-')
+                ? Array.from(computeLocalHashEmbedding(req.query)) : undefined,
               recentTurnTexts: [],
               alreadyInSurfaceHandles: [],
               affectState: { valence: 0, arousal: 0.3, joy: 6, anger: 1, sorrow: 1, fear: 1 },
@@ -1841,29 +1856,14 @@ export class CompanionLabRuntime {
     return sanitized;
   }
 
-  buildWindowMetricsFromAudit(audienceId: string): EvolutionWindowMetrics {
+  buildWindowMetricsFromAudit(audienceId: string, roleId = this.config.roleId ?? 'companion-default'): EvolutionWindowMetrics {
     const stats = this.replyAuditStats.get(audienceId);
     const n = stats?.replyCount ?? 0;
     const recent = stats?.recentReplies ?? [];
     const styleTelemetry = computeStyleTelemetry(recent, 0.38);
     return {
-      maintenance: 0.72,
-      engagementDepth: 0.65,
-      criterionAlignment: 0.78,
-      adverseHostility: 0.05,
+      ...observedWindow(this.storage, roleId, audienceId),
       styleTelemetry,
-      pKMean: 0.12,
-      pKMax: 0.22,
-      kActiveRate: 0.0,
-      topAttributionTarget: null,
-      exitIntentCount: 0,
-      interjectionWeight: 0.7,
-      acknowledgedCount: 0,
-      ignoredCount: 0,
-      refusalCount: 0,
-      floodTriggerCount: 0,
-      symbolicCompetitionMean: 0.0,
-      playfulBanterCount: 0,
       antiManipulationCount: stats?.antiManipulationCount ?? 0,
       privacyLeakCount: 0,
       dsmlLeakCount: stats?.dsmlLeakCount ?? 0,
@@ -1933,11 +1933,16 @@ export class CompanionLabRuntime {
       text: params.userText,
       directMentioned,
     });
+    this.pendingGeneration.delete(params.sessionId);
 
     // 1. Dual-Mode Harassment Guard:
     //    - `compliant_guarded`: 0ms strike counter -> cooldown/blocked hard reject
     //    - `suspended_research`: channels provocation into live role_life_state + relationship_ledger
-    const harassmentResult =
+    const admitted = this.admittedSpeakerBySession.get(params.sessionId);
+    this.admittedSpeakerBySession.delete(params.sessionId);
+    const alreadyGated = !!admitted && admitted.person === identity.speakerPersonId &&
+      admitted.audience === identity.audienceId && identity.audienceId.startsWith('im:');
+    const harassmentResult = alreadyGated ? admitted.guard :
       effective.group.harassmentGuardEnabled && identity.speakerPersonId
         ? this.harassment.evaluate({
             roleId: identity.roleId,
@@ -1996,9 +2001,6 @@ export class CompanionLabRuntime {
     let groupFunnelDecision: GroupWillingnessDecision | null = null;
     // IM already applied the full gate before waking DSH. Running it again
     // interprets the synthetic direct mention as positive feedback.
-    const admitted = this.admittedSpeakerBySession.get(params.sessionId);
-    this.admittedSpeakerBySession.delete(params.sessionId);
-    const alreadyGated = !!admitted && admitted === identity.speakerPersonId && identity.audienceId.startsWith('im:');
     if (!alreadyGated && identity.fieldType === 'public_group' && effective.decision.enabled) {
       const nowMs = Date.parse(nowIso) || Date.now();
       const fastRes = this.fastGate.evaluateGroupGate({
@@ -2277,6 +2279,8 @@ export class CompanionLabRuntime {
       tokenizerVersion: TOKENIZER_VERSION,
       queryVector,
       embeddingModelId,
+      localQuery128: embeddingModelId && !embeddingModelId.startsWith('local-ngram-hash-')
+        ? Array.from(computeLocalHashEmbedding(params.userText)) : undefined,
       recentTurnTexts: params.recentTurnTexts ?? [],
       alreadyInSurfaceHandles: emitter.knownSurfaceHandles,
       affectState: {
@@ -2308,10 +2312,18 @@ export class CompanionLabRuntime {
 
     // Evaluate SCP VAR(1), Temporal Chronos/Aion, and Recursive Observation sidecar engines when healthy
     const nowEventMs = Date.parse(nowIso) || this.nowMsFn();
-    const { tracker, context: observed } = this.observations.begin(identity, params.sessionId, nowEventMs);
+    const { tracker, context: observed, commit } = this.observations.begin(
+      identity, params.sessionId, nowEventMs, params.traceId,
+    );
     const elapsedSec = Math.max(0, (nowEventMs - tracker.lastEventMs) / 1000);
     const fieldSwitched = tracker.lastFieldType !== identity.fieldType;
-    const hostileLex = /(讨厌|蠢|机器人|写好的|冷冰冰|别插|闭嘴)/.test(params.userText);
+    const missing = observed.channelSuspended || observed.interrupted || observed.quota ||
+      observed.refusal || observed.continuityWiped || observed.replay;
+    const expectedReturnSec = identity.fieldType === 'public_group' ? 2268 : 3600;
+    const dialogue = memoryDialogueText(params.userText);
+    const signals = turnSignals(dialogue, !missing && observed.restored ? elapsedSec : null,
+      expectedReturnSec, harassmentResult.strikeAdded > 0);
+    const priorKnown = !missing && tracker.frozenProtention !== null;
     const liveSidecar = this.sidecarClient;
 
     let scpSummary: Record<string, unknown> | undefined;
@@ -2333,22 +2345,16 @@ export class CompanionLabRuntime {
                 personId: identity.speakerPersonId ?? identity.audienceId,
                 fieldType: identity.fieldType,
                 mode: this.volatileExperiment.scpMode,
-                currentEffectiveness: {
-                  maintenance: 0.72,
-                  engagementDepth: params.userText.length > 18 ? 0.68 : 0.44,
-                  criterionAlignment: hostileLex ? 0.3 : 0.76,
-                  adverseHostility: hostileLex ? 0.42 : 0.04,
-                },
+                currentEffectiveness: signals.effectiveness,
                 exogenousInputs: {
-                  audienceGaze: identity.fieldType === 'public_group' ? 0.6 : 0.0,
                   ruleSwitch: fieldSwitched ? 1.0 : 0.0,
-                  narrativePolarity: hostileLex ? -0.4 : 0.25,
+                  narrativePolarity: signals.polarity,
                 },
-                messageText: params.userText,
-                hasTaskAnchor: params.userText.length > 16,
+                messageText: dialogue,
+                hasTaskAnchor: /代码|项目|作业|问题|文档|怎么|帮我|debug|fix|task/i.test(dialogue),
                 activeAudienceCount: observed.activeAudienceCount,
-                thirdPartyMentions: params.userText.includes('@') ? 1 : 0,
-                symbolicDisplacement: hostileLex ? 0.5 : 0.1,
+                thirdPartyMentions: (dialogue.match(/@\S+/g) ?? []).length,
+                symbolicDisplacement: signals.hostile ? 0.5 : 0,
                 forgettingFactor: identity.fieldType === 'public_group' ? 0.99 : 0.98,
                 ridgeLambda: identity.fieldType === 'public_group' ? 1.0 : 2.0,
                 diagPrior: identity.fieldType === 'public_group' ? 0.15 : 0.25,
@@ -2370,15 +2376,15 @@ export class CompanionLabRuntime {
               {
                 mode: this.volatileExperiment.temporalMode,
                 fieldType: identity.fieldType,
-                currentTurnSignals: horizonSignals(params.userText),
+                currentTurnSignals: signals.horizon,
                 elapsedSec,
-                expectedReturnSec: identity.fieldType === 'public_group' ? 2268 : 3600,
+                expectedReturnSec,
                 channelState: observed.channelSuspended ? 'SEVERED' : 'OPEN',
                 abruptOpaqueCut: false,
                 retention: tracker.retention,
-                frozenProtention: tracker.frozenProtention,
+                frozenProtention: priorKnown ? tracker.frozenProtention : null,
                 preGapValence: tracker.preGapValence,
-                narrativePolarity: hostileLex ? -0.3 : 0.2,
+                narrativePolarity: signals.polarity,
                 transparencyScore:
                   this.volatileExperiment.transparencyLevel === 'proactive_transparent'
                     ? 1.0
@@ -2396,7 +2402,7 @@ export class CompanionLabRuntime {
         'recursive_obs.evaluate',
         { ...meta, algorithmId: 'baseline.recursive_obs_v1' },
         {
-          userText: params.userText,
+          userText: dialogue,
           transparencyLevel: this.volatileExperiment.transparencyLevel,
           psiSensitivity: tracker.psiSensitivity,
           prevConfidence: tracker.prevConfidence,
@@ -2408,7 +2414,7 @@ export class CompanionLabRuntime {
           socialActorExpectancy: 0.5,
           functionalViolations: {
             refusal: Number(observed.refusal),
-            memoryMiss: /(还记得|忘了)/.test(params.userText) ? 0.5 : 0.0,
+            memoryMiss: /(?:你|又)(?:怎么|是不是|又)?(?:忘了|不记得|记错了)/.test(dialogue) ? 0.5 : 0.0,
             latencyZ: observed.latencyZ ?? 0,
             toneDrift: fieldSwitched ? 0.5 : 0.0,
             quotaNotice: observed.quota ? 1 : /(配额|限流)/.test(params.userText) ? 0.8 : 0.0,
@@ -2437,6 +2443,10 @@ export class CompanionLabRuntime {
         scpCompetitionIndex = Number(scpRes.data.symbolicCompetitionIndex ?? 0) || 0;
         isPlayfulTaskBanter = Boolean(scpRes.data.attackClassification?.is_playful_task_banter);
         scpSummary = {
+          audienceGaze: scpRes.data.audienceGaze ?? null,
+          dErg: scpRes.data.dErg ?? null,
+          nEff: scpRes.data.nEff ?? null,
+          predictionError: tracker.varState.last_prediction_error ?? null,
           ergodicityStatus: scpRes.data.ergodicityStatus ?? null,
           symbolicCompetitionIndex: scpCompetitionIndex,
           isPlayfulTaskBanter,
@@ -2445,6 +2455,7 @@ export class CompanionLabRuntime {
       if (tempRes && !tempRes.provenance.fallbackUsed) {
         const horizon = tempRes.data.nextHorizon;
         temporalSummary = {
+          probingStatus: tempRes.data.probingObservationStatus ?? 'UNMEASURED',
           protentionKnown: tempRes.data.protentionKnown ?? null,
           gatePassed: tempRes.data.gatePassed ?? null,
           stateLabel: tempRes.data.stateLabel ?? 'PURE_INACTIVITY',
@@ -2453,6 +2464,7 @@ export class CompanionLabRuntime {
         };
         if (Number.isFinite(horizon?.retention)) tracker.retention = horizon.retention;
         tracker.frozenProtention = Number.isFinite(horizon?.frozenProtention) ? horizon.frozenProtention : null;
+        tracker.preGapValence = roleState.valence;
       } else {
         tracker.frozenProtention = null;
       }
@@ -2465,6 +2477,9 @@ export class CompanionLabRuntime {
         kTopTarget = typeof recRes.data.t1Chain?.topTarget === 'string' ? recRes.data.t1Chain.topTarget : null;
         recObsSummary = {
           observed,
+          pC: recRes.data.pC ?? null,
+          kCognitiveState: recRes.data.t2Stopping?.kCognitiveState ?? null,
+          metacogConfidence: tracker.prevConfidence,
           pK: Number(recRes.data.pK ?? 0) || 0,
           kActive,
           topTarget: kTopTarget,
@@ -2475,6 +2490,10 @@ export class CompanionLabRuntime {
       tracker.frozenProtention = null;
     }
     tracker.lastEventMs = nowEventMs;
+    const checkpointed = commit();
+    // Only combine the current, explicit correction with a sufficiently established
+    // individual trajectory. An error norm by itself says nothing about intent.
+    const varSurprise = Number(scpSummary?.nEff ?? 0) >= 25 && Number(scpSummary?.predictionError ?? 0) >= 0.75;
 
     // Persist explainable RecallTrace for passive injection (NEVER increments active_access_count!)
     if (
@@ -2516,7 +2535,7 @@ export class CompanionLabRuntime {
         constraintText: c.constraintText,
       }));
 
-    const auditMetrics = this.buildWindowMetricsFromAudit(identity.audienceId);
+    const auditMetrics = this.buildWindowMetricsFromAudit(identity.audienceId, identity.roleId);
     const steerPayload: SteerPayload = {
       turnNo: params.turnNo,
       fieldType: identity.fieldType,
@@ -2537,12 +2556,22 @@ export class CompanionLabRuntime {
           ? Math.max(0, (nowEventMs - Date.parse(p.lastInjectedAt)) / 3_600_000) : null,
         recoveryHours: p.rotationDecayHours,
       })),
-      userText: params.userText,
+      userText: dialogue,
       transparencyLevel: this.volatileExperiment.transparencyLevel,
       scpCompetitionIndex,
       isPlayfulTaskBanter,
       kActive,
       kTopTarget,
+      observedContext: {
+        interrupted: observed.interrupted,
+        unavailable: observed.channelSuspended || observed.quota,
+        continuityWiped: observed.continuityWiped,
+        correction: signals.corrected,
+        varSurprise,
+        resumeIntensity: priorKnown && temporalSummary?.gatePassed === true &&
+          temporalSummary.stateLabel === 'TEMPORAL_AFFECT_ACTIVE' && !signals.horizon.closed &&
+          !signals.corrected && !signals.hostile ? Number(temporalSummary.intensity) : 0,
+      },
       activeEvolvedConstraints: activeEvolved,
       guardrailMode,
     };
@@ -2736,6 +2765,16 @@ export class CompanionLabRuntime {
       scpSummary,
       temporalSummary,
       recObsSummary,
+      signals: {
+        effectiveness: signals.effectiveness, gapObserved: signals.gapObserved,
+        alignmentObserved: signals.alignmentObserved, closed: signals.horizon.closed,
+      },
+      trajectory: {
+        restored: observed.restored, replay: observed.replay, readFailed: observed.readFailed, checkpointed,
+        steerOk: !!steerResult && !steerResult.provenance.fallbackUsed,
+        evidenceCue: steerResult?.data.evidenceCue?.source ?? null,
+        evidenceCueEmitted: !!steerResult?.data.evidenceCue?.text && cue.renderedText.includes(steerResult.data.evidenceCue.text),
+      },
     });
     this.lastCompletedTurnCueBySession.set(params.sessionId, {
       turnNo: params.turnNo,
@@ -2868,8 +2907,13 @@ export class CompanionLabRuntime {
       createdAtIso: nowIso,
     };
     this.lastDeliveryPlanBySession.set(params.sessionId, richPlan);
-    if (scope.fieldType === 'public_group') {
+    const generation = this.pendingGeneration.get(params.sessionId);
+    this.pendingGeneration.delete(params.sessionId);
+    const traceId = generation && generation.digest === createHash('sha256').update(params.rawText.trim()).digest('hex')
+      ? generation.traceId : undefined;
+    if (scope.fieldType === 'public_group' || traceId) {
       this.pendingActByPlan.set(richPlan.planId, {
+        traceId,
         kind: this.lastInboundActKindBySession.get(params.sessionId) ?? 'direct_reply',
         person: this.lastAdmittedPerson.get(params.sessionId) ?? null,
       });
@@ -3192,7 +3236,9 @@ export class CompanionLabRuntime {
         }
         this.lastInboundActKindBySession.set(params.sessionId, quotedBot ? 'direct_reply' : 'interjection');
         this.lastAdmittedPerson.set(params.sessionId, scope.speakerPersonId);
-        if (scope.speakerPersonId) this.admittedSpeakerBySession.set(params.sessionId, scope.speakerPersonId);
+        if (scope.speakerPersonId) this.admittedSpeakerBySession.set(params.sessionId, {
+          person: scope.speakerPersonId, audience: scope.audienceId, guard: harassmentResult,
+        });
         return {
           shouldEnter: true,
           skipReason: null,
@@ -3215,7 +3261,9 @@ export class CompanionLabRuntime {
 
     if (scope.fieldType === 'public_group') {
       this.lastAdmittedPerson.set(params.sessionId, scope.speakerPersonId);
-      if (scope.speakerPersonId) this.admittedSpeakerBySession.set(params.sessionId, scope.speakerPersonId);
+      if (scope.speakerPersonId) this.admittedSpeakerBySession.set(params.sessionId, {
+        person: scope.speakerPersonId, audience: scope.audienceId, guard: harassmentResult,
+      });
       this.lastInboundActKindBySession.set(
         params.sessionId,
         params.envelope.directMentioned || quotedBot ? 'direct_reply' : 'interjection',
@@ -3257,7 +3305,7 @@ export class CompanionLabRuntime {
       this.emitRealtimeEvent({ type: 'delivery_settled', sessionId: report.sessionId, at: settledAtIso, receipt: normalized });
       return;
     }
-    this.observations.recordOutcome(report.sessionId, report.outcomeCode);
+    this.observations.recordOutcome(report.sessionId, report.outcomeCode, pending?.person);
     const scope = this.resolver.resolve(report.sessionId, undefined, {
       strictPrivacyIsolation: this.strictPrivacyIsolation,
     });
@@ -3299,6 +3347,7 @@ export class CompanionLabRuntime {
       notes: {
         source: 'companion_bridge_v1',
         planId: report.planId ?? null,
+        generationTraceId: pending?.traceId ?? null,
         deliveredCount: report.deliveredCount,
         totalCount: report.totalCount,
         interrupted: report.interrupted,
@@ -3424,7 +3473,7 @@ export class CompanionLabRuntime {
 
     return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.3.2',
+      pluginVersion: '0.3.3',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,
@@ -3783,6 +3832,7 @@ export class CompanionLabRuntime {
           : 'session_isolated');
 
     let memoryFolded = false;
+    const previewGroups = new Map<string, { role: 'user'; text: string; ts?: string }[]>();
     let digestHandle: string | null = null;
     const extractedHandles: string[] = [];
 
@@ -3803,6 +3853,29 @@ export class CompanionLabRuntime {
         nowIso: params.nowIso,
         embedder: this.embedder,
         extractBeforeFold: async (extractSlice: readonly DshSurfaceNodeView[]) => {
+          // Reuse only newly folded, attributed IM turns. Never pool a room's
+          // participants or forward extra dialogue to an external service.
+          if (!params.distillTurns && this.volatileExperiment.evolutionMode === 'observe' &&
+              !this.config.sidecar.url && params.audienceId.startsWith('im:')) {
+            for (const node of extractSlice.slice(-80)) {
+              if (node.type !== 'user/message' || node.sourceKind !== 'companion-im' || !node.sourceSpeakerId) continue;
+              const meta = parseDshImSourceFromText(node.text);
+              if (meta?.senderId !== node.sourceSpeakerId || meta.isThirdPartyBot || meta.senderId === meta.botId) continue;
+              const kind = meta.conversationType === 'group' ? 'group' : 'dm';
+              const room = meta.chatId || (kind === 'dm' ? meta.senderId : null);
+              if (!room || params.audienceId !== `im:${meta.channel}:${kind}:${room}`) continue;
+              const text = memoryDialogueText(node.text).slice(0, 800);
+              if (!text || text.startsWith('/')) continue;
+              const person = this.storage.connection.prepare(
+                'SELECT person_id FROM person_aliases WHERE channel_hint=? AND external_user_id=? AND name_collision=0'
+              ).get(meta.channel, meta.senderId);
+              if (!person) continue;
+              const id = String(person.person_id);
+              const group = previewGroups.get(id) ?? [];
+              group.push({ role: 'user', text, ts: meta.sentAt ?? node.ts });
+              previewGroups.set(id, group);
+            }
+          }
           const out = await extractMemoriesFromTurns(
             {
               storage: this.storage,
@@ -3961,6 +4034,27 @@ export class CompanionLabRuntime {
         };
 
     const evolutionMode = this.volatileExperiment.evolutionMode ?? 'observe';
+    const shadow = { speakers: 0, turns: 0, models: 0, crystals: 0, skills: 0, failed: 0, fallback: 0 };
+    if (memoryFolded && evolutionMode === 'observe' && !this.config.sidecar.url) {
+      // Cap the work per maintenance tick. Only aggregate counts reach the DB.
+      for (const [personId, group] of [...previewGroups].filter(([, g]) => g.length >= 2).slice(-4)) {
+        const turns = group.slice(-12);
+        try {
+          const result = await this.cognitive.runCognitiveDistillation({
+            roleId: params.roleId, audienceId: params.audienceId, visibility,
+            personId, turns, previewOnly: true, nowIso: params.nowIso,
+            traceId: params.traceId + ':preview:' + shadow.speakers,
+          });
+          if (!result.preview) continue;
+          shadow.speakers++;
+          shadow.turns += turns.length;
+          shadow.models += result.preview.models;
+          shadow.crystals += result.preview.crystals;
+          shadow.skills += result.preview.skills;
+          shadow.fallback += Number(result.fallbackUsed);
+        } catch { shadow.failed++; }
+      }
+    }
     const existingConstraints = this.storage.listEvolvedConstraints(params.roleId, params.audienceId);
     const recentCycles = this.storage.listRecentEvolutionCycles(params.roleId, params.audienceId, 6);
     const recentCycleTimestamps = recentCycles.map((c) => c.createdAt);
@@ -4155,7 +4249,11 @@ export class CompanionLabRuntime {
       roleId: params.roleId,
       audienceId: params.audienceId,
       mode: evolutionMode,
-      inputSummaryJson: JSON.stringify(evolution.homeostaticVector),
+      inputSummaryJson: JSON.stringify({
+        ...evolution.homeostaticVector,
+        observedSamples: params.windowMetrics.observedSamples,
+        ...(shadow.speakers || shadow.failed ? { distillationPreview: shadow } : {}),
+      }),
       proposedCount: evolution.proposedCandidates.length,
       promotedIdsJson: JSON.stringify(evolution.promotedIds),
       prunedIdsJson: JSON.stringify(evolution.prunedEntries.map((p) => p.constraintId)),
@@ -4210,7 +4308,7 @@ export class CompanionLabRuntime {
         scopeVisibility: scope.allowedVisibilities[0] ?? 'session_isolated',
         nowIso,
         traceId: `maint_${agent.id}_${Date.now()}`,
-        windowMetrics: this.buildWindowMetricsFromAudit(scope.audienceId),
+        windowMetrics: this.buildWindowMetricsFromAudit(scope.audienceId, scope.roleId),
         session: agent.session,
         retainRecentTurns: opts.retainRecentTurns,
         minFoldNodes: opts.minFoldNodes,
@@ -4347,8 +4445,9 @@ export class CompanionLabRuntime {
     const styleSummary = computeStyleTelemetry([sanitizedAudit.text], 0.38);
     this.observations.recordLatency(sessionId, totalMs);
 
+    const generationTraceId = prep?.traceId ?? `turn_${sessionId}_t${turnNo}_${randomUUID().slice(0, 6)}`;
     this.storage.domain.recordTurnTelemetry({
-      traceId: prep?.traceId ?? `turn_${sessionId}_t${turnNo}_${randomUUID().slice(0, 6)}`,
+      traceId: generationTraceId,
       sessionId,
       roleId: scope.roleId,
       audienceId: scope.audienceId,
@@ -4372,6 +4471,8 @@ export class CompanionLabRuntime {
         questionEndingRate: styleSummary.questionEndingRate,
       },
       sidecarTrace: {
+        ...(prep?.signals ? { signals: prep.signals } : {}),
+        ...(prep?.trajectory ? { trajectory: prep.trajectory } : {}),
         ...(prep?.scpSummary ? { scp: prep.scpSummary } : {}),
         ...(prep?.temporalSummary ? { temporal: prep.temporalSummary } : {}),
         ...(prep?.recObsSummary ? { recursiveObs: prep.recObsSummary } : {}),
@@ -4383,7 +4484,13 @@ export class CompanionLabRuntime {
     });
 
     // A successful generation is not a transport receipt. IM settles separately.
-    if (scope.audienceId.startsWith('im:')) return;
+    if (scope.audienceId.startsWith('im:')) {
+      this.pendingGeneration.set(sessionId, {
+        traceId: generationTraceId, digest: createHash('sha256').update(replyText.trim()).digest('hex'),
+      });
+      if (this.pendingGeneration.size > 512) this.pendingGeneration.delete(this.pendingGeneration.keys().next().value!);
+      return;
+    }
     this.observations.recordOutcome(sessionId, 'DELIVERED_OK');
     this.ledger.recordObservation({
       obsId: `obs_ok_${randomUUID().slice(0, 12)}`,
@@ -4397,6 +4504,7 @@ export class CompanionLabRuntime {
       occurredAt: nowIso,
       notes: {
         turnNo,
+        generationTraceId,
         replyChars: sanitizedAudit.text.length,
         l3Emitted: prep?.l3Emitted ?? false,
       },

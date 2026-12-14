@@ -82,6 +82,7 @@ export interface RetrievePayload {
   readonly tokenizerVersion: string;
   readonly queryVector?: readonly number[] | null;
   readonly embeddingModelId?: string | null;
+  readonly localQuery128?: readonly number[];
   readonly recentTurnTexts: readonly string[];
   readonly alreadyInSurfaceHandles: readonly string[];
   readonly affectState: {
@@ -248,6 +249,15 @@ export interface SteerPayload {
   readonly isPlayfulTaskBanter: boolean;
   readonly kActive: boolean;
   readonly kTopTarget: string | null;
+  /** Explicitly observed context only. The controller never infers a gap from wall time alone. */
+  readonly observedContext?: {
+    readonly interrupted: boolean;
+    readonly unavailable: boolean;
+    readonly continuityWiped: boolean;
+    readonly correction: boolean;
+    readonly varSurprise: boolean;
+    readonly resumeIntensity: number;
+  };
   readonly activeEvolvedConstraints?: readonly {
     readonly constraintId: string;
     readonly targetLayer: 'L1' | 'L3';
@@ -257,6 +267,7 @@ export interface SteerPayload {
 }
 
 export interface SteerResponse {
+  readonly evidenceCue?: { readonly source: string; readonly text: string } | null;
   readonly emitCue: boolean;
   readonly skipReason: string | null;
   readonly cueDirectives: readonly string[];
@@ -267,6 +278,7 @@ export interface SteerResponse {
 }
 
 export interface EvolutionWindowMetrics {
+  readonly observedSamples?: { readonly turns: number; readonly scp: number; readonly recursive: number };
   readonly maintenance: number;
   readonly engagementDepth: number;
   readonly criterionAlignment: number;

@@ -119,7 +119,7 @@ dsh-companion-lab/
 │   │   ├── empirical-priors.ts       #   public_group 实证先验 vs private_dm 结构默认值（物理隔离）
 │   │   └── api.ts                    #   前后端共享的 REST API 响应类型
 │   ├── storage/src/                  # 单写者 SQLite Schema v6 存储层
-│   │   ├── schema.ts                 #   SCHEMA_VERSION = 6 DDL（全部表、索引、FTS5、P6 视图）
+│   │   ├── schema.ts                 #   SCHEMA_VERSION = 7 DDL（全部表、索引、FTS5、P6 视图）
 │   │   ├── db.ts                     #   CompanionStorage（WAL、嵌套 SAVEPOINT、v5->v6 在线迁移）
 │   │   ├── tokenizer.ts              #   单源中英双语分词器 (ts-cjk-bigram-stem-v1) 与 FTS5 表达式构造
 │   │   ├── living-memory-store.ts    #   LivingMemoryStore（6 类 atom TTL、三阶段清理、漏跑日衰减、归档、RecallTrace）

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import math
 import re
 import sqlite3
 import time
@@ -411,6 +412,7 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
         fts_rank: dict[str, int] = {}
         fts_raw_map: dict[str, float] = {}
         vec_scores: dict[str, float] = {}
+        local_matches: set[str] = set()
         vec_rank: dict[str, int] = {}
         vec_cache: dict[str, np.ndarray] = {}
 
@@ -466,13 +468,28 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
             if q_norm > 1e-8:
                 vec_params: list[Any] = [*scope_params, *extra_params]
                 model_clause = ""
+                local_query = payload.get("localQuery128")
+                local_qv = None
+                local_norm = 0.0
                 if embedding_model_id:
                     model_clause = "AND vc.model_id = ?"
                     vec_params.append(str(embedding_model_id))
+                    # A local-only row can still participate while the primary index
+                    # is incomplete. A primary match always wins, even if negative.
+                    if (not str(embedding_model_id).startswith("local-ngram-hash-")
+                            and isinstance(local_query, list) and len(local_query) == 128):
+                        local_qv = np.asarray(local_query, dtype=np.float32)
+                        local_norm = float(np.linalg.norm(local_qv))
+                        if local_qv.shape == (128,) and math.isfinite(local_norm) and local_norm > 1e-8:
+                            model_clause = """AND (vc.model_id = ? OR
+                              (vc.model_id = 'local-ngram-hash-128' AND NOT EXISTS (
+                                SELECT 1 FROM memories_vec_chunks primary_vec
+                                WHERE primary_vec.mem_id = vc.mem_id AND primary_vec.model_id = ?)))"""
+                            vec_params.append(str(embedding_model_id))
 
                 vrows = conn.execute(
                     f"""
-                    SELECT vc.mem_id, vc.embedding, m.audience_id,
+                    SELECT vc.mem_id, vc.model_id, vc.embedding, m.audience_id,
                            m.epistemic_kind, m.first_person_cue,
                            m.valence, m.arousal, m.importance, m.relevancy,
                            COALESCE(ro.handle, 'mem/' || m.mem_id) AS recall_handle
@@ -498,18 +515,27 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
                     mid = str(vr["mem_id"])
                     if mid in exclude_ids:
                         continue
+                    local = bool(embedding_model_id and vr["model_id"] != embedding_model_id)
+                    query, norm = (local_qv, local_norm) if local else (qv, q_norm)
+                    if query is None or not vr["embedding"] or len(vr["embedding"]) != query.nbytes:
+                        continue
                     dv = np.frombuffer(vr["embedding"], dtype=np.float32)
-                    if dv.shape != qv.shape:
+                    if dv.shape != query.shape:
                         continue
                     d_norm = float(np.linalg.norm(dv))
                     if d_norm <= 1e-8:
                         continue
-                    cos = float(np.dot(qv, dv) / (q_norm * d_norm))
-                    if cos <= 0.0:
+                    cos = float(np.dot(query, dv) / (norm * d_norm))
+                    if not math.isfinite(cos) or cos <= 0.0:
                         continue
                     if cos > vec_scores.get(mid, 0.0):
                         vec_scores[mid] = cos
-                        vec_cache[mid] = dv
+                        if local:
+                            # MMR falls back to token overlap for these rows, including
+                            # when the remote model also happens to have 128 dimensions.
+                            local_matches.add(mid)
+                        else:
+                            vec_cache[mid] = dv
                         vec_meta[mid] = {
                             "mem_id": mid,
                             "audience_id": str(vr["audience_id"]),
@@ -770,6 +796,7 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
                 "channelScores": {
                     "fts": round(fts_s, 6),
                     "vec": round(vec_s, 6),
+                    "localFallback": mid in local_matches,
                     "atom": round(atom_s, 6),
                     "ppr": round(ppr_raw, 6),
                     "docRoute": round(doc_sig, 6),

@@ -1,6 +1,11 @@
 import type { FieldType, ResolvedIdentity, VisibilityPolicy } from '../../protocol/src/index.ts';
 import type { CompanionStorage } from '../../storage/src/index.ts';
 
+/** The QQ bridge calls the platform qq, while IM transport tags use qq_official. */
+export function canonicalImChannel(channel: string): string {
+  return channel === 'qq_official' ? 'qq' : channel;
+}
+
 export interface EnvelopeSpeakerHint {
   readonly channelHint: string;
   readonly externalUserId: string;
@@ -41,7 +46,7 @@ export function parseDshImSourceFromText(text: string): DshImSourceMetadata | nu
             : parsed.chatId && parsed.senderId && String(parsed.chatId) !== String(parsed.senderId)
               ? 'group'
               : 'direct';
-      const channel = String(parsed.channel ?? parsed.platform ?? 'im').trim().toLowerCase() || 'im';
+      const channel = canonicalImChannel(String(parsed.channel ?? parsed.platform ?? 'im').trim().toLowerCase() || 'im');
       const senderId = String(parsed.senderId ?? parsed.userId ?? '').trim();
       const senderName = typeof parsed.senderName === 'string' && parsed.senderName.trim()
         ? parsed.senderName.trim()
@@ -197,7 +202,7 @@ export class IdentityBindingResolver {
 
   private extractSpeaker(hint: EnvelopeSpeakerHint): { readonly channelHint: string; readonly externalUserId: string } {
     if (hint.externalUserId) {
-      return { channelHint: hint.channelHint, externalUserId: hint.externalUserId };
+      return { channelHint: canonicalImChannel(hint.channelHint), externalUserId: hint.externalUserId };
     }
     if (hint.messageText) {
       const imMeta = parseDshImSourceFromText(hint.messageText);

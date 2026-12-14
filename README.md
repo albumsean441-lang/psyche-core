@@ -1,6 +1,6 @@
 # psyche-core (`dsh-companion-lab`)
 
-> **v0.3.2 · 开发者内部测试阶段（Developer Internal Beta）**
+> **v0.3.3 · 开发者内部测试阶段（Developer Internal Beta）**
 > **LivingMemory v2 × Living Cognitive Engine** for **DeepSeek Harness (DSH `0.1.0-rc.5 .. 0.2.x`)** — 面向核心开发者与科研合作者的渠道无关认知陪伴实验运行时，内置七状态递归自改进（RSI）状态机、三阶认知蒸馏管线、Super-Agent 跨窗连续性与 WebUI 观测/治理控制台。
 
 [![Stage: Developer Internal Beta](https://img.shields.io/badge/Stage-Developer%20Internal%20Beta-D97706.svg)](#当前状态开发者内部测试阶段)
@@ -11,6 +11,13 @@
 ---
 
 ## 当前状态：开发者内部测试阶段
+
+### 0.3.3 交互轨迹与运行证据
+
+- SQLite v7 新增 `interaction_trajectories`。仅按角色、受众、已识别的发言人和场域保存数值状态、有限状态标记与会话及轮次的摘要哈希。保留未知预期和明确结束的区别，不从旧表推断群归属。旧 QQ 身份记录保留，后续官方 QQ 事件统一按 `qq` 解析。
+- 回复前用上一轮的时间预期、明确续聊用语、真实投递中断及纠正线索生成短提示。SCP 的连续性、长度和明确反馈是代理指标。没有个体间基线时仍不计算遍历性差异。详见「上下文预算与可定年治理」的「算法运行与提示注入」。
+- 演化读取最近 20 轮有输出的记录和对应群的反馈账本。使用本机辅助进程及 `observe` 时，折叠会话可按发言人试算蒸馏，仅记录汇总数量。不会自动发布个人模型、写入或执行技能，也不启动 RSI 自动优化。
+- 远程向量缺失时，召回可同时使用本地 128 维索引。每条记忆优先使用配置的主模型，两个模型的向量分开比较。空闲维护仍按已有配置补算远程索引。
 
 ### 0.3.2 记忆冲突裁决
 
@@ -88,7 +95,7 @@ export DSH_HOME="$(mktemp -d /tmp/dsh-psyche-beta.XXXXXX)"
 npm --prefix apps/webui ci
 npm run build
 npm pack
-dsh plugin --profile web add ./dsh-companion-lab-0.3.2.tgz
+dsh plugin --profile web add ./dsh-companion-lab-0.3.3.tgz
 
 # 或直接从 GitHub main 分支安装最新内测代码：
 # dsh plugin --profile web add github:albumsean441-lang/psyche-core

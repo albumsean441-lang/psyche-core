@@ -321,10 +321,7 @@ export class CompanionConsoleClient {
       ]);
 
       const observations = obsRes?.observations ?? [];
-      const telemetryByAudTurn = new Map<string, TurnTelemetryRecord>();
-      for (const t of data.telemetry) {
-        telemetryByAudTurn.set(`${t.audienceId}:${t.turnNo}`, t);
-      }
+      const telemetryByTrace = new Map(data.telemetry.map(t => [t.traceId, t]));
       const liveTurnMetrics: import('../types/protocol').TurnMetricRecord[] = observations.map((obs, idx) => {
         let notes: Record<string, unknown> = {};
         try {
@@ -332,8 +329,12 @@ export class CompanionConsoleClient {
         } catch {
           notes = {};
         }
-        const turnNo = Number(notes.turnNo ?? observations.length - idx) || 1;
-        const tel = telemetryByAudTurn.get(`${obs.audienceId}:${turnNo}`);
+        // The matrix numbers observations, not model calls. Never bind a skip to
+        // a different generation merely because their sequence numbers coincide.
+        const turnNo = observations.length - idx;
+        const linked = telemetryByTrace.get(String(notes.generationTraceId ?? ''));
+        const tel = linked && linked.sessionId === obs.sessionId && linked.audienceId === obs.audienceId &&
+          linked.roleId === obs.roleId ? linked : undefined;
         let telSidecar: Record<string, unknown> = {};
         if (tel?.sidecarTraceJson) {
           try {
@@ -343,6 +344,9 @@ export class CompanionConsoleClient {
           }
         }
         const scpRaw = (telSidecar.scp ?? {}) as Record<string, unknown>;
+        const signals = (telSidecar.signals ?? {}) as Record<string, unknown>;
+        const eff = (signals.effectiveness ?? {}) as Record<string, unknown>;
+        const measured = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : Number.NaN;
         const tempRaw = (telSidecar.temporal ?? {}) as Record<string, unknown>;
         const recRaw = (telSidecar.recursiveObs ?? {}) as Record<string, unknown>;
         const audKind = obs.audienceId.includes(':group:')
@@ -357,35 +361,35 @@ export class CompanionConsoleClient {
           audienceId: obs.audienceId,
           speakerId: obs.personId ?? obs.sessionId,
           userText: `[${obs.outcomeCode}]`,
-          botReply: obs.missingnessClass === 'OPEN_OBSERVED' ? 'DELIVERED' : null,
+          botReply: obs.outcomeCode === 'DELIVERED_OK' ? 'DELIVERED' : null,
           gateAllow: obs.outcomeCode !== 'VOLUNTARY_SILENCE_GROUP_SKIP',
           gateReason: String(notes.reason ?? obs.vetoLayer ?? 'none'),
           outcomeCode: obs.outcomeCode,
           missingnessClass: obs.missingnessClass,
           scp: {
-            maintenance: 0.72,
-            engagementDepth: 0.65,
-            criterionAlignment: 0.78,
-            adverseHostility: 0.04,
-            audienceGaze: audKind === 'public_group' ? 0.6 : 0,
-            symbolicCompetitionIndex: Number(scpRaw.symbolicCompetitionIndex ?? 0) || 0,
+            maintenance: measured(signals.gapObserved ? eff.maintenance : null),
+            engagementDepth: measured(eff.engagementDepth),
+            criterionAlignment: measured(signals.alignmentObserved ? eff.criterionAlignment : null),
+            adverseHostility: measured(eff.adverseHostility),
+            audienceGaze: measured(scpRaw.audienceGaze),
+            symbolicCompetitionIndex: measured(scpRaw.symbolicCompetitionIndex),
             isPlayfulTaskBanter: Boolean(scpRaw.isPlayfulTaskBanter),
-            dErg: null,
-            ergodicityStatus: String(scpRaw.ergodicityStatus ?? 'LIVE'),
+            dErg: typeof scpRaw.dErg === 'number' ? scpRaw.dErg : null,
+            ergodicityStatus: String(scpRaw.ergodicityStatus ?? 'UNMEASURED'),
           },
           temporal: {
-            stateLabel: String(tempRaw.stateLabel ?? 'LIVE_SESSION'),
-            intensity: Number(tempRaw.intensity ?? 0) || 0,
-            valence: Number(tempRaw.valence ?? 0) || 0,
-            probingStatus: obs.missingnessClass === 'STRUCTURAL_MISSING' ? 'UNMEASURED' : 'MEASURED',
+            stateLabel: String(tempRaw.stateLabel ?? 'UNMEASURED'),
+            intensity: measured(tempRaw.intensity),
+            valence: measured(tempRaw.valence),
+            probingStatus: String(tempRaw.probingStatus ?? 'UNMEASURED'),
           },
           recursiveObs: {
-            pC: 0.2,
-            pK: Number(recRaw.pK ?? 0) || 0,
+            pC: measured(recRaw.pC),
+            pK: measured(recRaw.pK),
             kActive: Boolean(recRaw.kActive),
-            topTarget: String(recRaw.topTarget ?? 'agent_intent'),
-            kCognitiveState: Boolean(recRaw.kActive) ? 'K_ACTIVE' : 'OPEN',
-            metacogConfidence: 0.5,
+            topTarget: String(recRaw.topTarget ?? 'UNMEASURED'),
+            kCognitiveState: String(recRaw.kCognitiveState ?? 'UNMEASURED'),
+            metacogConfidence: measured(recRaw.metacogConfidence),
             antiManipulationTriggered: false,
           },
           strippedDsml: false,
@@ -488,7 +492,7 @@ export class CompanionConsoleClient {
           kind: 'live_dsh_runtime',
           outDir: data.health.defaultRoleId ?? 'companion-default',
           totalTurns: data.p6Summary.total,
-          deliveredReplies: Math.max(0, data.p6Summary.openObserved - voluntarySkipsCount),
+          deliveredReplies: observations.filter(o => o.outcomeCode === 'DELIVERED_OK').length,
           voluntarySkips: voluntarySkipsCount,
           structuralMissingCount: data.p6Summary.structuralMissing,
           openObservedTotal: data.p6Summary.openObserved,

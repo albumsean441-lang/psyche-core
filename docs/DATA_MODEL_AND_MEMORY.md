@@ -1,10 +1,10 @@
-# 数据模型（SQLite Schema v6）、LivingMemory v2 与 Super-Agent 持久化总线
+# 数据模型（SQLite Schema v7）、LivingMemory v2 与 Super-Agent 持久化总线
 
 > 对应核心源码：`packages/storage/src/*`、`packages/memory/src/*`、`packages/core/src/superagent-bus.ts`、`packages/core/src/ticket-worker.ts`、`packages/core/src/multi-role-config.ts`、`python/companion_lab/engines/{retrieval,consolidation,sna}.py`
 
 ---
 
-## 1. 单写者 SQLite Schema v6 全量数据字典
+## 1. 单写者 SQLite Schema v7 全量数据字典
 
 ### 1.1 事务与并发约束
 
@@ -50,7 +50,8 @@ erDiagram
 
 | 表名 | 主键 / 唯一约束 | 核心字段与职责 |
 | --- | --- | --- |
-| `schema_meta` | `PK(key)` | 记录 `schema_version = 6`、Tokenizer 版本、Embedding 指纹等元信息 |
+| `schema_meta` | `PK(key)` | 记录 `schema_version = 7`、Tokenizer 版本、Embedding 指纹等元信息 |
+| `interaction_trajectories` | `PK(role_id, audience_id, person_id, field_type)` | v7 的在线检查点，存储经过字段筛选的 VAR 数值、时间预期、递归观察状态及会话和轮次哈希。删除角色、受众或个人时级联清理。旧 SCP、Aion 和 K 表保留，不猜测历史数据所属的群。 |
 | `roles` | `PK(role_id)` | 角色注册表：`display_name`、`active_l0_rev`、`config_json` |
 | `persons` | `PK(person_id)`, `UNIQUE(privacy_hash)` | 人物实体主表（跨渠道同一用户的匿名哈希聚合） |
 | `person_aliases` | `PK(channel_hint, external_user_id)` | 外部平台 ID → `person_id` 映射，含 `name_collision` 同名冲突标记 |

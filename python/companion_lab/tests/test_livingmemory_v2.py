@@ -151,6 +151,38 @@ class TestLivingMemoryV2Python(unittest.TestCase):
         self.assertEqual(temp_intent, "temporal")
         self.assertGreater(temp_graph, 0.4)
 
+    def test_local_only_vector_uses_its_own_space_and_never_overrides_primary_or_acl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mixed.sqlite3"
+            conn = _create_v5_test_db(path)
+            local = np.eye(1, 128, 0, dtype=np.float32)[0]
+            remote = np.eye(1, 128, 1, dtype=np.float32)[0]
+            for mid, audience in [("local", "a"), ("remote", "a"), ("both", "a"), ("foreign", "b")]:
+                conn.execute("""INSERT INTO memories(mem_id,role_id,audience_id,visibility,first_person_cue,status)
+                               VALUES (?,'r',?,'group_public',?,'active')""", (mid, audience, mid))
+                conn.execute("INSERT INTO recall_objects VALUES (?,'memory','r',?,'group_public',?,'memories',?,'2026-12-01')",
+                             ("mem/" + mid, audience, mid, mid))
+                if mid != "remote":
+                    conn.execute("INSERT INTO memories_vec_chunks VALUES (?,0,'','local-ngram-hash-128',128,?,'')",
+                                 (mid, local.tobytes()))
+                if mid in ("remote", "both"):
+                    vec = remote if mid == "remote" else -remote
+                    conn.execute("INSERT INTO memories_vec_chunks VALUES (?,0,'','remote-128',128,?,'')", (mid, vec.tobytes()))
+            conn.commit()
+            conn.close()
+            payload = {
+                "scope": {"roleId": "r", "audienceId": "a", "allowedVisibilities": ["group_public"]},
+                "embeddingModelId": "remote-128", "queryVector": remote.tolist(),
+                "tokenizerVersion": EXPECTED_TOKENIZER_VERSION, "dbPath": str(path),
+                "queryText": "vector lookup", "localQuery128": local.tolist(),
+            }
+            cards = retrieve_memories(payload)["cards"]
+            self.assertEqual({c["handle"]: c["channelScores"]["localFallback"] for c in cards},
+                             {"mem/local": True, "mem/remote": False})
+            for bad in [None, [1], [0.0] * 128]:
+                got = retrieve_memories({**payload, "localQuery128": bad})
+                self.assertEqual([c["handle"] for c in got["cards"]], ["mem/remote"])
+
     def test_expired_atom_filtering_and_mmr_diversity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "v2.sqlite3"

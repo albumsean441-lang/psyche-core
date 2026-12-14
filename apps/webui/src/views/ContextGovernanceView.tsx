@@ -33,6 +33,54 @@ const BUCKET_META: readonly SegmentMeta[] = [
   { key: 'toolResult', group: 'CONVERSATION', label: 'Conversation · Tool Results', shortLabel: 'TOOL RES', color: '#DCDCD8' },
 ];
 
+function RuntimeEvidence({ dataset }: Props) {
+  const turns = dataset.telemetry.filter(row => (row.outputTokens ?? 0) > 0 && !row.workerTicketId)
+    .map(row => {
+      try { return JSON.parse(row.sidecarTraceJson) ?? {}; }
+      catch { return {}; }
+    });
+  const traces = turns.filter(t => t.trajectory);
+  const stages = [
+    ['SCP 个体轨迹', turns.filter(t => t.scp).length, '有效样本量 ≥ 25', turns.filter(t => t.scp?.nEff >= 25).length, 'scp_correction'],
+    ['Chronos / Aion', turns.filter(t => t.temporal).length, '时间门控通过', turns.filter(t => t.temporal?.gatePassed).length, 'temporal_resume'],
+    ['递归观察', turns.filter(t => t.recursiveObs).length, 'K 激活', turns.filter(t => t.recursiveObs?.kActive).length, 'recursive_'],
+  ] as const;
+  return (
+    <section className="swiss-panel" aria-label="算法运行证据">
+      <div className="panel-head">
+        <div>
+          <div className="section-index">SECTION 04 · RUNTIME EVIDENCE</div>
+          <h2 className="section-title">算法运行与提示注入</h2>
+        </div>
+        <span className="mono" style={{ fontSize: 12 }}>最近 {turns.length} 轮生成</span>
+      </div>
+      <div className="panel-body stack-md">
+        {turns.length === 0 ? <p>当前范围暂无生成记录。</p> : <>
+          <div className="grid-12 tight-hairline">
+            {stages.map(([label, count, condition, triggers, source]) => (
+              <div key={label} className="col-4 stack-sm" style={{ padding: 16 }}>
+                <strong>{label}</strong>
+                <div className="mono" style={{ fontSize: 24 }}>{count} <span style={{ fontSize: 12 }}>轮返回结果</span></div>
+                <div style={{ fontSize: 12 }}>{condition} · {source === 'scp_correction' &&
+                  !turns.some(t => typeof t.scp?.nEff === 'number') ? '—' : triggers}</div>
+                <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                  证据提示已注入 · {traces.length ? traces.filter(t => t.trajectory.evidenceCueEmitted &&
+                    String(t.trajectory.evidenceCue).startsWith(source)).length : '—'}
+                </div>
+              </div>
+            ))}
+          </div>
+          <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+            {traces.length ? <>有 {traces.length} 轮记录了提示来源，其中 {traces.filter(t => t.trajectory.restored).length} 轮恢复了个人轨迹。
+              {traces.some(t => t.trajectory.readFailed) && <strong>有轨迹读取失败，请检查存储。</strong>}</> : '当前窗口暂无提示来源记录。'}
+            注入只统计出现在本轮提示中的纠正、续聊或中断解释，无法证明模型采纳。早期版本未记录的项目显示为「—」。
+          </div>
+        </>}
+      </div>
+    </section>
+  );
+}
+
 function formatTime(iso: string): string {
   const m = /T(\d{2}:\d{2}:\d{2})/.exec(iso);
   return m ? m[1] : iso;
@@ -640,8 +688,8 @@ export function ContextGovernanceView({ dataset }: Props) {
                 </div>
 
                 <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
-                  Θ_t={selectedTurn.thetaHash.slice(0, 12)} · p_K={selectedTurn.recursiveObs.pK.toFixed(3)} ·
-                  κ_comp={selectedTurn.scp.symbolicCompetitionIndex.toFixed(4)} · REASONING=
+                  Θ_t={selectedTurn.thetaHash.slice(0, 12)} · p_K={Number.isFinite(selectedTurn.recursiveObs.pK) ? selectedTurn.recursiveObs.pK.toFixed(3) : '—'} ·
+                  κ_comp={Number.isFinite(selectedTurn.scp.symbolicCompetitionIndex) ? selectedTurn.scp.symbolicCompetitionIndex.toFixed(4) : '—'} · REASONING=
                   {selectedTurn.reasoningTokens} TOK
                 </div>
               </div>
@@ -649,6 +697,7 @@ export function ContextGovernanceView({ dataset }: Props) {
           </div>
         </div>
       </section>
+      {dataset.sourceKind === 'http-api' && <RuntimeEvidence dataset={dataset} />}
     </div>
   );
 }

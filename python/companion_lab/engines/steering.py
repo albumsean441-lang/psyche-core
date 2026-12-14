@@ -26,6 +26,27 @@ def _effective_weight(injections: int, hours_since_last: float | None, recovery_
     return (0.05 + 0.95 * recovery) * max(0.05, freq)
 
 
+def _evidence_cue(payload: dict[str, Any], text: str) -> dict[str, str] | None:
+    """One short cue at most. Never attribute a delay, mood or intent from a score alone."""
+    ctx = payload.get("observedContext") or {}
+    if not text.strip() or not ctx:
+        return None
+    probing = re.search(r"怎么|为什么|咋|刚才|断了|没发完|没回|忘了|记得|还在吗|\b(?:why|remember|cut off)\b", text, re.I)
+    if payload.get("kActive") and probing and payload.get("transparencyLevel") != "opaque":
+        if ctx.get("interrupted"):
+            return {"source": "recursive_interrupted", "text": "上次回复有一部分没送完。对方若是在追问，先简短接上缺的内容，不猜中断原因。"}
+        if ctx.get("unavailable"):
+            return {"source": "recursive_unavailable", "text": "上次请求没能正常完成。若对方问起，坦白说明没接上，别猜原因。"}
+        if ctx.get("continuityWiped"):
+            return {"source": "recursive_reset", "text": "会话上下文发生过重置。问到不确定的前情时先查证，不要凭印象补全。"}
+    if ctx.get("correction") and ctx.get("varSurprise"):
+        return {"source": "scp_correction", "text": "对方在纠正之前的理解。先按这次更正接话，拿不准的地方只确认一个细节。"}
+    if (float(ctx.get("resumeIntensity") or 0.0) >= 0.05
+            and re.search(r"回来|接着|继续|刚才|之前|上次|说到哪|\b(?:back|continue|resume)\b", text, re.I)):
+        return {"source": "temporal_resume", "text": "对方在接续上次的话题。只接得上有依据的前情，不评论离开多久，也别编造等待经历。"}
+    return None
+
+
 def steer_prompt(
     payload: dict[str, Any],
     *,
@@ -111,6 +132,9 @@ def steer_prompt(
         selected_rule_ids.append(str(picked["memId"]))
 
     exit_intent = detect_exit_intent(user_text)
+    evidence_cue = None if exit_intent or heavy_task_exempt else _evidence_cue(payload, user_text)
+    if evidence_cue:
+        directives.insert(0, evidence_cue["text"])
     if exit_intent and not suspended:
         directives.insert(
             0,
@@ -119,7 +143,7 @@ def steer_prompt(
 
     transparency_level = str(payload.get("transparencyLevel", "reactive_honest"))
     k_active = bool(payload.get("kActive", False))
-    if k_active and not exit_intent and transparency_level != "opaque" and not suspended:
+    if k_active and not exit_intent and not evidence_cue and transparency_level != "opaque" and not suspended:
         directives.append("对方在问刚才为啥没声或没记住啥，用大白话老实解释不确定就好，千万别用“核验/边界/后台”这类词。")
 
     scp_comp = float(payload.get("scpCompetitionIndex", 0.0))
@@ -152,6 +176,7 @@ def steer_prompt(
         "emitCue": emit,
         "skipReason": None if emit else ("heavy_task_exempt" if heavy_task_exempt else "in_deadband"),
         "cueDirectives": deduped[:2],
+        "evidenceCue": evidence_cue,
         "selectedRuleIds": selected_rule_ids,
         "exitIntentDetected": exit_intent,
         "heavyTaskExempt": heavy_task_exempt,

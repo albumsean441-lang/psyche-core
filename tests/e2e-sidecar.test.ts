@@ -64,6 +64,62 @@ describe('TS <-> Python Sidecar E2E Integration', () => {
     await assert.rejects(fetch(url + '/health', { signal: AbortSignal.timeout(1000) }));
   });
 
+  it('restores a speaker after restart, keeps groups apart, and never infers a prior from the return', async () => {
+    const cfg = defaultCompanionLabConfig(join(tmpDir, 'trajectory.sqlite3'));
+    const open = () => new CompanionLabRuntime({
+      ...cfg, sidecar: { enabled: true, url: procMgr.url, authToken, budgetMs: 2000 },
+      experiment: { ...cfg.experiment, sidecarBudgetMs: 2000 },
+    });
+    let rt = open();
+    const base = Date.parse('2026-12-01T04:00:00Z');
+    const turn = async (room: string, speaker: string, n: number, text: string) => {
+      const nowIso = new Date(base + n * 1200000).toISOString();
+      rt.ensureImScopeBound(room, { channel: 'qq_official', conversationType: 'group',
+        chatId: room, botId: 'bot', senderId: speaker }, nowIso);
+      const traceId = 'obs-' + n;
+      const result = await rt.prepareTurnCue({ sessionId: room, turnNo: n, userText: text,
+        speakerChannelHint: 'qq_official', speakerExternalUserId: speaker, traceId, directMentioned: true, nowIso });
+      rt.finalizeDeliveredTurn(room, '嗯，接着说吧', nowIso, { outputTokens: 7, turnNo: n });
+      const row = rt.storage.connection.prepare('SELECT sidecar_trace_json FROM turn_telemetry WHERE trace_id=?').get(traceId);
+      return { result, trace: JSON.parse(String(row!.sidecar_trace_json)) };
+    };
+    try {
+      const first = await turn('roomA', 'alex', 1, '我待会回来继续，测试原文保密');
+      assert.equal(first.trace.temporal.stateLabel, 'INSUFFICIENT_PRIOR');
+      assert.equal(first.trace.trajectory.checkpointed, true);
+      assert.equal(first.result.identity.speakerPersonId, 'person:qq:alex');
+      const dbText = String(rt.storage.connection.prepare('SELECT state_json FROM interaction_trajectories').get()!.state_json);
+      assert.doesNotMatch(dbText, /测试原文|alex|roomA/);
+      assert.equal(JSON.parse(dbText).frozenProtention, 0.4);
+      assert.ok(JSON.parse(dbText).varState.A.length === 8);
+      await rt.closeAsync();
+      rt = open();
+      assert.equal((await turn('roomB', 'alex', 2, '我回来继续了')).trace.trajectory.restored, false);
+      assert.equal((await turn('roomA', 'bob', 3, '我回来了')).trace.temporal.gatePassed, false);
+      const resumed = await turn('roomA', 'alex', 4, '我回来了，接着刚才的说吧');
+      assert.equal(resumed.trace.trajectory.restored, true);
+      assert.equal(resumed.trace.scp.nEff, 1);
+      assert.equal(resumed.trace.temporal.gatePassed, true);
+      assert.equal(resumed.trace.trajectory.evidenceCue, 'temporal_resume');
+      assert.equal(resumed.trace.trajectory.evidenceCueEmitted, true);
+      assert.match(resumed.result.cue.renderedText, /接续上次/);
+      const plain = await turn('roomA', 'alex', 5, '继续');
+      assert.equal(plain.trace.temporal.protentionKnown, false);
+      assert.equal(plain.trace.trajectory.evidenceCue, null);
+      await turn('roomA', 'alex', 6, '我等下再聊');
+      rt.createBridgeService().noteSessionReset?.('roomA');
+      const reset = await turn('roomA', 'alex', 7, '我回来了，刚才怎么忘了上下文？');
+      assert.equal(reset.trace.temporal.gatePassed, false);
+      assert.equal(reset.trace.trajectory.evidenceCue, 'recursive_reset');
+      const metrics = rt.buildWindowMetricsFromAudit(reset.result.identity.audienceId);
+      assert.deepEqual(metrics.observedSamples, { turns: 6, scp: 6, recursive: 6 });
+      assert.equal(metrics.kActiveRate, 1 / 6);
+      assert.ok(metrics.pKMax > 0.55);
+      assert.ok(metrics.pKMean < metrics.pKMax);
+      assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM interaction_trajectories').get()?.n, 3);
+    } finally { await rt.closeAsync(); }
+  });
+
   it('sends adopted expressions through Python and records only the selected cue', async () => {
     const rt = new CompanionLabRuntime({
       ...defaultCompanionLabConfig(join(tmpDir, 'expressions.sqlite3')),

@@ -24,6 +24,8 @@ export interface DshSurfaceNodeView {
   readonly text: string;
   readonly hasToolCalls?: boolean;
   readonly speakerId?: string;
+  /** Host metadata for checking IM attribution. Keep it out of the stable fold identity. */
+  readonly sourceSpeakerId?: string;
   readonly ts?: string;
 }
 
@@ -206,10 +208,12 @@ export function projectDshSessionSurface(session: RealDshSessionLike): DshSurfac
     const data = ev.data && typeof ev.data === 'object' ? (ev.data as Record<string, unknown>) : undefined;
     if (ev.type === 'user/message') {
       const { text } = extractTextFromBlocks(data?.content);
+      const source = data?.source as { kind?: unknown; senderId?: unknown } | undefined;
       views.push({
         seq: ev.seq,
         type: 'user/message',
         sourceKind: classifyDshEventSource(ev.type, data, text),
+        ...(source?.kind === 'companion-im' && typeof source.senderId === 'string' ? { sourceSpeakerId: source.senderId } : {}),
         text,
       });
     } else if (ev.type === 'assistant/message') {
