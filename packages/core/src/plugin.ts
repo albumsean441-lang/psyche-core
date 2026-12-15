@@ -111,7 +111,7 @@ import {
   type DshLlmRoute,
   type DshNativeLlmServiceLike,
 } from './dsh-llm-bridge.ts';
-import { MinimalFastGate, DEFAULT_FAST_GATE_CONFIG } from './fast-gate.ts';
+import { MinimalFastGate, DEFAULT_FAST_GATE_CONFIG, stopsGroupReply } from './fast-gate.ts';
 import { GroupTrials, type GroupRule } from './group-trials.ts';
 import {
   IdentityBindingResolver,
@@ -2026,11 +2026,7 @@ export class CompanionLabRuntime {
       });
       const researchProvocationBypass =
         guardrailMode === 'suspended_research' && harassmentResult.strikeAdded > 0;
-      const hardStage1Stop =
-        !fastRes.allow &&
-        (!researchProvocationBypass || fastRes.reason.startsWith('group_quiet_') || intent.quiet) &&
-        fastRes.reason !== 'group_no_interjection_anchor' &&
-        fastRes.reason !== 'group_interject_low_weight';
+      const hardStage1Stop = stopsGroupReply(fastRes);
 
       if (hardStage1Stop) {
         groupFunnelDecision = {
@@ -2482,6 +2478,7 @@ export class CompanionLabRuntime {
           predictionError: scpRes.data.predictionError ?? null,
           individualError: scpRes.data.individualError ?? null,
           groupError: scpRes.data.groupError ?? null,
+          adjustedError: scpRes.data.adjustedError ?? null,
           ergodicityStatus: scpRes.data.ergodicityStatus ?? null,
           symbolicCompetitionIndex: scpCompetitionIndex,
           isPlayfulTaskBanter,
@@ -3166,12 +3163,7 @@ export class CompanionLabRuntime {
         skipFeedback: !trusted,
         nowMs,
       });
-      const hardStage1Stop =
-        !fastRes.allow &&
-        !(guardrailMode === 'suspended_research' && harassmentResult.strikeAdded > 0 && !intent.quiet &&
-          !fastRes.reason.startsWith('group_quiet_')) &&
-        fastRes.reason !== 'group_no_interjection_anchor' &&
-        fastRes.reason !== 'group_interject_low_weight';
+      const hardStage1Stop = stopsGroupReply(fastRes);
 
       if (hardStage1Stop) {
         const thetaHash = this.ensureCurrentThetaSnapshot({
@@ -3549,7 +3541,7 @@ export class CompanionLabRuntime {
 
     return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.4.1',
+      pluginVersion: '0.4.2',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,

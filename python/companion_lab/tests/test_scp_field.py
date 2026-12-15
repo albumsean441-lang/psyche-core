@@ -32,7 +32,7 @@ class TestScpFieldEngine(unittest.TestCase):
         payload["prevVarState"] = first["nextVarState"]
         for step in range(1, 31):
             result = evaluate_scp_field(payload)
-            expected = "individual" if step == 30 else "group"
+            expected = "individual" if step == 30 else "adjusted" if step >= 8 else "group"
             self.assertEqual(result["predictionSource"], expected)
             self.assertEqual(result["groupError"], 0)
             self.assertEqual(result["predictionError"], result[expected+"Error"])
@@ -48,6 +48,39 @@ class TestScpFieldEngine(unittest.TestCase):
             self.assertIsNone(evaluate_scp_field({**payload, "groupPrior": invalid})["groupError"])
         for field in ("private_dm", "session_isolated"):
             self.assertIsNone(evaluate_scp_field({**payload, "fieldType": field})["groupError"])
+
+    def test_residual_forecast_is_personal_and_strictly_prequential(self) -> None:
+        a = np.zeros((8, 8))
+        b = np.zeros((8, 4))
+        a[0, 0] = 40
+        b[0, 0] = 21
+        group = {"contributors": 2, "A": a.tolist(), "B": b.tolist()}
+        # The stored personal mean is 0.8. Group predicts 0.5, with no slopes.
+        # 10 previous transitions give a residual correction of 0.2.
+        var = RidgeRLSVAR1()
+        var.n_eff = 10
+        var.A[0, 0] = 10
+        var.B[0, 0] = 8
+        var.last_e = np.zeros(4)
+        p = {"fieldType": "public_group", "groupPrior": group, "prevVarState": var.to_dict()}
+
+        def run(x, **settings):
+            return evaluate_scp_field({**p, **settings, "currentEffectiveness": {
+                "maintenance": x, "engagementDepth": 0, "criterionAlignment": 0, "adverseHostility": 0}})
+
+        for x, expected in ((0.7, 0.0), (0.1, 0.6)):
+            result = run(x)
+            self.assertEqual(result["predictionSource"], "adjusted")
+            self.assertEqual(result["adjustedError"], expected)
+            self.assertEqual(result["predictionError"], expected)
+            self.assertEqual(result["nextVarState"], run(x, groupPrior=None)["nextVarState"])
+            self.assertEqual(result["ergodicityStatus"], "INSUFFICIENT_N")
+            self.assertIsNone(result["dErg"])
+        self.assertIsNone(run(.5, groupPrior={**group, "contributors": 1})["adjustedError"])
+        for field in ("private_dm", "session_isolated"):
+            self.assertEqual(run(.6, fieldType=field)["predictionSource"], "individual")
+            self.assertIsNone(run(.6, fieldType=field)["adjustedError"])
+        self.assertIsNone(run(.6, mode="dyadic_field_blind")["adjustedError"])
 
     def test_plural_effectiveness_non_aggregable_and_ridge_var_small_sample_guard(self) -> None:
         # Refinement #1: N_eff < 25 MUST return INSUFFICIENT_N and d_erg = None

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.4.1 · Developer Beta" height="26"></a>
+  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.4.2 · Developer Beta" height="26"></a>
   <a href="./package.json"><img src="./docs/media/runtime.svg" alt="Node.js 24+" height="26"></a>
   <a href="./LICENSE"><img src="./docs/media/license.svg" alt="AGPL-3.0-only" height="26"></a>
 </p>
@@ -39,7 +39,7 @@ dsh --profile web
 <details>
 <summary><strong>接入 QQ 群聊与私聊</strong>　·　Psyche DSH IM</summary>
 
-在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.1.5**。重新启动宿主后，在 IM 面板连接机器人。
+在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.1.6**。重新启动宿主后，在 IM 面板连接机器人。
 
 ```sh
 dsh plugin --profile web add github:albumsean441-lang/psyche-dsh-im
@@ -104,7 +104,7 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 回访时间和对话预测各有一套历史记录。
 
 - **回访预期**　每位发言人初始的预期间隔为一小时。两次直接互动至少相隔五分钟才算一次有效间隔。积累五次后，系统就会根据最近最多十二次有效间隔的中位数调整预期。群里的普通发言不会消耗这份预期。
-- **SCP 预测**　首轮只建立状态。个人有效样本少于 25 时，系统尝试使用同一角色、同一群的共享模型。至少需要两位贡献者和 25 个有效样本，否则显示「样本不足」。预测误差反映对话特征与模型预期有多大差别，无法直接说明一个人的感受或满意度。
+- **SCP 预测**　首轮只建立状态。个人有效样本量低于 6 时，使用同一角色在同群的共享预测。达到 6 后，先用本人过去的偏差修正群体预测。达到 25 后，使用独立个人预测。前两个阶段都要求群内至少两位贡献者、合计有效样本量达到 25，否则显示「样本不足」。个人轨迹从第一轮起独立积累。误差衡量对话特征与预测的偏离，无法单独说明发言人是否满意。
 
 实现见[交互轨迹](./packages/core/src/interaction-observations.ts)与 [SCP 引擎](./python/companion_lab/engines/scp_field.py)。
 
@@ -200,7 +200,7 @@ npm run test:ts
 npm run test:py
 ```
 
-使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.4.1.tgz` 安装。
+使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.4.2.tgz` 安装。
 
 只想看控制台时，可跳过 DSH，使用内存数据库单独启动。退出进程后本次数据会清空。
 

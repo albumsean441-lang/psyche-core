@@ -45,6 +45,33 @@ test('group prior sums past normal equations only from the same role and room', 
   } finally { await rt.closeAsync(); }
 });
 
+test('research affect cannot override a room limit, while direct replies and quiet commands still work', async () => {
+  const rt = runtime();
+  try {
+    const send = (text: string, ms: number, directMentioned = false) => rt.evaluateInboundForIm({
+      sessionId:'room', nowIso: time(ms),
+      envelope:{ platform:'qq_official', botId:'bot', chatId:'g', conversationType:'group', senderId:'one',
+        senderName:'A', messageId:'test'+ms, directMentioned, text },
+    });
+    const { scope } = await send('你好',0,true);
+    assert.equal(rt.guardrailMode,'suspended_research');
+    for (let i=1;i<=28;i++) {
+      rt.fastGate.recordGroupDeliveredReply({...scope, actKind:'interjection', nowMs:start+i*60000});
+      if (i === 1) {
+        const soon = await send('垃圾ai，明天几点集合？',61000);
+        assert.equal(soon.skipReason, 'fast_gate:group_interject_min_interval');
+      }
+    }
+    const blocked = await send('垃圾ai，明天在哪里集合？',30*60000);
+    assert.equal(blocked.shouldEnter,false);
+    assert.equal(blocked.skipReason,'fast_gate:group_daily_interject_budget_exhausted');
+    assert.equal((await send('在吗',31*60000,true)).shouldEnter,true);
+    assert.equal((await send('请安静一下',32*60000,true)).skipReason,'fast_gate:group_explicit_refusal_cooldown');
+    assert.equal((await send('垃圾ai，明天集合吗？',33*60000)).skipReason,'fast_gate:group_quiet_active');
+    assert.equal(rt.fastGate.getGroupLedger(scope.roleId,scope.audienceId,start+33*60000).usedToday,28);
+  } finally { await rt.closeAsync(); }
+});
+
 test('direct returns ignore ambient group messages and estimate before seeing the new gap', async () => {
   const rt = runtime();
   try {

@@ -42,12 +42,13 @@ function RuntimeEvidence({ dataset }: Props) {
   const traces = turns.filter(t => t.trajectory);
   const predictions = turns.filter(t => t.scp?.predictionSource);
   const paired = predictions.filter(t => Number.isFinite(t.scp.groupError) && Number.isFinite(t.scp.individualError));
-  const meanError = (key: 'groupError' | 'individualError') =>
-    paired.length ? (paired.reduce((sum, t) => sum + t.scp[key], 0) / paired.length).toFixed(3) : '—';
+  const adjusted = paired.filter(t => Number.isFinite(t.scp.adjustedError));
+  const meanError = (key: 'groupError' | 'individualError' | 'adjustedError', rows = paired) =>
+    rows.length ? (rows.reduce((sum, t) => sum + t.scp[key], 0) / rows.length).toFixed(3) : '—';
   const contacts = turns.filter(t => t.temporal?.clock?.startsWith('direct_'));
   const feedback = dataset.turnMetrics.flatMap(t => t.interjectionFeedback ? [t.interjectionFeedback] : []);
   const stages = [
-    ['SCP 个体轨迹', turns.filter(t => t.scp).length, '预测前有效样本量 ≥ 25', turns.filter(t => t.scp?.priorNEff >= 25).length, 'scp_correction'],
+    ['SCP 个体轨迹', turns.filter(t => t.scp).length, '独立预测门槛 · 有效样本量 ≥ 25', turns.filter(t => t.scp?.priorNEff >= 25).length, 'scp_correction'],
     ['Chronos / Aion', turns.filter(t => t.temporal).length, '时间门控通过', turns.filter(t => t.temporal?.gatePassed).length, 'temporal_resume'],
     ['递归观察', turns.filter(t => t.recursiveObs).length, 'K 激活', turns.filter(t => t.recursiveObs?.kActive).length, 'recursive_'],
   ] as const;
@@ -80,7 +81,9 @@ function RuntimeEvidence({ dataset }: Props) {
             <strong>预测来源</strong>　初始化 {predictions.filter(t => t.scp.predictionSource === 'initial').length}　
             样本不足 {predictions.filter(t => t.scp.predictionSource === 'insufficient').length}　
             同群共享 {predictions.filter(t => t.scp.predictionSource === 'group').length}　
-            个体 {predictions.filter(t => t.scp.predictionSource === 'individual').length}
+            个体修正 {predictions.filter(t => t.scp.predictionSource === 'adjusted').length}　
+            个体独立 {predictions.filter(t => t.scp.predictionSource === 'individual').length}
+            {adjusted.length > 0 && <div>冷启动同轮对照 {adjusted.length} 次，群体预测误差 {meanError('groupError', adjusted)}，个体修正后 {meanError('adjustedError', adjusted)}。</div>}
             <div>同轮对照 {paired.length} 次，平均误差越低越好。共享 {meanError('groupError')}，个体 {meanError('individualError')}。</div>
             <div>群内直接互动 {contacts.length} 轮，其中 {contacts.filter(t => t.temporal.clock === 'direct_learned').length} 轮使用个人回访间隔。</div>
           </div>}

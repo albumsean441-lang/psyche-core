@@ -33,6 +33,11 @@ STATE_DIM = 4  # [maintenance, engagement_depth, criterion_alignment, adverse_ho
 EXOG_DIM = 3   # [audience_gaze, rule_switch, narrative_polarity]
 REGRESSOR_DIM = 1 + STATE_DIM + EXOG_DIM  # 8
 MIN_EFFECTIVE_N_FOR_D_ERG = 25.0
+# Forecast policy. These are separate from the statistical reporting threshold.
+MIN_GROUP_EFFECTIVE_N = 25.0
+MIN_PERSONAL_ADJUSTMENT_N = 6.0
+MIN_INDEPENDENT_FORECAST_N = 25.0
+RESIDUAL_RIDGE = 5.0
 
 _TASK_ANCHOR_RE = re.compile(
     r"(怎么|如何|攻略|配置|代码|报错|潜艇|飞机|防空|机制|数据|测试|修复|bug|build|error)",
@@ -253,8 +258,8 @@ def compute_audience_gaze(
     return round(_sigmoid(raw - 1.2), 6)
 
 
-def _group_error(prior: Any, lag: np.ndarray, exog: np.ndarray, target: np.ndarray) -> float | None:
-    """Fit a shared ridge predictor to scoped sufficient statistics, using the speaker's own lag."""
+def _group_weights(prior: Any) -> np.ndarray | None:
+    """Fit on prior, room-scoped sufficient statistics only."""
     if not isinstance(prior, dict):
         return None
     try:
@@ -263,13 +268,22 @@ def _group_error(prior: Any, lag: np.ndarray, exog: np.ndarray, target: np.ndarr
         a, b = np.asarray(prior["A"], dtype=float), np.asarray(prior["B"], dtype=float)
         if a.shape != (8, 8) or b.shape != (8, 4) or not np.isfinite(a).all() or not np.isfinite(b).all():
             return None
-        if a[0, 0] < MIN_EFFECTIVE_N_FOR_D_ERG or not np.allclose(a, a.T):
+        if a[0, 0] < MIN_GROUP_EFFECTIVE_N or not np.allclose(a, a.T):
             return None
-        weights = np.linalg.solve(a + 2.0 * np.eye(8), b)
-        err = float(np.linalg.norm(target - np.concatenate(([1.0], lag, exog)) @ weights))
-        return round(err, 6) if np.isfinite(err) else None
+        weights = np.linalg.solve(a + 2.0 * np.eye(REGRESSOR_DIM), b)
+        return weights if np.isfinite(weights).all() else None
     except (KeyError, TypeError, ValueError, OverflowError, np.linalg.LinAlgError):
         return None
+
+
+def _adjusted_prediction(var: RidgeRLSVAR1, group: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """Fit the speaker's deviations from the group using only prior observations.
+
+    B - A @ group is the cross-product of the speaker's features and past
+    residuals. This temporary fit never enters the personal VAR or D_erg.
+    """
+    delta = np.linalg.solve(var.A + RESIDUAL_RIDGE * np.eye(REGRESSOR_DIM), var.B - var.A @ group)
+    return np.clip(z @ (group + delta), 0.0, 1.0)
 
 
 def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
@@ -335,13 +349,28 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
     prior_n = var.n_eff
     initialized = var.last_e is not None
     use_group = field_type == "public_group" and mode == "scp_idiographic"
-    shared_err = (_group_error(payload.get("groupPrior"), var.last_e, exog_vec, effectiveness.to_vector())
-                  if initialized and use_group else None)
+    shared_err = adjusted_err = None
+    group = _group_weights(payload.get("groupPrior")) if initialized and use_group else None
+    if group is not None:
+        z = np.concatenate(([1.0], var.last_e, exog_vec))
+        target = effectiveness.to_vector()
+        group_loss = float(np.linalg.norm(target - z @ group))
+        if math.isfinite(group_loss):
+            shared_err = round(group_loss, 6)
+            if MIN_PERSONAL_ADJUSTMENT_N <= prior_n < MIN_INDEPENDENT_FORECAST_N:
+                try:
+                    adjusted = _adjusted_prediction(var, group, z)
+                    if np.isfinite(adjusted).all():
+                        adjusted_err = round(float(np.linalg.norm(target - adjusted)), 6)
+                except np.linalg.LinAlgError:
+                    pass  # Keep the valid group prediction.
     var_metrics = var.update(effectiveness, exog_vec)
     individual_err = var_metrics["prediction_error"] if initialized else None
     if not initialized:
         source, error = "initial", None
-    elif use_group and prior_n < MIN_EFFECTIVE_N_FOR_D_ERG:
+    elif adjusted_err is not None:
+        source, error = "adjusted", adjusted_err
+    elif use_group and prior_n < MIN_INDEPENDENT_FORECAST_N:
         source, error = ("group", shared_err) if shared_err is not None else ("insufficient", None)
     else:
         source, error = "individual", individual_err
@@ -377,6 +406,7 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
         "predictionError": error,
         "individualError": individual_err,
         "groupError": shared_err,
+        "adjustedError": adjusted_err,
         "ergodicityStatus": erg_status,
         "dErg": d_erg,
         "p5DiscontinuityNorm": p5_discontinuity,
