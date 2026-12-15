@@ -1,4 +1,4 @@
-# DSH Companion Lab Bundle Patch (compatible with @deepseek-ai/dsh-base 0.1.0-rc.5 .. 0.2.x)
+# DSH Companion Lab Bundle Patch (see package.json for the tested DSH release lines)
 #
 # Mounts the channel-agnostic Companion Lab host plugin (`dsh-companion-lab`)
 # onto DSH core pipelines (`ctx.systemPrompt`, `ctx.llm`, `ctx.tools`, `ctx.commands`,

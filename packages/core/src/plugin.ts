@@ -3549,7 +3549,7 @@ export class CompanionLabRuntime {
 
     return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.4.0',
+      pluginVersion: '0.4.1',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.4.0 · Developer Beta" height="26"></a>
+  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.4.1 · Developer Beta" height="26"></a>
   <a href="./package.json"><img src="./docs/media/runtime.svg" alt="Node.js 24+" height="26"></a>
   <a href="./LICENSE"><img src="./docs/media/license.svg" alt="AGPL-3.0-only" height="26"></a>
 </p>
@@ -24,7 +24,7 @@
 
 ## 快速开始
 
-需要 **Node.js 24+** 和 **DSH** `>=0.1.0-rc.5 <0.3.0`。插件包名为 `dsh-companion-lab`。
+插件包名为 `dsh-companion-lab`。兼容 DSH 0.2 系列，并从 `0.3.0-rc.2` 起适配 0.3.0。使用该候选版时，Node.js 需满足 `^24.22.3 || >=26.13.1`。完整版本范围见 [package.json](./package.json)。
 
 > [!NOTE]
 > 当前为开发者内测版。[安装补丁](./cordis.patch.yml)会停用根级的 `compaction-basic` 和 `command-compact`，由 PsycheCore 接管上下文折叠。初次体验建议使用独立的 `DSH_HOME`。
@@ -39,7 +39,7 @@ dsh --profile web
 <details>
 <summary><strong>接入 QQ 群聊与私聊</strong>　·　Psyche DSH IM</summary>
 
-在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.1.4**。重新启动宿主后，在 IM 面板连接机器人。
+在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.1.5**。重新启动宿主后，在 IM 面板连接机器人。
 
 ```sh
 dsh plugin --profile web add github:albumsean441-lang/psyche-dsh-im
@@ -200,7 +200,7 @@ npm run test:ts
 npm run test:py
 ```
 
-使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.4.0.tgz` 安装。
+使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.4.1.tgz` 安装。
 
 只想看控制台时，可跳过 DSH，使用内存数据库单独启动。退出进程后本次数据会清空。
 

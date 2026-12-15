@@ -21,9 +21,16 @@ import {
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 
-test('DSH 0.2.x manifest declares engines.dsh, localized meta, and <=256KiB package icon', () => {
+test('DSH manifest aligns engines.dsh and host peers for 0.2 and 0.3 RCs, localized meta, and <=256KiB package icon', () => {
   const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as Record<string, any>;
-  assert.equal(pkg.engines?.dsh, '>=0.1.0-rc.5 <0.3.0');
+  const range = pkg.engines?.dsh;
+  assert.match(range, /\b0\.3\.0-rc\.2\b/);
+  assert.match(range, /\b0\.2\.2-rc\.5\b/);
+  for (const peer of ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-session']) {
+    assert.equal(pkg.peerDependencies[peer], range);
+    assert.equal(pkg.dependencies?.[peer], undefined);
+  }
+  assert.ok(existsSync(resolve(REPO_ROOT, pkg.dsh.bundle.patch)));
   assert.equal(pkg.icon, './assets/icon-180.png');
   assert.equal(pkg.exports?.['./icon'], './assets/icon-180.png');
   assert.equal(pkg.exports?.['./locale/*.json'], './locale/*.json');
