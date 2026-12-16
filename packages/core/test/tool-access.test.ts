@@ -16,12 +16,13 @@ function setup() {
   const matches = [
     { sessionId: 'g', conversationType: 'group', presetId: 'social' },
     { sessionId: 'p', conversationType: 'direct', presetId: 'social' },
-    { sessionId: 'o', conversationType: 'direct', presetId: 'owner' },
+    { sessionId: 'o', conversationType: 'direct', presetId: 'owner', botId: 'b', chatId: 'person', platform: 'qq_official' },
   ];
   const rules: ToolRule[] = [];
   const access = new CompanionToolAccess({
     registry: { get: name => tools.find(t => t.name === name) },
-    hub: () => ({ config: { socialPresetId: 'social', ownerPresetId: 'owner' }, store: { listBindings: () => matches } }),
+    hub: () => ({ config: { socialPresetId: 'social', ownerPresetId: 'owner' },
+      store: { listBindings: () => matches, getBot: () => ({ ownerOpenid: 'person' }) } }),
     session: id => agent(id).session, audience: id => id === 'legacy' ? 'im:qq:group:old' : undefined,
     presets: () => undefined, rules: () => rules,
   });
@@ -55,6 +56,29 @@ test('unknown tools, including tools with reassuring names, need per-channel gra
   rules.push({ ...rules[0], name: math.name, scope: 'group', mode: 'deny' });
   assert.equal(blocked('g', math), true);
   assert.equal(blocked('p', math), false);
+});
+
+test('only confirmed owner DMs get the two original implementations and manual prohibitions take precedence', () => {
+  for (const name of ['run_distilled_skill', 'dispatch_task']) {
+    const { access, matches, rules, blocked } = setup();
+    const tool = { name, execute: async () => 1 };
+    access.remember(tool, name === 'dispatch_task' ? 'delegation' : 'skill');
+    assert.equal(blocked('o', tool, 'owner'), false);
+    assert.equal(blocked('o', { name, execute: async () => 1 }, 'owner'), true);
+    assert.equal(blocked('g', tool, 'owner'), true);
+    assert.equal(blocked('p', tool, 'owner'), true);
+    assert.equal(blocked('o', tool, 'social'), true);
+    assert.equal(blocked('unbound', tool, 'owner'), true);
+    matches[2].chatId = 'former';
+    assert.equal(blocked('o', tool, 'owner'), true);
+    matches[2].chatId = 'person';
+    rules.push({ name, scope: 'owner', mode: 'deny', fingerprint: '' });
+    assert.equal(blocked('o', tool, 'owner'), true);
+    rules.pop();
+    assert.equal(blocked('o', tool, 'owner'), false);
+    matches.push({ sessionId: 'o', conversationType: 'group', presetId: 'social' });
+    assert.equal(blocked('o', tool, 'owner'), true);
+  }
 });
 
 test('grants are scoped to the current definition, denials win and survive changes', () => {

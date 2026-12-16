@@ -271,6 +271,8 @@ export interface TurnTelemetryInput {
   readonly model?: string;
   readonly l0Hash?: string;
   readonly toolsHash?: string;
+  readonly promptTokens?: number;
+  readonly cacheReadTokens?: number;
   readonly outputTokens?: number | null;
   readonly reasoningTokens?: number | null;
   readonly usageSource?: 'provider_report' | 'estimated';
@@ -1566,14 +1568,17 @@ export class CompanionDomainRepo {
       `INSERT INTO turn_telemetry(
          trace_id, session_id, role_id, audience_id, turn_no, step_no, theta_hash,
          provider, model, l0_hash, tools_hash,
+         prompt_tokens, cache_read_tokens,
          output_tokens, reasoning_tokens, usage_source, total_ms,
          l3_emitted, l3_bytes, l3_skip_reason, cue_handles_json,
          style_metrics_json, sidecar_trace_json,
          decision_backend, decision_score, decision_ms,
          worker_ticket_id, worker_duration_ms, worker_reasoning_tokens,
          created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(trace_id) DO UPDATE SET
+         prompt_tokens = COALESCE(excluded.prompt_tokens, turn_telemetry.prompt_tokens),
+         cache_read_tokens = COALESCE(excluded.cache_read_tokens, turn_telemetry.cache_read_tokens),
          output_tokens = COALESCE(excluded.output_tokens, turn_telemetry.output_tokens),
          reasoning_tokens = COALESCE(excluded.reasoning_tokens, turn_telemetry.reasoning_tokens),
          total_ms = COALESCE(excluded.total_ms, turn_telemetry.total_ms),
@@ -1596,6 +1601,8 @@ export class CompanionDomainRepo {
       input.model ?? 'routed',
       input.l0Hash ?? 'default_l0',
       input.toolsHash ?? 'dsh_tools',
+      input.promptTokens ?? null,
+      input.cacheReadTokens ?? null,
       input.outputTokens ?? null,
       input.reasoningTokens ?? null,
       input.usageSource ?? 'estimated',

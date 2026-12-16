@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { admitRoute, type HostConnection } from './route-admission.ts';
 import { CompanionToolAccess, currentImHub, type Registry } from './tool-access.ts';
 import { createUtilityTools } from './utility-tools.ts';
+import { cacheUsage, lastRsiObservation, observeRsi } from './rsi-observer.ts';
 import { GroupGlossary, type TermCue, type TermOffer } from './group-glossary.ts';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -148,6 +149,7 @@ import {
 import { EngineeringTicketManager, type CompanionWorkerExecutor } from './ticket-worker.ts';
 import {
   LivingCognitiveEngine,
+  computeReplyShannonEntropy,
   type TurnCognitivePolicySelection,
 } from './living-cognitive-engine.ts';
 
@@ -2527,6 +2529,7 @@ export class CompanionLabRuntime {
           observed,
           pC: recRes.data.pC ?? null,
           kCognitiveState: recRes.data.t2Stopping?.kCognitiveState ?? null,
+          continuitySuspended: tracker.prevT2Flags.includes('SUSPENSION_CONTINUITY'),
           metacogConfidence: tracker.prevConfidence,
           pK: Number(recRes.data.pK ?? 0) || 0,
           kActive,
@@ -2830,6 +2833,7 @@ export class CompanionLabRuntime {
       temporalSummary,
       recObsSummary,
       signals: {
+        userReplyEntropy: dialogue.trim() ? computeReplyShannonEntropy(dialogue.slice(0, 4096)) : undefined,
         effectiveness: signals.effectiveness, gapObserved: signals.gapObserved,
         alignmentObserved: signals.alignmentObserved, closed: signals.horizon.closed,
       },
@@ -3573,7 +3577,7 @@ export class CompanionLabRuntime {
 
     return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.6.0',
+      pluginVersion: '0.6.1',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,
@@ -3722,6 +3726,10 @@ export class CompanionLabRuntime {
       `- Runtime Backends: sidecar=**${this.sidecarStatusValue}**, embeddings=\`${this.embedder.modelId}\``,
       `- WebUI / API Server: ${this.apiServerInfo ? `${this.apiServerInfo.url} (auth=${this.apiServerInfo.authRequired ? 'bearer' : 'open'}, webui=${this.apiServerInfo.staticDir ? 'ready' : 'api-only'})` : this.apiServerLastErrorValue ? `degraded (${this.apiServerLastErrorValue})` : 'disabled'}`,
     ];
+    const observation = lastRsiObservation(this.storage.connection, scope.roleId, scope.audienceId);
+    if (observation) {
+      lines.push(`- RSI 离线观察 · ${observation.status} · 完整送达 ${observation.delivered ?? 0} · 回放 ${observation.replayedTurns ?? 0} 轮 · 候选通过 ${observation.passed ?? 0}/${observation.candidates ?? 0} · 未应用`);
+    }
     const hints = this.getDegradationHints();
     if (scope.fieldType === 'public_group') {
       const terms = this.glossary.status(scope);
@@ -4352,6 +4360,19 @@ export class CompanionLabRuntime {
       });
     }
 
+    let rsiObservation;
+    if (evolutionMode === 'observe' && params.fieldType !== 'session_isolated' && params.audienceId.startsWith('im:')) {
+      params.onStage?.('rsi-observation');
+      try {
+        rsiObservation = await observeRsi(this.storage.connection, {
+          roleId: params.roleId, audienceId: params.audienceId, fieldType: params.fieldType, guardrailMode,
+          maxCueChars: this.volatileExperiment.maxCueChars, nowIso: params.nowIso,
+        });
+      } catch {
+        // Observation cannot prevent compaction, flush or ordinary evolution.
+        rsiObservation = { version: 1, status: 'failed', offlineOnly: true, observedAt: params.nowIso };
+      }
+    }
     this.storage.recordEvolutionCycle({
       cycleId: `cyc_${createHash('sha256').update(`${params.traceId}:${params.nowIso}`).digest('hex').slice(0, 14)}`,
       roleId: params.roleId,
@@ -4360,6 +4381,7 @@ export class CompanionLabRuntime {
       inputSummaryJson: JSON.stringify({
         ...evolution.homeostaticVector,
         observedSamples: params.windowMetrics.observedSamples,
+        ...(rsiObservation ? { rsiObservation } : {}),
         ...(shadow.speakers || shadow.failed ? { distillationPreview: shadow } : {}),
       }),
       proposedCount: evolution.proposedCandidates.length,
@@ -4452,6 +4474,8 @@ export class CompanionLabRuntime {
     nowIso = new Date().toISOString(),
     turnMeta?: {
       readonly turnNo?: number;
+      readonly promptTokens?: number;
+      readonly cacheReadTokens?: number;
       readonly outputTokens?: number;
       readonly reasoningTokens?: number;
       readonly usageSource?: 'provider_report' | 'estimated';
@@ -4568,6 +4592,8 @@ export class CompanionLabRuntime {
       provider: route?.provider ?? this.config.llmRoute?.provider ?? 'dsh',
       model: route?.model ?? this.config.llmRoute?.model ?? 'routed',
       l0Hash: this.activeL0HashValue || 'default_l0',
+      promptTokens: turnMeta?.promptTokens,
+      cacheReadTokens: turnMeta?.cacheReadTokens,
       outputTokens: turnMeta?.outputTokens ?? estimatedOutputTokens,
       reasoningTokens: turnMeta?.reasoningTokens ?? 0,
       usageSource: turnMeta?.usageSource ?? 'estimated',
@@ -4577,6 +4603,8 @@ export class CompanionLabRuntime {
       l3SkipReason: prep?.l3SkipReason ?? null,
       cueHandles: prep?.cueHandles ?? [],
       styleMetrics: {
+        replyEntropy: sanitizedAudit.text.trim() ? computeReplyShannonEntropy(sanitizedAudit.text.slice(0, 4096)) : undefined,
+        cleanOutput: !sanitizedAudit.strippedDsml,
         charLen: sanitizedAudit.text.length,
         avgLength: styleSummary.meanChars,
         questionEndingRate: styleSummary.questionEndingRate,
@@ -5137,6 +5165,8 @@ export function mountCompanionLab(
     const register = (tool: Parameters<typeof tools.register>[0]) => {
       if (memoryTools.has(tool.name)) access.remember(tool, 'memory');
       if (tool.name === 'group_skip') access.remember(tool, 'social');
+      if (tool.name === 'dispatch_task') access.remember(tool, 'delegation');
+      if (tool.name === 'run_distilled_skill') access.remember(tool, 'skill');
       return tools.register(tool);
     };
     if (typeof tools.guard === 'function') {
@@ -5666,6 +5696,8 @@ export function mountCompanionLab(
       const events = readDshSessionEvents(agent.session);
       let matchedReplyText = '';
       let attemptUsage: {
+        promptTokens?: number;
+        cacheReadTokens?: number;
         outputTokens?: number;
         reasoningTokens?: number;
         usageSource?: 'provider_report' | 'estimated';
@@ -5704,6 +5736,7 @@ export function mountCompanionLab(
           );
           const elapsed = Number(data?.elapsedMs ?? data?.durationMs);
           attemptUsage = {
+            ...cacheUsage(usage),
             outputTokens: Number.isFinite(outTok) && outTok > 0 ? outTok : undefined,
             reasoningTokens: Number.isFinite(reasonTok) && reasonTok >= 0 ? reasonTok : undefined,
             usageSource: Number.isFinite(outTok) && outTok > 0 ? 'provider_report' : 'estimated',

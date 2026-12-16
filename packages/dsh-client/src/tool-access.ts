@@ -95,8 +95,8 @@ export function ToolAccessPanel({ zh, value, disabled, onChange }: Props) {
       h('button', { type: 'button', className: 'dcl-btn dcl-btn-mini', disabled: status === 'loading',
         onClick: () => setEpoch(n => n + 1) }, zh ? '刷新 DSH 工具' : 'Refresh DSH tools')),
     h('div', { className: 'dcl-card-desc' }, zh
-      ? '仅管理 IM 会话。自动模式放行内置计算、记忆和静默工具。人工允许优先于自动评估，仍受 DSH 挂载和审批限制。'
-      : 'IM only. Automatic mode permits built-in calculations, memory and silence controls. Overrides remain subject to DSH availability and approvals.'),
+      ? '仅管理 IM 会话。自动模式允许内置计算、记忆和静默。仅已确认的主人私聊额外允许后台派单和已验证技能。人工设置优先，仍受 DSH 挂载和审批限制。'
+      : 'IM only. Automatic mode permits local utilities, memory and silence controls. Only confirmed owner DMs also get task dispatch and verified skills. Overrides still require DSH availability and approval.'),
     h('div', { className: 'dcl-banner' }, zh
       ? '外部工具可能读写服务器或发送聊天内容。确认来源和用途后再允许。工具定义变化时，旧授权会暂停，禁止项继续生效。'
       : 'External tools may access server files or send chat content. Check their source before granting access. Changes to the definition pause grants and keep denials.'),

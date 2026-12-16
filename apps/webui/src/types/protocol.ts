@@ -618,6 +618,21 @@ export interface TurnMetricRecord {
 }
 
 export interface EvolutionCycleLogEntry {
+  readonly cycleId?: string;
+  readonly rsiObservation?: {
+    status: 'insufficient' | 'observed' | 'frozen' | 'replayed' | 'failed';
+    delivered: number;
+    outages: number;
+    diagnosisTurns: number;
+    replayedTurns: number;
+    candidates: number;
+    passed: number;
+    reused: boolean;
+    observedAt: string;
+    cause: string | null;
+    coverage: Record<string, number>;
+    stages: string[];
+  };
   readonly atTurn: number;
   readonly ts: string;
   readonly audienceId: string;

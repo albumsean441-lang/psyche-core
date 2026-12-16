@@ -377,7 +377,7 @@ export class CompanionApiServer {
     this.staticDir = resolveDefaultWebuiDistDir(options.staticDir);
     this.allowCors = options.allowCors !== false;
     this.maxBodyBytes = Math.max(64 * 1024, options.maxBodyBytes ?? 4 * 1024 * 1024);
-    this.version = options.version ?? '0.6.0';
+    this.version = options.version ?? '0.6.1';
     this.getLatestSession = options.getLatestSession;
   }
 
@@ -911,7 +911,7 @@ export class CompanionApiServer {
       pruneReason: r.prune_reason == null ? null : String(r.prune_reason),
     }));
 
-    let cycSql = 'SELECT * FROM evolution_cycles WHERE 1 = 1';
+    let cycSql = 'SELECT *, COUNT(*) OVER () AS filtered_count FROM evolution_cycles WHERE 1 = 1';
     const cycArgs: unknown[] = [];
     if (roleId && roleId !== 'ALL') {
       cycSql += ' AND role_id = ?';
@@ -921,17 +921,17 @@ export class CompanionApiServer {
       cycSql += ' AND audience_id = ?';
       cycArgs.push(audienceId);
     }
-    cycSql += ' ORDER BY created_at ASC LIMIT 40';
-    const cycleRows = db.prepare(cycSql).all(...(cycArgs as any[])) as Record<string, unknown>[];
+    cycSql += ' ORDER BY created_at DESC, rowid DESC LIMIT 40';
+    const cycleRows = db.prepare(cycSql).all(...(cycArgs as any[])).reverse() as Record<string, unknown>[];
 
     const cycles = cycleRows.map((r, idx) => {
-      const homeostaticVector = safeJsonParse(String(r.input_summary_json ?? '{}'), {
+      const { rsiObservation, ...homeostaticVector } = safeJsonParse<Record<string, unknown> | null>(String(r.input_summary_json ?? '{}'), null) ?? {
         maintenance: 0.72,
         engagementDepth: 0.65,
         criterionAlignment: 0.78,
         safety: 0.95,
         liveliness: 0.8,
-      });
+      };
       const promotedIds = safeJsonParse<string[]>(String(r.promoted_ids_json ?? '[]'), []);
       const prunedIds = safeJsonParse<string[]>(String(r.pruned_ids_json ?? '[]'), []);
       const rejectedL0Conflicts = safeJsonParse<Array<{ constraintText: string; reasons: string[]; score: number }>>(
@@ -940,11 +940,12 @@ export class CompanionApiServer {
       );
       return {
         cycleId: String(r.cycle_id),
-        atTurn: (idx + 1) * 5,
+        atTurn: Number(r.filtered_count) - cycleRows.length + idx + 1,
+        rsiObservation,
         ts: String(r.created_at),
         roleId: String(r.role_id),
         audienceId: String(r.audience_id),
-        fieldType: 'public_group' as FieldType,
+        fieldType: (String(r.audience_id).includes(':dm:') ? 'private_dm' : 'public_group') as FieldType,
         result: {
           mode: String(r.mode) as VolatileExperimentConfig['evolutionMode'],
           homeostaticVector,
@@ -966,7 +967,7 @@ export class CompanionApiServer {
       constraints,
       cycles,
       summary: {
-        totalCycles: cycles.length,
+        totalCycles: Number(cycleRows[0]?.filtered_count ?? 0),
         activeCount: constraints.filter((c) => c.status === 'ACTIVE').length,
         proposedCount: constraints.filter((c) => c.status === 'PROPOSED').length,
         prunedCount: constraints.filter((c) => c.status === 'PRUNED').length,
@@ -2088,7 +2089,16 @@ export class CompanionApiServer {
       createdAt: String(r.created_at),
     }));
 
+    // Offline audits are kept separate from active machines and canary candidates.
+    let obsSql = "SELECT role_id, audience_id, created_at, json_extract(input_summary_json, '$.rsiObservation') summary " +
+      "FROM evolution_cycles WHERE CASE WHEN json_valid(input_summary_json) THEN json_type(input_summary_json, '$.rsiObservation') = 'object' ELSE 0 END";
+    const args: string[] = [];
+    if (roleId && roleId !== 'ALL') { obsSql += ' AND role_id=?'; args.push(roleId); }
+    if (audienceId && audienceId !== 'ALL') { obsSql += ' AND audience_id=?'; args.push(audienceId); }
+    const observations = db.prepare(obsSql + ' ORDER BY created_at DESC, rowid DESC LIMIT ?').all(...args, limit)
+      .map(row => ({ roleId: row.role_id, audienceId: row.audience_id, at: row.created_at, summary: safeJsonParse(String(row.summary), {}) }));
     return {
+      observations,
       stateMachines,
       transitions,
       candidates,

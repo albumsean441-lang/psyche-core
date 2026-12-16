@@ -60,13 +60,18 @@ function statusTagClass(status: EvolvedConstraintStatus): string {
 export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
   const { l0Spec, l0Meta, evolutionCycles, summary } = dataset;
 
-  const [selectedCycleIdx, setSelectedCycleIdx] = useState<number>(
-    Math.max(0, evolutionCycles.length - 1),
-  );
+  const [selectedStamp, setSelectedStamp] = useState('');
+  const selected = evolutionCycles.findIndex(c => (c.cycleId ?? c.ts) === selectedStamp);
+  const selectedCycleIdx = selected >= 0 ? selected : Math.max(0, evolutionCycles.length - 1);
+  const setSelectedCycleIdx = (index: number) => {
+    const cycle = evolutionCycles[index];
+    setSelectedStamp(!cycle || index === evolutionCycles.length - 1 ? '' : cycle.cycleId ?? cycle.ts);
+  };
   const [statusFilter, setStatusFilter] = useState<'ALL' | EvolvedConstraintStatus>('ALL');
   const [showFewShots, setShowFewShots] = useState<boolean>(false);
 
   const activeCycle = evolutionCycles[selectedCycleIdx] ?? evolutionCycles[evolutionCycles.length - 1];
+  const rsi = activeCycle?.rsiObservation;
   const baselineCycle = evolutionCycles[0];
 
   // Aggregate unique constraints across all cycles (latest state per constraintId)
@@ -295,27 +300,53 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
               <div className="section-index">SECTION 02 · QUASI-RSI HOMEOSTATIC TELEMETRY</div>
               <h2 className="section-title">五维稳态向量与场域张力 / 安全曲线</h2>
             </div>
-            <div className="seg-group">
-              {evolutionCycles.map((c, idx) => (
-                <button
-                  key={`${c.atTurn}-${idx}`}
-                  type="button"
-                  className={`seg-btn ${selectedCycleIdx === idx ? 'is-active' : ''}`}
-                  onClick={() => setSelectedCycleIdx(idx)}
-                >
-                  C{idx + 1} @T{c.atTurn}
-                </button>
-              ))}
-            </div>
+            {activeCycle && (
+              <select aria-label="选择演化周期" value={selectedCycleIdx}
+                onChange={event => setSelectedCycleIdx(Number(event.target.value))}
+                style={{ padding: '6px 8px', maxWidth: '48%', fontSize: 12, minWidth: 0 }}>
+                {evolutionCycles.map((c, idx) => (
+                  <option key={c.cycleId ?? c.ts} value={idx}>
+                    {idx === evolutionCycles.length - 1 ? '最新 · ' : ''}
+                    C{c.cycleId ? c.atTurn : idx + 1} · {new Date(c.ts).toLocaleString('zh-CN')}
+                  </option>
+                )).reverse()}
+              </select>
+            )}
           </div>
 
           <div className="panel-body stack-md">
+            {rsi && (
+              <section style={{ borderLeft: '3px solid currentColor', paddingLeft: 14, fontSize: 13, lineHeight: 1.7 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <strong>RSI 离线观察</strong>
+                  <span className="tag tag-cobalt-outline">不影响线上策略</span>
+                </div>
+                {rsi.status === 'failed' ? <div>本轮观察失败，已保留正常维护结果。</div> : <>
+                  <div>
+                    完整送达 {rsi.delivered} 轮 · 诊断 {rsi.diagnosisTurns} 轮 · 回放 {rsi.replayedTurns} 轮
+                    {rsi.outages > 0 && ` · 上游异常 ${rsi.outages} 次`}
+                  </div>
+                  <div>
+                    {rsi.status === 'insufficient' ? '有效样本不足，等待更多回执' :
+                      rsi.status === 'frozen' ? '检测到外部干扰，暂停生成候选' :
+                      rsi.status === 'replayed' ? `离线通过 ${rsi.passed} / ${rsi.candidates} 项候选` : '本轮未进入候选回放'}
+                    {rsi.cause && ` · ${rsi.cause}`}{rsi.reused && ' · 沿用上次结果'}
+                  </div>
+                  <details>
+                    <summary style={{ cursor: 'pointer' }}>诊断样本覆盖</summary>
+                    <div>预测误差 {rsi.coverage.scpVarResidual} 轮 · 用户文本熵 {rsi.coverage.userReplyEntropy} 轮 · 缓存用量 {rsi.coverage.kvCacheHitRate} 轮</div>
+                    <div>缺少标注时不计算记忆召回精度。候选通过表示模拟检查通过，实际效果尚未验证。</div>
+                    <code style={{ overflowWrap: 'anywhere' }}>{rsi.stages.join(' → ')}</code>
+                  </details>
+                </>}
+              </section>
+            )}
             {/* Top half: Radar + 5-Axis Bars */}
             {activeCycle && (
               <div className="grid-12" style={{ alignItems: 'center' }}>
                 <div className="col-5" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start' }}>
                   <div className="label-micro" style={{ marginBottom: 6 }}>
-                    5D HOMEOSTATIC POLYGON (C{selectedCycleIdx + 1} vs BASELINE)
+                    5D HOMEOSTATIC POLYGON (C{activeCycle.cycleId ? activeCycle.atTurn : selectedCycleIdx + 1} vs WINDOW START)
                   </div>
                   <svg width={radarSize} height={radarSize} viewBox={`0 0 ${radarSize} ${radarSize}`}>
                     {[0.25, 0.5, 0.75, 1].map((ring) => (
@@ -559,7 +590,8 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                         fontWeight={selectedCycleIdx === i ? '600' : '400'}
                         fill={selectedCycleIdx === i ? '#E2001A' : '#4A4C52'}
                       >
-                        T{c.atTurn}
+                        {(i % Math.ceil(evolutionCycles.length / 6) === 0 || selectedCycleIdx === i)
+                          ? (c.cycleId ? 'C' : 'T') + c.atTurn : ''}
                       </text>
                     </g>
                   );
