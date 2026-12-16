@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.4.2 · Developer Beta" height="26"></a>
+  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.5.0 · Developer Beta" height="26"></a>
   <a href="./package.json"><img src="./docs/media/runtime.svg" alt="Node.js 24+" height="26"></a>
   <a href="./LICENSE"><img src="./docs/media/license.svg" alt="AGPL-3.0-only" height="26"></a>
 </p>
@@ -39,7 +39,7 @@ dsh --profile web
 <details>
 <summary><strong>接入 QQ 群聊与私聊</strong>　·　Psyche DSH IM</summary>
 
-在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.1.6**。重新启动宿主后，在 IM 面板连接机器人。
+在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.2.0**。重新启动宿主后，在 IM 面板连接机器人。
 
 ```sh
 dsh plugin --profile web add github:albumsean441-lang/psyche-dsh-im
@@ -119,6 +119,22 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 
 </details>
 
+## 群里常说的词
+
+群友说「猫猫车」时，普赛珂会先从本群的释义、简称和上下文中找规律。两位不同成员给出一致的解释后，下次聊到这个词，模型就能参考这层意思。出现分歧时，暂时搁置有争议的解释。词义只在原角色和原群生效，不能改变权限或人格。
+
+在 DSH 的 PsycheCore 设置中选择「本群用语学习」或直接配置 `fastGate.groupGlossaryMode`。
+
+| 模式 | 行为 |
+| --- | --- |
+| `ask`（默认） | 每 15 天合并清理。每轮最多为两个低置信度的词提供提问机会，间隔至少一小时 |
+| `observe` | 仅在本地整理，不向群里提问，也不把释义加入回复 |
+| `off` | 暂停收集、整理和使用，保留已有数据 |
+
+只有 IM 0.2.0 及以上确认允许插话、同步启用且处于真实投递模式时，才可能主动询问。候选词需要至少两人用过、出现至少三次，并再次出现在对话中。静默、冷却、插话额度和决策模型仍有效。清理任务本身不会向 QQ 发消息。习惯和节奏仍默认只观察。
+
+同源接口在新版 DSH 使用宿主已认证的访问者。旧版通过 `connection.admit` 或 `connection.requestRejection` 核验请求。宿主未提供准入服务时返回 503。独立的本地 API 仍使用原有认证配置。
+
 ## 控制台
 
 从一条回复往回查，可以看到哪些记忆进入了上下文、哪些内容占用了预算，也可以逐条裁决相互矛盾的记录。
@@ -142,7 +158,7 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 
 ## 技术文档
 
-TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算，返回结果或写入建议。当前数据库为 **Schema v8**，部分设计文档仍描述早期版本，版本差异见[更新记录](./CHANGELOG.md)。
+TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算，返回结果或写入建议。当前数据库为 **Schema v9**，部分设计文档仍描述早期版本，版本差异见[更新记录](./CHANGELOG.md)。
 
 | 想了解什么 | 从哪里读起 |
 | --- | --- |
@@ -200,7 +216,7 @@ npm run test:ts
 npm run test:py
 ```
 
-使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.4.2.tgz` 安装。
+使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.5.0.tgz` 安装。
 
 只想看控制台时，可跳过 DSH，使用内存数据库单独启动。退出进程后本次数据会清空。
 

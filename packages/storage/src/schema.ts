@@ -6,7 +6,7 @@
  * - Datable Governance Ledger & P6 Structural Missingness views
  */
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export const SCHEMA_DDL = `
 PRAGMA journal_mode = WAL;
@@ -732,6 +732,16 @@ CREATE INDEX IF NOT EXISTS idx_group_habits_scope
   ON group_habits(role_id, audience_id, status);
 
 -- v8. Per-room clock and opt-in experiments, no raw message text.
+-- Compact per-room glossary, with a persistent 15-day consolidation clock.
+CREATE TABLE IF NOT EXISTS group_lexicons (
+  role_id TEXT NOT NULL,
+  audience_id TEXT NOT NULL,
+  due_ms INTEGER NOT NULL,
+  state_json TEXT NOT NULL CHECK (json_valid(state_json)),
+  PRIMARY KEY (role_id, audience_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_lexicons_due ON group_lexicons(due_ms);
+
 CREATE TABLE IF NOT EXISTS group_conversation_state (
   role_id TEXT NOT NULL, audience_id TEXT NOT NULL,
   last_ms INTEGER NOT NULL, gaps_json TEXT NOT NULL,

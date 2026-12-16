@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { admitRoute, type HostConnection } from './route-admission.ts';
+import { GroupGlossary, type TermCue, type TermOffer } from './group-glossary.ts';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -154,6 +156,7 @@ export interface DshContextLike {
   provide?(name: string, value: unknown): void;
   get?(key: string): any;
   readonly fiber?: unknown;
+  readonly connection?: HostConnection;
   webServer?: {
     register(route: {
       kind: 'exact' | 'prefix';
@@ -402,6 +405,7 @@ export function parseProviderModelRef(
 }
 
 type GroupAct = {
+  term?: TermOffer;
   habitId?: string;
   kind: 'direct_reply' | 'interjection';
   person: string;
@@ -438,6 +442,7 @@ export class CompanionLabRuntime {
   readonly expressionAdoption: ExpressionAdoptionService;
   readonly relationships: RelationshipGovernanceService;
   readonly groupHabits: GroupSocialHabitService;
+  readonly glossary: GroupGlossary;
   readonly tickets: EngineeringTicketManager;
   readonly decisionGate: DecisionGate;
   readonly profiles: ProfileManager;
@@ -509,7 +514,7 @@ export class CompanionLabRuntime {
   private readonly lastDeliveryPlanBySession = new Map<string, RichDeliveryPlan>();
   private readonly lastDeliveryReceiptBySession = new Map<string, DeliveryReceiptReport>();
   private readonly admittedSpeakerBySession = new Map<string, {
-    intent: TurnIntent; eventKey: string; token?: string;
+    intent: TurnIntent; eventKey: string; token?: string; termCue?: TermCue;
     person: string; audience: string; guard: ReturnType<HarassmentGuard['evaluate']>;
     kind: GroupAct['kind'];
   }>();
@@ -591,6 +596,7 @@ export class CompanionLabRuntime {
     this.expressionAdoption = new ExpressionAdoptionService(this.storage);
     this.relationships = new RelationshipGovernanceService(this.storage);
     this.groupHabits = new GroupSocialHabitService(this.storage);
+    this.glossary = new GroupGlossary(this.storage);
     this.profiles = new ProfileManager(this.storage);
     this.llm = deps.llm;
     this.decisionLlm = deps.decisionLlm;
@@ -1131,6 +1137,7 @@ export class CompanionLabRuntime {
   ): Promise<number> {
     if (this.closed) return 0;
     const nowMs = this.nowMsFn();
+    this.glossary.maintain(nowMs, this.config.fastGate?.groupGlossaryMode ?? 'ask');
     const idleThresholdMs = Math.max(1, this.volatileExperiment.idleFoldMinutes) * 60_000;
     let maintained = 0;
     for (const [sessionId, entry] of this.observedSessionsById.entries()) {
@@ -2746,6 +2753,15 @@ export class CompanionLabRuntime {
       );
     }
 
+    const term = alreadyGated && groupAct && !observed.replay && !observed.readFailed &&
+      (this.config.fastGate?.groupGlossaryMode ?? 'ask') === 'ask' ? admitted.termCue : undefined;
+    if (term && groupAct && !steerResult?.data.exitIntentDetected) {
+      if (!term.offer) extraDirectives.unshift(term.directive);
+      else if (groupAct.kind === 'interjection' && this.glossary.reserve(identity, term.offer, nowEventMs)) {
+        extraDirectives.unshift(term.directive);
+        groupAct.term = term.offer;
+      }
+    }
     const cue = emitter.composeTurnCue({
       turnNo: params.turnNo,
       recallCards: retrievalResult?.data.cards ?? [],
@@ -3133,16 +3149,26 @@ export class CompanionLabRuntime {
       this.groupHabits.feedback({ roleId: scope.roleId, audienceId: scope.audienceId,
         personId: scope.speakerPersonId! }, intent, params.envelope.replyToMessageId, nowIso);
     }
+    const eventKey = params.envelope.messageId || createHash('sha256').update(
+      JSON.stringify([params.sessionId, nowIso, intent.text])).digest('hex');
+    const termCue = trusted && scope.fieldType === 'public_group' && params.envelope.platform === 'qq_official' &&
+      params.envelope.conversationType === 'group' && !harassmentResult.strikeAdded && !intent.quiet &&
+      !intent.resume && !intent.hostile && !intent.preference && !intent.corrected && !intent.repair
+      ? this.glossary.observe({
+          roleId: scope.roleId, audienceId: scope.audienceId, person: scope.speakerPersonId!,
+          eventKey, text: intent.text, now: Date.parse(nowIso), reply: params.envelope.replyToMessageId,
+          mode: this.config.fastGate?.groupGlossaryMode ?? 'ask',
+          mayAsk: params.envelope.canAskGroupTerm === true && settings.decision.enabled,
+          addressed: params.envelope.directMentioned || quotedBot,
+        }) : undefined;
     const rememberAdmission = (kind: GroupAct['kind']) => {
       if (!trusted) return;
       const person = scope.speakerPersonId!;
-      const eventKey = params.envelope.messageId || createHash('sha256').update(
-        JSON.stringify([params.sessionId, nowIso, intent.text])).digest('hex');
       const token = kind === 'direct_reply' && intent.preference && habitMode !== 'off'
         ? this.groupHabits.issueEvidence({roleId: scope.roleId, audienceId: scope.audienceId,
             personId: person, nowMs: Date.parse(nowIso), intent, eventKey}) : undefined;
       this.admittedSpeakerBySession.set(params.sessionId, {
-        person, audience: scope.audienceId, guard: harassmentResult, kind, intent, eventKey, token,
+        person, audience: scope.audienceId, guard: harassmentResult, kind, intent, eventKey, token, termCue,
       });
       if (this.admittedSpeakerBySession.size > 512) this.admittedSpeakerBySession.delete(this.admittedSpeakerBySession.keys().next().value!);
     };
@@ -3152,7 +3178,7 @@ export class CompanionLabRuntime {
       const nowMs = Date.parse(nowIso) || Date.now();
       const fastRes = this.fastGate.evaluateGroupGate({
         localRule,
-        intent,
+        intent: termCue?.offer ? { ...intent, opening: true } : intent,
         roleId: scope.roleId,
         audienceId: scope.audienceId,
         speakerPersonId: scope.speakerPersonId,
@@ -3385,6 +3411,9 @@ export class CompanionLabRuntime {
         observationId: obsId,
         nowMs: Date.parse(settledAtIso) || Date.now(),
       });
+      if (act.term && (this.config.fastGate?.groupGlossaryMode ?? 'ask') === 'ask') {
+        this.glossary.delivered(scope, act.term, report.providerMessageIds ?? [], Date.parse(settledAtIso));
+      }
       if (act.habitId && this.config.fastGate?.groupHabitMode === 'apply') {
         this.groupHabits.delivered({roleId: act.role, audienceId: act.audience, personId: act.person},
           act.habitId, report.providerMessageIds ?? [], Date.parse(settledAtIso));
@@ -3541,7 +3570,7 @@ export class CompanionLabRuntime {
 
     return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.4.2',
+      pluginVersion: '0.5.0',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,
@@ -3691,6 +3720,10 @@ export class CompanionLabRuntime {
       `- WebUI / API Server: ${this.apiServerInfo ? `${this.apiServerInfo.url} (auth=${this.apiServerInfo.authRequired ? 'bearer' : 'open'}, webui=${this.apiServerInfo.staticDir ? 'ready' : 'api-only'})` : this.apiServerLastErrorValue ? `degraded (${this.apiServerLastErrorValue})` : 'disabled'}`,
     ];
     const hints = this.getDegradationHints();
+    if (scope.fieldType === 'public_group') {
+      const terms = this.glossary.status(scope);
+      if (terms) lines.push(`- 群内用语 · ${this.config.fastGate?.groupGlossaryMode ?? 'ask'} · ${terms.total} 个词，已归纳 ${terms.known} 个，待询问 ${terms.queued} 个，本轮已给出 ${terms.used}/2 次提问机会，下次整理 ${terms.next}`);
+    }
     if (room) lines.push(`- 群聊节奏观察 · ${room.considered} 条非直接消息中建议稍等 ${room.would_wait} 次，实际拦截 0 次 · 习惯模式 ${this.config.fastGate?.groupHabitMode ?? 'observe'}`);
     if (hints.length > 0) {
       lines.push(`- Runtime Notes / 降级提示 (${hints.length}):`);
@@ -4561,7 +4594,9 @@ export class CompanionLabRuntime {
     // A successful generation is not a transport receipt. IM settles separately.
     if (scope.audienceId.startsWith('im:')) {
       this.pendingGeneration.set(sessionId, {
-        act: prep?.groupAct,
+        act: prep?.groupAct?.term && (!replyText.toLowerCase().includes(prep.groupAct.term.word.toLowerCase()) ||
+          !/[?？]|什么意思|什么含义|怎么理解|是什么梗|指什么/u.test(replyText))
+          ? { ...prep.groupAct, term: undefined } : prep?.groupAct,
         traceId: generationTraceId, digest: createHash('sha256').update(replyText.trim()).digest('hex'),
       });
       if (this.pendingGeneration.size > 512) this.pendingGeneration.delete(this.pendingGeneration.keys().next().value!);
@@ -5715,7 +5750,8 @@ export function mountCompanionLab(
         path: '/api/companion',
         auth: 'required',
         handler: async (req, res, peer) => {
-          await hostApi.handleHttpRequest(req, res, { trustHostAuth: peer !== undefined });
+          if (!admitRoute(req, res, peer, () => ctx.get?.('connection') ?? ctx.connection)) return;
+          await hostApi.handleHttpRequest(req, res, { trustHostAuth: true });
         },
       });
     } catch {

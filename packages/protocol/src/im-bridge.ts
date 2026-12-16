@@ -101,6 +101,8 @@ export interface CompanionInboundEnvelope {
   readonly messageId?: string;
   readonly text: string;
   readonly directMentioned: boolean;
+  /** Set only by a live IM binding that allows group interjections. */
+  readonly canAskGroupTerm?: boolean;
   readonly isOwner?: boolean;
   readonly isThirdPartyBot?: boolean;
   readonly replyToMessageId?: string;

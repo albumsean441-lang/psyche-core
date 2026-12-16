@@ -187,7 +187,7 @@ test('SQLite Schema v6 live-migrates legacy v5 database preserving existing reca
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
       assert.equal(Number(ver.value), SCHEMA_VERSION);
-      assert.equal(SCHEMA_VERSION, 8);
+      assert.equal(SCHEMA_VERSION, 9);
 
       const legacy = storage.connection.prepare("SELECT preview_text FROM recall_objects WHERE handle = 'mem/legacy_01'").get() as { preview_text: string };
       assert.equal(legacy.preview_text, 'Legacy memory');

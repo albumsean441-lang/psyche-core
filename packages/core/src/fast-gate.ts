@@ -23,6 +23,7 @@ const EXIT_INTENT_RE =
 export interface FastGateConfig {
   readonly groupQuietSeconds: number;
   readonly groupHabitMode: 'off' | 'observe' | 'apply';
+  readonly groupGlossaryMode: 'off' | 'observe' | 'ask';
   readonly privateClosingWindowSec: number;
   readonly groupHighIntensityWindowSec: number;
   readonly groupHighIntensityThreshold: number;
@@ -36,6 +37,7 @@ export interface FastGateConfig {
 export const DEFAULT_FAST_GATE_CONFIG: FastGateConfig = {
   groupQuietSeconds: 600,
   groupHabitMode: 'observe',
+  groupGlossaryMode: 'ask',
   privateClosingWindowSec: PRIVATE_DM_STRUCTURAL_CLOSING_WINDOW_SEC,
   groupHighIntensityWindowSec: PUBLIC_GROUP_GATE_PRIORS.groupHighIntensityWindowSec,
   groupHighIntensityThreshold: PUBLIC_GROUP_GATE_PRIORS.groupHighIntensityThreshold,
