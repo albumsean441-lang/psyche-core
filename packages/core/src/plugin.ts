@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { admitRoute, type HostConnection } from './route-admission.ts';
+import { CompanionToolAccess, currentImHub, type Registry } from './tool-access.ts';
+import { createUtilityTools } from './utility-tools.ts';
 import { GroupGlossary, type TermCue, type TermOffer } from './group-glossary.ts';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -199,7 +201,7 @@ export interface DshContextLike {
       text: (ctx: any) => string;
     }): () => void;
   };
-  tools?: {
+  tools?: Registry & {
     register(tool: {
       name: string;
       description: string;
@@ -1419,6 +1421,7 @@ export class CompanionLabRuntime {
   private static computeLiveSnapshotSignature(cfg: CompanionLabConfig): string {
     return JSON.stringify({
       roleId: cfg.roleId,
+      toolAccess: cfg.toolAccess,
       sidecarEnabled: cfg.sidecar.enabled,
       sidecarBudgetMs: cfg.sidecar.budgetMs,
       embeddings: cfg.embeddings,
@@ -3570,7 +3573,7 @@ export class CompanionLabRuntime {
 
     return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.5.0',
+      pluginVersion: '0.6.0',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,
@@ -5119,9 +5122,37 @@ export function mountCompanionLab(
     );
   }
 
+  const access = new CompanionToolAccess({
+    registry: ctx.tools ?? {},
+    presets: () => ctx.get?.('agentPresets'),
+    hub: currentImHub,
+    audience: id => runtime.storage.getSessionBinding(id)?.audienceId,
+    session: id => ctx.sessions?.get?.(id) as { id?: string } | undefined,
+    rules: () => runtime.syncLiveConfig().toolAccess ?? [],
+  });
   if (ctx.tools) {
+    const tools = ctx.tools;
+    const memoryTools = new Set(['recall_read', 'recall_long_term_memory', 'read_memory_evidence',
+      'memorize_long_term_memory', 'forget_long_term_memory', 'update_user_profile']);
+    const register = (tool: Parameters<typeof tools.register>[0]) => {
+      if (memoryTools.has(tool.name)) access.remember(tool, 'memory');
+      if (tool.name === 'group_skip') access.remember(tool, 'social');
+      return tools.register(tool);
+    };
+    if (typeof tools.guard === 'function') {
+      cleanups.push(tools.guard(access.guard));
+    } else {
+      cleanups.push(registerDshHook(ctx, 'tools/pre-execute', (exec, next) => {
+        const reason = access.guard(exec);
+        return reason ? { kind: 'deny', reason } : next();
+      }));
+    }
+    for (const tool of createUtilityTools()) {
+      access.remember(tool, 'utility');
+      cleanups.push(tools.register(tool));
+    }
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'recall_read',
         description:
           'Read full detail, provenance metadata, and linked Chain-of-Recall handles (memories, episode digests, turn slices, person cards) within the authorized 3D scope.',
@@ -5163,7 +5194,7 @@ export function mountCompanionLab(
 
     // Statically mounted `group_skip` tool (keeps `tools_hash` constant for KV Cache stability)
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'group_skip',
         description:
           'Choose quiet listening without speaking in a public group when chiming in would feel forced. Rejected if you were directly @-mentioned.',
@@ -5209,7 +5240,7 @@ export function mountCompanionLab(
 
     // Statically mounted `dispatch_task` tool for background high-thinking `companion-worker` execution
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'dispatch_task',
         description:
           'Dispatch a long-running coding, research, analysis, or billion-context retrieval task to the background companion-worker without blocking chat. Intermediate progress and final results flow back via CrossWindowBridge.',
@@ -5270,7 +5301,7 @@ export function mountCompanionLab(
 
     // LivingMemory v2 Agentic Memory Tool Suite (statically registered to keep tools_hash stable)
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'recall_long_term_memory',
         description:
           'Actively search long-term memories with dual-route retrieval, speaker/time filters, and pagination. Explicitly reinforces returned memories and shares the per-turn AgenticRecallBudget.',
@@ -5291,7 +5322,7 @@ export function mountCompanionLab(
     );
 
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'read_memory_evidence',
         description:
           'Deep-read typed live memory_atoms and isolated raw memory_sources dialogue quotes for a memory handle. Reinforces ONLY on page 0 (offset=0).',
@@ -5312,7 +5343,7 @@ export function mountCompanionLab(
     );
 
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'memorize_long_term_memory',
         description:
           'Explicitly save an important fact, preference, plan, or relationship milestone into long-term memory along with typed TTL memory_atoms, vector embedding, and raw provenance.',
@@ -5333,7 +5364,7 @@ export function mountCompanionLab(
     );
 
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'forget_long_term_memory',
         description:
           'Retract (`forget`) or restorably archive (`archive`) an outdated or unwanted memory within the authorized 3D scope, cleaning FTS indexes and child atoms.',
@@ -5354,7 +5385,7 @@ export function mountCompanionLab(
     );
 
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'update_user_profile',
         description:
           'Update structured versioned user profile sections (`basic`, `preferences`, `status`, `task_preferences`) with set/append/remove operations and evidence gating.',
@@ -5377,7 +5408,7 @@ export function mountCompanionLab(
     // Living Cognitive Engine (v0.3.0): Statically mounted `run_distilled_skill` dispatcher
     // Keeps `tools_hash` strictly constant (protecting KV Cache prefix) while dynamically invoking verified Tier 3 skills!
     cleanups.push(
-      ctx.tools.register({
+      register({
         name: 'run_distilled_skill',
         description:
           'Invoke a sandbox-verified Tier-3 distilled executable skill (`status=verified` only) in an isolated Python subprocess without mutating tool schemas or breaking KV Cache.',
@@ -5751,6 +5782,23 @@ export function mountCompanionLab(
         auth: 'required',
         handler: async (req, res, peer) => {
           if (!admitRoute(req, res, peer, () => ctx.get?.('connection') ?? ctx.connection)) return;
+          if (req.url?.split('?')[0] === '/api/companion/tool-access') {
+            res.setHeader('Cache-Control', 'no-store');
+            if (req.method !== 'GET') {
+              res.writeHead(405, { Allow: 'GET' });
+              res.end();
+              return;
+            }
+            try {
+              const catalog = await access.catalog();
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify(catalog));
+            } catch {
+              res.writeHead(503);
+              res.end();
+            }
+            return;
+          }
           await hostApi.handleHttpRequest(req, res, { trustHostAuth: true });
         },
       });

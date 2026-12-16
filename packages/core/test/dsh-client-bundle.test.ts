@@ -148,6 +148,15 @@ test('dsh-companion-lab/client declares all accessed Cordis services and renders
 
   currentStatus = 'ready';
   const readyHtml = ReactDOMServer.renderToString(section.render({}));
+  assert.match(readyHtml, /管理工具权限/);
+  const toolSection = registered.get('settings.section:dsh-companion-lab-tools');
+  assert.ok(toolSection);
+  const toolsHtml = ReactDOMServer.renderToString(toolSection.render({}));
+  assert.match(toolsHtml, /陪伴工具权限/);
+  assert.match(toolsHtml, /普通私聊/);
+  assert.match(toolsHtml, /主人私聊/);
+  assert.match(toolsHtml, /刷新 DSH 工具/);
+  assert.match(ReactDOMServer.renderToString(pluginItem.render({})), /工具权限/);
   assert.match(readyHtml, /主对话模型路由/);
   assert.match(readyHtml, /核心人设 L0/);
   assert.match(readyHtml, /群聊节奏与防抖合并/);

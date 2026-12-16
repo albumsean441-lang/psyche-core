@@ -37,7 +37,7 @@
 ## 工程与科研硬红线速览（Hard Invariants at a Glance）
 
 - **单写者 SQLite 契约**：TypeScript（Node 24 `node:sqlite` + 嵌套 `SAVEPOINT`）是唯一写者；Python Sidecar 永远以 `mode=ro&immutable=0` 只读方式打开数据库，返回确定性 **Write Intents** 由 TS 原子落盘。
-- **冻结前缀与 KV Cache 保护**：L0 人设前缀在会话级锁定（`interpolate: false`），9 个 DSH 工具全部**静态挂载**（含动态技能调度器 `run_distilled_skill`），确保 `l0_hash` 与 `tools_hash` 恒定，不击穿 Provider Prompt KV Cache。
+- **冻结前缀与 KV Cache 保护**：L0 人设前缀在会话级锁定（`interpolate: false`），14 个 DSH 工具全部**静态挂载**（含动态技能调度器 `run_distilled_skill`），确保 `l0_hash` 与 `tools_hash` 恒定，不击穿 Provider Prompt KV Cache。
 - **三维隐私物理隔离**：严格执行 `role_id × audience_id × visibility_policy` 三维 ACL；仅允许**单向** `public_group → private_dm`（30 分钟内非私密话题连续性），数据库 `CHECK` 约束在存储层杜绝私聊进入公域表；`public_group` 实证校准先验**严禁外推**至 `private_dm`。
 - **零摩擦优雅降级**：无 Python 环境（`ENOENT`）、Sidecar 超时/断连、未配置远程 Embedding、缺失 ONNX 权重或 WebUI 端口被占时，**绝不阻塞 DSH 宿主启动或中断对话**，自动切换至内置纯 TypeScript 引擎并输出中英双语诊断提示。
 - **离线评测盲测隔离**：`data/local_private/` 目录严格 `.gitignore` 隔离；任何代码与测试严禁读取 `test_heldout_*` 留出测试集（Python 加载器硬抛 `PermissionError`）。

@@ -377,7 +377,7 @@ export class CompanionApiServer {
     this.staticDir = resolveDefaultWebuiDistDir(options.staticDir);
     this.allowCors = options.allowCors !== false;
     this.maxBodyBytes = Math.max(64 * 1024, options.maxBodyBytes ?? 4 * 1024 * 1024);
-    this.version = options.version ?? '0.5.0';
+    this.version = options.version ?? '0.6.0';
     this.getLatestSession = options.getLatestSession;
   }
 

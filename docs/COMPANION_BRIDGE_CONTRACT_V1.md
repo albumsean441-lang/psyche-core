@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | **渠道传输与鉴权** | 接收统一消息结构 | `ImTransport` 抽象、腾讯官方 QQ SDK（`@tencent-connect/qqbot-nodejs` WebSocket + `@tencent-connect/qqbot-connector` 扫码） |
 | **入站防抖与前置门控** | 提供 3D Scope 绑定、`HarassmentGuard`、`FastGate`、`DecisionGate`、`InputDebouncer` 策略 | 收集外部入站事件、附件预下载、执行防抖窗口合并、在唤醒 DSH 主模型**之前**调用 `bridge.evaluateInbound()`（静默直接丢弃，零 `TURN_BLOCKED`、零主模型消耗） |
-| **会话与安全隔离** | 维持 Frozen L0 + 9 静态工具 + LivingMemory v2 + RSI | 驱动 DSH `workspaceRegistry` + `sessionController` + 专用安全 Preset（`companion-owner-private` vs `companion-social` 零本机工具） |
+| **会话与安全隔离** | 维持 Frozen L0 + 14 个静态工具 + LivingMemory v2 + RSI | 驱动 DSH `workspaceRegistry` + `sessionController` + 专用安全 Preset（`companion-owner-private` vs `companion-social` 零本机工具） |
 | **出站分段与媒体编解码** | 产出配额感知的 `RichDeliveryPlan`（`OutboundSegment[]` + 对数打字节奏 + 清洗）；Phase 2 产出 `sticker`/`voice` 意图 | 按 `ChannelCapabilities` 执行逐气泡发送、递增 `msg_seq`、SILK 语音转码（`silk-wasm`）、分片传图、失败文本兜底、打断截断并回传 `settleDelivery()` |
 | **主动搭话 Outbox（③）** | `RoleLifeEngine` + `ProactiveEngine` + `SuperAgentOutbox`（效果键统一为 `proactive_reply`） | 通过 `bridge.setOutboxTransport()` 挂载真实投递器：被动窗口内优先带 `msg_id`，超窗走主动 API，结算 `sent / waiting / channel_ignored / channel_gone` |
 | **前端 IM 与观测台** | 同源挂载 `/api/companion/*` 只读与治理 API（复用 `ctx.webServer`） | DSH 会话窗口内槽位耦合（Header / TurnTail / InputDock / `sidebar.right.pane.tab` 拟真 IM 气泡窗 / 左侧扫码与三栏总台）+ `/api/companion-im/*` + SSE 实时流 |

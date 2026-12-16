@@ -15,7 +15,7 @@
    - 任何单次 RPC 超出 `budgetMs`（默认 `250ms`）或子进程缺失/异常时，立即 fail-open 退回内置纯 TypeScript 实现，并进入 60s 退避冷却，**永不阻塞主对话或导致 SQLite 锁竞争**。
 2. **冻结 L0 前缀与恒定 `tools_hash`（Prompt KV Cache 物理护栏）**
    - 角色核心身份编译为不可变 **L0 前缀**（`role_l0_revisions`），通过 `ctx.systemPrompt.section({ name: 'companion-l0-frozen', interpolate: false })` 锚定在 System Prompt 头部，并用 `session_bindings.l0_hash` 锁定；绝不将动态时间、实时情绪或本轮回忆拼入 L0。
-   - 全部 9 个 DSH 工具（含用于执行 Tier-3 蒸馏技能的 `run_distilled_skill` 静态分发器）在插件挂载时**一次性静态注册**，保证请求体内的 `tools_hash` 在跨轮与技能演化过程中严格不变。
+   - 全部 14 个 DSH 工具（含用于执行 Tier-3 蒸馏技能的 `run_distilled_skill` 静态分发器）在插件挂载时**一次性静态注册**，保证请求体内的 `tools_hash` 在跨轮与技能演化过程中严格不变。
    - 动态信息严格分层：低频状态跃迁走 **L1**（`<state-shift>` 稀疏通知），单轮按需回忆与策略提示走 **L3**（`<cue>` 极简稀疏提示，受 `maxCueChars <= 400` 约束），并在冷缓存边界（`idleFoldMinutes >= 15`）经原生 DSH `surfaceOp: replace` 折叠并归档原始对话，防止历史上下文膨胀击穿缓存。
 3. **三维隐私物理隔离与单向连续性（`role_id × audience_id × visibility_policy`）**
    - 所有记忆（`memories`）、事实原子（`memory_atoms`）、出处原文（`memory_sources`）、图谱对象（`recall_objects` / `recall_edges`）、概念晶体（`concept_crystals`）与技能（`executable_skills`）均强制绑定 `(role_id, audience_id, visibility)` 三元组。
@@ -281,7 +281,7 @@ DSH `0.2.x` 将会话存储升级至 `SESSION_FORMAT_VERSION = 4`，引入了三
 
 - **`ctx.systemPrompt.section`**：挂载 L0 时显式传入 `interpolate: false`（DSH `0.2.x` 原生支持禁止模板插值，叠加 `escapeTemplateBraces()` 双保险），并通过 `ctx.systemPrompt.getSectionOrder?.('DEPLOYMENT_PERSONA_PREFIX') + 10` 动态定位在部署人设前缀之后。
 - **`ctx.commands.register`**：为 `/context` 与 `/companion` 提供稳定 `definitionId`（`'dsh-companion-lab:context'`、`'dsh-companion-lab:companion'`），便于 DSH `0.2.x` 命令路由与冲突去重。
-- **`ctx.tools.register` JSON Schema 严格子集**：DSH `0.2.x` 的 `assertToolDefinition` / `assertSupportedJsonSchema` 会严格校验每个工具的 `parameters` 与 `output.schema`（仅允许 `type`、`oneOf`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`const` 及文档标注字段）。本插件全部 9 个静态工具均已通过 `0.2.3-alpha.3` 真实校验器验证。
+- **`ctx.tools.register` JSON Schema 严格子集**：DSH `0.2.x` 的 `assertToolDefinition` / `assertSupportedJsonSchema` 会严格校验每个工具的 `parameters` 与 `output.schema`（仅允许 `type`、`oneOf`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`const` 及文档标注字段）。本插件全部 14 个静态工具均已通过 `0.2.2-rc.5` 和 `0.3.0-rc.2` 实装验证。
 
 ### 5.5 `ctx.llm.stream()` 的 `reasoningEffort` 协商与防崩溃机制（`dsh-llm`）
 
@@ -294,17 +294,19 @@ DSH `0.2.x` 将会话存储升级至 `SESSION_FORMAT_VERSION = 4`，引入了三
 ### 5.6 DSH `0.2.x` Web Profile 与 Agent Preset 作用域说明
 
 - 在 DSH `0.2.x` 的 `dsh-web-app` 中，宿主预置了多套 Agent Preset（`preset-standard`、`preset-cordis`、`preset-ptc`、`preset-minimal`），各 Preset 内部可挂载隔离的 `compaction` 子组。
-- `cordis.patch.yml` 在根节点禁用 `compaction-basic` / `command-compact` 并插入 `dsh-companion-lab` 后，宿主根级注册的 System Prompt、9 个静态工具、命令与事件监听会**自动继承至所有 Preset**。若需要在特定 Web Preset 中进一步关闭其内部自动压缩，只需在 `$DSH_HOME/profiles/web/cordis.patch.yml` 中按需覆写该 Preset 行即可。
+- `cordis.patch.yml` 在根节点禁用 `compaction-basic` / `command-compact` 并插入 `dsh-companion-lab` 后，宿主根级注册的 System Prompt、14 个静态工具、命令与事件监听会**自动继承至所有 Preset**。若需要在特定 Web Preset 中进一步关闭其内部自动压缩，只需在 `$DSH_HOME/profiles/web/cordis.patch.yml` 中按需覆写该 Preset 行即可。
 
 ---
 
-## 6. 静态挂载的 9 个 DSH 工具与 2 个斜杠命令
+## 6. 静态挂载的 14 个 DSH 工具与 2 个斜杠命令
 
-所有工具均在 `mountCompanionLab()` 期间一次性注册，保持 `tools_hash` 恒定：
+Core 在 `mountCompanionLab()` 一次注册下列工具。外部工具只通过 DSH 挂载。设置页从已认证的同源 `GET /api/companion/tool-access` 读取预设目录，写入沿用 DSH 配置表单和修订号。每次执行时通过 `ctx.tools.guard` 检查实际 IM 绑定与 `toolAccess` 规则，旧宿主回退到 `tools/pre-execute`。工具可见性与执行授权分开，禁止调用不会从模型的工具列表里移除定义。
 
 | 工具名 | 所属子系统 | 核心职责与约束 |
 | --- | --- | --- |
 | `recall_read` | Chain-of-Recall | 按句柄（`mem/`、`ep/`、`mind/`、`crystal/`、`policy/`、`skill/` 等）分页深读详情、出处与邻接边；严格执行 3D Scope ACL |
+| `psyche_calculate` / `psyche_convert` / `psyche_days` | 基础计算 | 双数运算、同维度单位换算、两个公历日期的带符号天数差 |
+| `psyche_dice` / `psyche_probability` | 随机与概率 | 1–100 个均匀骰子的点数和，或多次独立试验中至少一次成功的概率 |
 | `recall_long_term_memory` | LivingMemory v2 | 主动双路搜索长期记忆（支持 `speaker`、`startTime`、`endTime`、`page`）；命中即触发主动强化；受本轮共享 `AgenticRecallBudget` 约束 |
 | `read_memory_evidence` | LivingMemory v2 | 深读记忆下挂载的类型化 `memory_atoms` 与孤立原始对话出处 `memory_sources`；**仅第 0 页（`offset=0`）触发强化** |
 | `memorize_long_term_memory` | LivingMemory v2 | 显式写入长期记忆、自动派生类型化 TTL `memory_atoms`、向量化并保存原始出处 |

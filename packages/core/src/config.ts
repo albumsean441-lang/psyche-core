@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { readToolRules, type ToolRule } from '../../protocol/src/tool-access.ts';
 import type {
   DecisionBackendKind,
   DecisionHttpProtocol,
@@ -36,6 +37,7 @@ export interface ApiServerConfig {
 
 export interface CompanionLabConfig {
   readonly dbPath: string;
+  readonly toolAccess?: readonly ToolRule[];
   readonly roleId?: string;
   readonly autoBindDefaultScope?: AutoBindScopeConfig;
   readonly apiServer?: ApiServerConfig;
@@ -79,6 +81,7 @@ export function defaultCompanionLabConfig(dbPath: string): CompanionLabConfig {
   return {
     dbPath,
     roleId: 'companion-default',
+    toolAccess: [],
     apiServer: {
       enabled: false,
       host: '127.0.0.1',
@@ -335,6 +338,7 @@ export function resolveCompanionLabConfig(raw: Record<string, unknown> | Compani
   return {
     dbPath: base.dbPath,
     roleId: resolvedRoleId,
+    toolAccess: readToolRules(unwrapConfigValue(input.toolAccess)),
     autoBindDefaultScope,
     apiServer: {
       enabled: readBool(rawApiServer.enabled) ?? Boolean(base.apiServer?.enabled ?? false),
@@ -642,6 +646,12 @@ export function buildCompanionConfigSchema(z: SchemasteryLike): any {
   return z.object({
     dbPath: looseStr(''),
     roleId: volatileStr('companion-default'),
+    toolAccess: volatileField(z.array(z.object({
+      name: z.string(),
+      scope: z.union(['group', 'private', 'owner']),
+      mode: z.union(['allow', 'deny']),
+      fingerprint: z.string(),
+    })).default([])),
     autoBindDefaultScope: z
       .object({
         enabled: z.boolean().default(false),

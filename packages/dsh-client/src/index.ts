@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { ToolAccessPanel } from './tool-access.ts';
 
 const h = React.createElement;
 
@@ -10,7 +11,7 @@ const DECISION_SECTION_ID = 'dsh-companion-lab-decision';
 const EMBEDDINGS_SECTION_ID = 'dsh-companion-lab-embeddings';
 const STYLE_ELEMENT_ID = 'dsh-companion-lab-settings-styles';
 
-type CompanionSectionPage = 'general' | 'decision' | 'embeddings' | 'all';
+type CompanionSectionPage = 'general' | 'decision' | 'embeddings' | 'tools' | 'all';
 
 interface ConfigFormSnapshot {
   status: 'loading' | 'ready' | 'unavailable';
@@ -278,6 +279,26 @@ function installStyles(): () => void {
         flex-wrap: wrap;
         gap: 6px;
       }
+      .dcl-tools { container-type: inline-size; }
+      .dcl-tool-row {
+        display: grid;
+        gap: 10px;
+        grid-template-columns: minmax(130px, 1.8fr) repeat(3, minmax(105px, 1fr));
+        align-items: center;
+        border-top: 1px solid var(--dsw-alias-border-subtle, rgba(128,128,148,.18));
+        padding-top: 12px;
+        overflow-wrap: anywhere;
+      }
+      .dcl-tool-head { font-size: 12px; }
+      .dcl-tool-mobile { display: none; }
+      .dcl-tool-cell { min-width: 0; }
+      .dcl-tools .dcl-inline-row { flex-wrap: wrap; }
+      @container (max-width: 535px) {
+        .dcl-tool-row { grid-template-columns: minmax(0, 1fr); gap: 7px; }
+        .dcl-tool-head { display: none; }
+        .dcl-tool-mobile { display: block; }
+        .dcl-tool-cell { display: grid; grid-template-columns: 1fr 1.8fr; align-items: center; }
+      }
       .dcl-tab {
         border-radius: 7px;
         border: 1px solid var(--dsw-alias-border-subtle, rgba(128, 128, 148, 0.3));
@@ -409,6 +430,7 @@ function buildOpsFromDraft(params: {
   if (params.page === 'general' || params.page === 'all') activePaths.push(...GENERAL_PATHS);
   if (params.page === 'decision' || params.page === 'all') activePaths.push(...DECISION_PATHS);
   if (params.page === 'embeddings' || params.page === 'all') activePaths.push(...EMBEDDING_PATHS);
+  if (['tools', 'all', 'general'].includes(params.page)) activePaths.push(['toolAccess']);
 
   for (const path of activePaths) {
     const prevVal = getNested(params.baseValue, path, undefined);
@@ -467,15 +489,18 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
   const [clearEmbeddingsApiKey, setClearEmbeddingsApiKey] = React.useState(false);
   const [catalogChoices, setCatalogChoices] = React.useState<ModelCatalogChoice[]>([]);
   const [utterancesText, setUtterancesText] = React.useState('');
-  const [activeTab, setActiveTab] = React.useState<'general' | 'decision' | 'embeddings'>('general');
+  const [activeTab, setActiveTab] = React.useState<Exclude<CompanionSectionPage, 'all'>>('general');
+  const [showTools, setShowTools] = React.useState(false);
 
-  const activePage: 'general' | 'decision' | 'embeddings' =
+  const activePage: Exclude<CompanionSectionPage, 'all'> =
     pageMode === 'all' ? activeTab : pageMode;
 
   React.useEffect(() => {
     const syncFromForm = () => {
       const nextSnap = form.getSnapshot();
-      setSnapshot(nextSnap);
+      // Retain the draft's base revision until saved or discarded. A remote
+      // edit must not silently overwrite an administrator's new restrictions.
+      if (!dirty || nextSnap.status !== 'ready' || !nextSnap.writable) setSnapshot(nextSnap);
       if (nextSnap.status === 'ready' && !dirty) {
         const cloned = cloneJson(nextSnap.value ?? {});
         setDraft(cloned);
@@ -599,7 +624,9 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
   };
 
   const handleDiscard = () => {
-    const cloned = cloneJson(snapshot.value ?? {});
+    const latest = form.getSnapshot();
+    setSnapshot(latest);
+    const cloned = cloneJson(latest.value ?? {});
     setDraft(cloned);
     const samples = getNested(cloned, ['l0Persona', 'sampleUtterances'], []);
     setUtterancesText(Array.isArray(samples) ? samples.join('\n') : '');
@@ -771,8 +798,22 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
             className: `dcl-tab ${activePage === 'embeddings' ? 'dcl-tab-active' : ''}`,
             onClick: () => setActiveTab('embeddings'),
           }, zh ? '向量模型 (独立直连)' : 'Embedding Model'),
+          h('button', {
+            type: 'button',
+            className: 'dcl-tab ' + (activePage === 'tools' ? 'dcl-tab-active' : ''),
+            onClick: () => setActiveTab('tools'),
+          }, zh ? '工具权限' : 'Tool permissions'),
         )
       : null,
+
+    pageMode === 'general' ? h('button', {
+      className: 'dcl-btn', type: 'button', 'aria-expanded': showTools,
+      onClick: () => setShowTools(v => !v),
+    }, zh ? (showTools ? '收起工具权限' : '管理工具权限 · 群聊与私聊')
+      : (showTools ? 'Hide tool permissions' : 'Manage group and DM tools')) : null,
+    activePage === 'tools' || (pageMode === 'general' && showTools)
+      ? h(ToolAccessPanel, { zh, value: draft.toolAccess, disabled: readonly || saving,
+          onChange: rules => updatePath(['toolAccess'], rules) }) : null,
 
     activePage === 'general'
       ? h(React.Fragment, null,
@@ -1240,6 +1281,7 @@ export function apply(ctx: any) {
   const labelGeneral = () => (isZhLocale(ctx) ? '陪伴引擎' : 'Companion Engine');
   const labelDecision = () => (isZhLocale(ctx) ? '决策模型' : 'Decision Model');
   const labelEmbeddings = () => (isZhLocale(ctx) ? '向量模型' : 'Embedding Model');
+  const labelTools = () => (isZhLocale(ctx) ? '陪伴工具权限' : 'Companion tools');
 
   const renderPage = (page: CompanionSectionPage) => (slotProps: any) =>
     h(CompanionSettingsErrorBoundary, { zh: isZhLocale(ctx) },
@@ -1280,6 +1322,12 @@ export function apply(ctx: any) {
         ctx.slots.register(
           { name: 'settings.section', id: EMBEDDINGS_SECTION_ID, order: 24, label: labelEmbeddings },
           renderPage('embeddings'),
+        ),
+      ),
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          { name: 'settings.section', id: NAMESPACE + '-tools', order: 25, label: labelTools },
+          renderPage('tools'),
         ),
       ),
     ];

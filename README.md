@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.5.0 · Developer Beta" height="26"></a>
+  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.6.0 · Developer Beta" height="26"></a>
   <a href="./package.json"><img src="./docs/media/runtime.svg" alt="Node.js 24+" height="26"></a>
   <a href="./LICENSE"><img src="./docs/media/license.svg" alt="AGPL-3.0-only" height="26"></a>
 </p>
@@ -178,6 +178,20 @@ TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算
 
 </details>
 
+### 给群聊和私聊分配工具
+
+在 **DSH → 设置 → 陪伴工具权限** 或 **插件管理 → 陪伴引擎 → 工具权限** 打开目录。外部工具由 DSH 挂载，PsycheCore 按群聊、普通私聊、主人私聊分别检查每次调用。这里的设置只作用于 IM。
+
+| 选择 | 保存后的行为 |
+| --- | --- |
+| 自动 | 放行内置计算、会话记忆、画像和群聊静默。其他工具默认禁止，包括后台任务、技能执行、文件和联网工具。 |
+| 允许 | 覆盖当前会话类型下的自动判断。工具仍须挂载到对应预设，并通过 DSH 的审批。 |
+| 禁止 | 阻止后续调用。工具定义变更或重新挂载后仍然有效。 |
+
+例如，给普通私聊开放一个已挂载的查询工具时，只需在该列选「允许」并保存。工具定义变化后，旧授权暂停，刷新目录并重新审核即可。选回「自动」会清除该项人工设置。变更不会撤销已经运行的任务。
+
+**信任边界**　工具名和参数只能帮助判断用途。目录不执行工具，也不拉取 Skill 正文。定义指纹无法识别所有依赖变更，安装第三方插件前仍须审查来源。人工放行的插件可能读写服务器或外发数据。五个内置计算函数只处理传入参数，常规 IM 对话仍使用既有消息、模型和记忆链路。
+
 <details>
 <summary><strong>配置与工具速查</strong></summary>
 
@@ -201,6 +215,7 @@ TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算
 - **记忆与证据**　`recall_read`、`recall_long_term_memory`、`read_memory_evidence`、`memorize_long_term_memory`、`forget_long_term_memory`
 - **角色与会话**　`update_user_profile`、`group_skip`
 - **技能与后台任务**　`run_distilled_skill`、`dispatch_task`
+- **基础计算**　`psyche_calculate`、`psyche_convert`、`psyche_days`、`psyche_dice`、`psyche_probability`
 
 </details>
 
@@ -216,7 +231,7 @@ npm run test:ts
 npm run test:py
 ```
 
-使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.5.0.tgz` 安装。
+使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.6.0.tgz` 安装。
 
 只想看控制台时，可跳过 DSH，使用内存数据库单独启动。退出进程后本次数据会清空。
 
