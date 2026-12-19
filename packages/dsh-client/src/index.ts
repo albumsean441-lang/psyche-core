@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { ExpressionPanel } from './group-expression.ts';
 import { ToolAccessPanel } from './tool-access.ts';
 
 const h = React.createElement;
@@ -806,6 +807,7 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
         )
       : null,
 
+    activePage === 'general' ? h(ExpressionPanel, { zh, disabled: readonly || saving }) : null,
     pageMode === 'general' ? h('button', {
       className: 'dcl-btn', type: 'button', 'aria-expanded': showTools,
       onClick: () => setShowTools(v => !v),

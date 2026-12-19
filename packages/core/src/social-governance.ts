@@ -240,6 +240,7 @@ export class ExpressionAdoptionService {
     readonly usageGuide?: string;
     readonly avoidWhen?: string;
     readonly evidenceQuote: string;
+    readonly fromGroupLearning?: boolean;
     readonly confidence?: number;
     readonly rotationDecayHours?: number;
     readonly nowIso: string;
@@ -249,13 +250,16 @@ export class ExpressionAdoptionService {
       fieldType: params.fieldType,
     });
     for (const prev of existing) {
-      if (computeBigramJaccard(prev.patternText, params.patternText) >= 0.78) {
-        return { created: false, pattern: prev };
-      }
+      // Do not merge distinct rooms, or conflate a human-authored rule
+      // with a learned feature that requires its own trial and feedback.
+      if (prev.audienceId !== (params.audienceId ?? null)) continue;
+      if (params.fromGroupLearning ? (!prev.patternId.startsWith('exp_room_') || prev.patternText !== params.patternText) :
+          (prev.patternId.startsWith('exp_room_') || computeBigramJaccard(prev.patternText, params.patternText) < 0.78)) continue;
+      return { created: false, pattern: prev };
     }
 
     const row: ExpressionPatternRow = {
-      patternId: `exp_${randomUUID().slice(0, 12)}`,
+      patternId: params.fromGroupLearning ? 'exp_room_' + randomUUID() : `exp_${randomUUID().slice(0, 12)}`,
       roleId: params.roleId,
       audienceId: params.audienceId ?? null,
       fieldType: params.fieldType,
@@ -278,7 +282,7 @@ export class ExpressionAdoptionService {
 
   reviewPattern(
     patternId: string,
-    decision: Exclude<ExpressionPatternStatus, 'PENDING'>,
+    decision: ExpressionPatternStatus,
     nowIso: string,
   ): boolean {
     const res = this.storage.connection
@@ -299,13 +303,17 @@ export class ExpressionAdoptionService {
     readonly rulesPerTurn?: number;
     readonly defaultDecayHours?: number;
     readonly recordInjection?: boolean;
+    /** Managed room patterns must pass the live, contextual trial gate. */
+    readonly groupTrials?: ReadonlySet<string>;
   }): ExpressionPatternRow[] {
     const adopted = this.storage.domain.listExpressionPatterns({
       roleId: params.roleId,
       audienceId: params.audienceId,
       fieldType: params.fieldType,
       statuses: ['ADOPTED'],
-    });
+    }).filter(p => params.groupTrials
+      ? p.audienceId === params.audienceId && p.patternId.startsWith('exp_room_') && params.groupTrials.has(p.patternId)
+      : !p.patternId.startsWith('exp_room_'));
     if (adopted.length === 0) return [];
 
     const nowMs = Date.parse(params.nowIso);

@@ -35,6 +35,9 @@ interface Binding {
   sessionId: string;
   conversationType: string;
   presetId: string;
+  title?: string;
+  dryRun?: boolean;
+  syncEnabled?: boolean;
   botId?: string;
   chatId?: string;
   platform?: string;
@@ -43,7 +46,8 @@ interface Hub {
   config: { socialPresetId: string; ownerPresetId: string };
   store: {
     listBindings(): Binding[];
-    getBot?(id: string): { ownerOpenid?: string } | null | undefined;
+    getSettings?(): { globalEnabled: boolean; globalDryRun: boolean };
+    getBot?(id: string): { ownerOpenid?: string; enabled?: boolean; dryRun?: boolean } | null | undefined;
     resolveAlias?(platform: string, id: string): { isOwner?: boolean; note?: string } | null | undefined;
   };
 }
