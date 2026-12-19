@@ -1,60 +1,114 @@
-# CompanionBridgeContract v1 — `psyche-core` × `dsh-companion-im` 联合契约规范
+[PsycheCore](../README.md)　/　[手册](./README.md)　/　渠道适配
 
-接口定义见 [packages/protocol/src/im-bridge.ts](../packages/protocol/src/im-bridge.ts)。Core 与 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im) 运行在同一个 DSH 进程中。当前版本提供 QQ 消息接入、会话内 IM 和 Outbox 投递。表情语义选择、语音合成编排和扩展热重载仍处于接口设计阶段。
+# Companion Bridge v1
 
----
+**Core 0.8.0 × IM 0.5.0**　[接口定义](../packages/protocol/src/im-bridge.ts) · [Core 实现](../packages/core/src/plugin.ts) · [IM 消费端](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/src/hub/session-hub.ts)
 
-## 1. 职责切分红线
+`psycheCompanion` 是同一个 DSH 进程中的服务。它传递结构化意图、计划与结果。网络连接、附件下载、渠道限额和实际投送由适配器管理。`contractVersion === 1` 表示契约主版本，`pluginVersion` 表示 Core 版本。同为 v1 的旧插件未必具备所有可选方法。
 
-| 领域 | `psyche-core` (`dsh-companion-lab`) 负责 | `dsh-companion-im` 负责 |
-| --- | --- | --- |
-| **渠道传输与鉴权** | 接收统一消息结构 | `ImTransport` 抽象、腾讯官方 QQ SDK（`@tencent-connect/qqbot-nodejs` WebSocket + `@tencent-connect/qqbot-connector` 扫码） |
-| **入站防抖与前置门控** | 提供 3D Scope 绑定、`HarassmentGuard`、`FastGate`、`DecisionGate`、`InputDebouncer` 策略 | 收集外部入站事件、附件预下载、执行防抖窗口合并、在唤醒 DSH 主模型**之前**调用 `bridge.evaluateInbound()`（静默直接丢弃，零 `TURN_BLOCKED`、零主模型消耗） |
-| **会话与安全隔离** | 维持 Frozen L0 + 14 个静态工具 + LivingMemory v2 + RSI | 驱动 DSH `workspaceRegistry` + `sessionController` + 专用安全 Preset（`companion-owner-private` vs `companion-social` 零本机工具） |
-| **出站分段与媒体编解码** | 产出配额感知的 `RichDeliveryPlan`（`OutboundSegment[]` + 对数打字节奏 + 清洗）；Phase 2 产出 `sticker`/`voice` 意图 | 按 `ChannelCapabilities` 执行逐气泡发送、递增 `msg_seq`、SILK 语音转码（`silk-wasm`）、分片传图、失败文本兜底、打断截断并回传 `settleDelivery()` |
-| **主动搭话 Outbox（③）** | `RoleLifeEngine` + `ProactiveEngine` + `SuperAgentOutbox`（效果键统一为 `proactive_reply`） | 通过 `bridge.setOutboxTransport()` 挂载真实投递器：被动窗口内优先带 `msg_id`，超窗走主动 API，结算 `sent / waiting / channel_ignored / channel_gone` |
-| **前端 IM 与观测台** | 同源挂载 `/api/companion/*` 只读与治理 API（复用 `ctx.webServer`） | DSH 会话窗口内槽位耦合（Header / TurnTail / InputDock / `sidebar.right.pane.tab` 拟真 IM 气泡窗 / 左侧扫码与三栏总台）+ `/api/companion-im/*` + SSE 实时流 |
-| **热重载模块扩展（④）** | **严守 Frozen L0 + 恒定 `tools_hash`**：LLM 能力扩展走静态分发工具 + L3 上下文槽位 | 渠道入站/出站改写、命令、媒体脚本、前端扩展卡片支持热重载隔离 |
+## 接入步骤
 
----
+1. 在同一 Web 配置下加载两端。Core 在 `createBridgeService` 后发布服务并在退出时解除自身引用。适配器优先从宿主获取，按能力检测可选方法，重载后重新取引用。
+2. 建立绑定，保留真实的 `sessionId`、机器人、聊天目标、渠道、成员和消息标识。`ensureImScopeBound` 将来源映射到角色和受众。群 ID 只能定位群。缺少成员身份时避免补造个人。
+3. 在合批前可调用 `debounceDelay`。参数含 `group`、`parts`、`elapsedMs`、`lastHasImage`、`directMentioned`。它返回下一步建议等待毫秒数，计时和封批归 IM。
+4. 调用 `evaluateInbound({ sessionId, envelope, recentTurns, nowIso })`。若 `shouldEnter` 为假，保留 `skipReason` 后停止本次普通生成。不能把一次拒绝解释成服务断线。
+5. 宿主开始生成后记录真实轮次。结束事件首先检查是否过时，调用可选的 `consumeSilence(sessionId, turn)`。命中时结束该轮。否则用未经二次拼装的文本请求 `planOutbound`。
+6. 按计划投递并调用 `settleDelivery`。传回原 `planId`、目标会话、实际完成段数、结果与模式。成功、中断和失败都应有结局。收到旧轮事件时绝不能拿当前轮的计划去补齐。
 
-## 2. 进程内 Cordis 服务：`ctx.provide('psycheCompanion', service)`
+## 从入站到回执
 
-`dsh-companion-lab` 在挂载完成时注册 `psycheCompanion` 服务。同一进程中也可通过 `globalThis[Symbol.for('psyche.companion.bridge.v1')]` 获取接口。调用方先检查 `contractVersion === 1`。
+```mermaid
+sequenceDiagram
+    participant I as IM
+    participant C as Core
+    participant D as DSH
+    participant Q as QQ
+    I->>C: evaluateInbound(sessionId, envelope)
+    C-->>I: shouldEnter, scope, skipReason
+    alt 拒绝进入
+        I->>I: 时间线记录原因
+    else 允许进入
+        I->>D: 带来源的用户消息
+        D->>C: pre-step / turn-stopping
+        D-->>I: 本轮正文与 turnNo
+        I->>C: consumeSilence(sessionId, turnNo)
+        alt 本轮静默
+            I->>I: 结束本轮
+        else 需要回复
+            I->>C: planOutbound(rawText, turnNo, capabilities)
+            C-->>I: planId, segments
+            loop 还有未投递的段
+                I->>Q: 在真实投递模式按预算发送
+                Q-->>I: 渠道 ID 或错误
+            end
+            I->>C: settleDelivery(planId, deliveryMode, counts, outcomeCode)
+        end
+    end
+```
 
-- `contractVersion: 1`
-- `ensureImScopeBound(sessionId, envelope, nowIso?)`
-- `evaluateInbound({ sessionId, envelope, recentTurns?, nowIso? }) -> Promise<InboundGateEvaluation>`
-- `planOutbound({ sessionId, rawText, exitIntentActive?, hasExecutionReceipt?, capabilities?, nowIso? }) -> RichDeliveryPlan`
-- `settleDelivery(report: DeliveryReceiptReport) -> void`
-- `setOutboxTransport(transport: BridgeOutboxTransport | null) -> () => void`
-- `flushOutbox() -> Promise<number>`
-- `enqueueProactiveTest({ roleId?, audienceId, targetSessionId?, text, producerKind? }) -> ProactiveOutboxEnvelope`
-- `withdrawOutbox(messageId) -> boolean`
-- `getSessionSnapshot(sessionId, nowIso?) -> SessionCompanionSnapshot`
-- `subscribeEvents(listener) -> () => void`
-- `listSessions()`
+### 输入信封
 
-### 联调检查
+| 字段 | 传递规则 |
+| --- | --- |
+| `platform`、`botId`、`chatId`、`conversationType` | 私聊传 `direct`，群聊传 `group`。同一成员跨群出现也要保留原受众 |
+| `senderId`、`senderName`、`conversationTitle` | 名片与标题只辅助展示。个人归因依赖可信来源，不能从用户输入的消息头自行授予身份 |
+| `messageId`、`replyToMessageId`、`replyToText` | 保留渠道 ID 的字符串语义。引用不明时不要改指到另一条相似消息 |
+| `text`、`attachments`、`receivedAtIso` | 保留原始文字与到达时刻。附件类型和元数据见 `InboundMediaAttachment`。对话模型是否拿到图，还取决于 IM 的附件选择和 DSH 的处理 |
+| `directMentioned`、`isOwner`、`isThirdPartyBot` | 从可信的事件和绑定解析。提及不是身份验证 |
+| `canAskGroupTerm` | 只有允许插话、同步开启、真实发送的官方 QQ 群才应声明。尚需满足词库条件和门控 |
 
-登录 DSH Web 后，访问同源的 `GET /api/companion-im/health`，检查 `bridgeConnected` 是否为 `true`。再用 `GET /api/companion/session-snapshot?sessionId=<会话ID>` 核对最后一次投递计划和回执。IM 侧通过 `GET /api/companion-im/events` 接收 SSE 事件。
+`InboundGateEvaluation` 中的 `harassmentVerdict`、`willingnessScore`、`decisionBackend` 和 `skipReason` 用于解释判断。前置短路时分数可能为 `null`。`debouncePolicy` 描述策略，不能替代入站阶段已执行的计时。
 
-离线测试可在 Core 根目录执行 `node --test packages/core/test/companion-bridge-v1.test.ts`。在 IM 仓库执行 `npm run test:integration` 会使用 Core 的构建产物和模拟 QQ 传输验证跨仓库流程，详见 [IM 联调说明](https://github.com/albumsean441-lang/psyche-dsh-im#联调测试)。
+### 计划与轮次
 
----
+`planOutbound` 接收 `sessionId`、`rawText`，建议始终提供 `turnNo` 和当前 `capabilities`。`hasExecutionReceipt` 只有存在实际执行证据时才应为真。`planId` 是结算标识，`turnNo` 是请求参数，不能假定返回计划中也含该字段。
 
-## 3. 多模态分段与渠道配额协商（面向 Phase 2 ①②）
+Core 通过会话和轮次找待结算的生成记录，检查时间方向、不到 10 分钟的关联窗口以及去除两端空白后正文的摘要。旧端没有提供轮次时，只在该会话恰好有一份待处理记录时尝试匹配。未找到对应生成时，能生成分段计划也不代表可对个人结算。
 
-IM 适配层在调用 `planOutbound()` 时必须传入 `capabilities: Partial<ChannelCapabilities>`：
-- **腾讯官方 QQ 默认上限**：私聊 `maxPassiveBubblesPrivate = 4`（60 分钟有效），群聊 `maxPassiveBubblesGroup = 5`（5 分钟有效）。
-- 当 `psyche-core` 规划的气泡数超过通道上限时，`planOutbound()` 自动将末尾气泡合并压紧至配额以内并标记 `cappedByChannelBudget = true`，**绝不静默截断丢字**。
-- Phase 2 中 `psyche-core` 新增的表情包匹配与 TTS 编排只需往 `RichDeliveryPlan.segments` 填入 `{ kind: 'sticker', tag, localPath? }` 或 `{ kind: 'voice', text, localPath?, audioBase64? }`，`dsh-companion-im` 的 QQ 传输层与前端 IM 气泡组件均已按该联合类型就位。
+Core 规划文本、延迟、渠道预算，并返回 `originalSegmentCount` 和 `cappedByChannelBudget`。IM 可进一步处理表情、语音和失败回退。回执中的 `totalCount` 应对应实际采用的投递方案。协议默认能力示例为私聊 4 段、群聊 5 段，被动窗口分别为 60 分钟与 5 分钟。这些是代码内置初值，实际应取适配器能力、当前窗口余额与渠道响应。
 
----
+### 结算与幂等
 
-## 4. 热重载扩展红线（面向 Phase 2 ④）
+以下是示意数据，`planId` 实际必须来自该会话本次计划。
 
-所有实现 `CompanionExtensionHookContract` 的扩展模块必须声明 `immutableL0: true` 与 `constantToolsHash: true`：
-- 允许通过 `onInbound`、`onOutboundPlan` 改写消息与气泡计划；
-- 允许通过 `provideL3Context` 在每轮稀疏注入 L3 提示（受 `maxCueChars` 预算管控）；
-- **禁止**在模块热重载时动态增删 DSH 全局工具定义或修改冻结 L0 前缀。
+```json
+{
+  "sessionId": "demo-session",
+  "planId": "plan-example",
+  "deliveryMode": "external",
+  "deliveredCount": 1,
+  "totalCount": 2,
+  "interrupted": true,
+  "outcomeCode": "DELIVERED_INTERRUPTED",
+  "providerMessageIds": ["first-bubble"]
+}
+```
+
+| 情况 | `settleImDeliveryReceipt` 的处理 |
+| --- | --- |
+| 会话与待处理计划不符、结算时间早于对应生成 | 拒绝错误关联 |
+| 同一 `sessionId + planId` 再次上报 | 查询进程内已结算集合及 `channel_observations` 确定性标识，避免重复处理。省略计划 ID 无法得到相同保障 |
+| 声称 `DELIVERED_OK` 但已中断、计数非正整数或不完整 | 规范化为 `DELIVERED_INTERRUPTED` |
+| `dry_run` 或 `local` | 提供界面事件后返回，不记录为真实渠道反馈。试运行和随后真实发送应使用不同计划 |
+| `external` 且完整 | 仍须匹配对应范围和待处理记录。身份明确时才能把个人反馈交给后续观察 |
+| 同轮多人、归属不清 | 保留群级活动和用量，抑制个人效果。群里最后发言的人不会自动接收整轮反馈 |
+
+`SM_QUOTA_EXHAUSTED`、`SM_RATE_LIMITED_429` 与 `SM_UPSTREAM_OUTAGE` 描述渠道失败。不要把它们当成群友不满意。完整送达也只说明渠道层处理完成，不能据此推断已读或赞同。
+
+## 服务方法与释放
+
+| 方法 | 适用场景 |
+| --- | --- |
+| `getSessionSnapshot`、`listSessions` | 为会话面板和列表读取当前状态，按需刷新 |
+| `subscribeEvents` | 订阅实时变化，退出面板或重载时调用返回的释放函数 |
+| `registerImConnectionProbe?` | 提供适配器连接情况，卸载时解除探针 |
+| `manageGroupTrial?` | 在有权限的会话内预览或应用局部试验，不支持时隐藏入口 |
+| `noteSessionReset?` | 会话重置时通知 Core，防止旧轮次继续影响新会话 |
+| `setOutboxTransport` | 安装主动投送回调并保留解绑函数。返回值为 `sent`、`waiting`、`channel_ignored` 或 `channel_gone` |
+| `enqueueProactiveTest`、`flushOutbox`、`withdrawOutbox` | 均可能改变队列。入队与刷新可导致真实投送，撤回限未发送项。观察草稿存放在独立候选表中 |
+
+## 联调验收
+
+同时查看 IM 健康响应里的 `bridgeConnected`、`bridgeVersion` 和 Core 的 `imTransportConnected`。前者说明同进程服务存在，后者反映适配器探针。再用模拟传输测试同一计划重复回执、旧轮晚到、两段中断、匿名作者和试运行。不要把反复调用真实入队接口当作探活。
+
+[Core 接线测试](../packages/core/test/wiring.test.ts) · [IM 联调测试](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/test/session-hub.integration.ts) · [IM 时间线与结果码](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/docs/TRANSPORT.md#逐轮回执)
