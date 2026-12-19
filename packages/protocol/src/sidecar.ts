@@ -99,6 +99,7 @@ export interface RetrievePayload {
   };
   readonly retrievalOptions?: {
     readonly mmrLambda?: number;
+    readonly docWeightBias?: number;
     readonly dynamicRouteWeighting?: boolean;
     readonly fusionMode?: 'score' | 'rrf';
     readonly bm25Weight?: number;
@@ -158,8 +159,10 @@ export interface ScpEvaluatePayload {
     readonly adverseHostility: number;
   };
   readonly exogenousInputs: {
-    readonly audienceGaze: number;
+    /** Legacy hint. The engine derives gaze from the current audience. */
+    readonly audienceGaze?: number;
     readonly ruleSwitch: number;
+    /** Derived from the speaker's previous checkpoint, never the current feedback. */
     readonly narrativePolarity: number;
   };
   readonly messageText: string;
@@ -172,6 +175,8 @@ export interface ScpEvaluatePayload {
   readonly diagPrior: number;
   readonly prevVarState: Readonly<Record<string, unknown>> | null;
   readonly groupPrior?: { A: number[][]; B: number[][]; contributors: number } | null;
+  /** Distinct other members with sufficient empirical coverage on all four axes. */
+  readonly betweenEligible?: number;
   readonly betweenPersonCov: readonly (readonly number[])[] | null;
 }
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CompanionApiServer } from '../../api-server/src/index.ts';
 import { CompanionLabRuntime, resolveCompanionLabConfig } from '../src/index.ts';
-import { cacheUsage, lastRsiObservation, observeRsi } from '../src/rsi-observer.ts';
+import { cacheUsage, lastRsiObservation, observeRsi, type OfflineReplayRequest, type OfflineReplayResult } from '../src/rsi-observer.ts';
 
 function fixture(mode: 'observe' | 'off' = 'observe') {
   const start = Date.parse('2026-12-01T12:00:00Z');
@@ -60,10 +60,26 @@ test('scheduled observe replays held-out deliveries once without writing live po
     assert.deepEqual([result.delivered, result.baselineTurns, result.diagnosisTurns, result.heldOut, result.replayedTurns],
       [12, 12, 8, 4, 4]);
     assert.equal(result.values.scpVarResidual, 0.55);
+    assert.equal(result.holdout.values.scpVarResidual, 0.1);
+    assert.equal(result.holdout.coverage.scpVarResidual, 4);
     assert.equal(result.values.kvCacheHitRate, 0.8);
     assert.equal(result.values.livingMemoryRecallPrecision, null);
-    assert.ok(result.candidates > 0 && Number.isFinite(result.predictedDelta));
+    assert.ok(result.candidates > 0);
+    assert.equal(result.version, 2);
+    assert.equal(result.passed, 0);
+    assert.equal(result.unverified, result.candidates);
+    assert.equal(result.predictedDelta, null);
     assert.equal(result.offlineOnly, true);
+    const draft = JSON.parse(String(db.prepare("SELECT body FROM research_candidates WHERE kind='rsi'").get()?.body));
+    assert.ok(draft.offlineOnly && draft.drafts.length>0);
+    assert.equal(draft.window,result.windowId);
+    assert.equal(draft.control, null);
+    for (const c of draft.drafts) {
+      assert.equal(c.report.evidence, 'unverified');
+      assert.equal(c.report.predictedRewardDelta, 0);
+      assert.equal(c.passed, null);
+    }
+    assert.equal(db.prepare("SELECT count(*) AS n FROM experiment_runs").get()!.n,1);
     assert.doesNotMatch(JSON.stringify(result), /sensitive-trace|patchContent/);
     assert.deepEqual(await read(), { ...result, reused: true });
     assert.match(rt.formatCompanionStatusReport('s', opts().nowIso), /RSI 离线观察.*回放 4/);
@@ -110,6 +126,86 @@ test('ignores duplicates, partial receipts, uncorrelated deliveries, interrupted
     assert.equal(result.replayedTurns, 0);
     for (let i = 0; i < 12; i++) add(0.1, {}, false, true);
     assert.equal((await read()).status, 'insufficient');
+  } finally { await rt.closeAsync(); }
+});
+
+test('mixed-person receipts stay outside RSI and unknown cache readings do not count as misses', async () => {
+  const { rt, db, add, read } = fixture();
+  try {
+    for (let i = 0; i < 13; i++) add();
+    db.prepare("UPDATE turn_telemetry SET sidecar_trace_json=json_set(sidecar_trace_json,'$.trajectory',json(?)) WHERE turn_no=13")
+      .run('{"groupOnly":true}');
+    db.prepare("UPDATE turn_telemetry SET cache_read_tokens=NULL WHERE turn_no<=6").run();
+    const result = await read();
+    assert.equal(result.delivered, 12);
+    assert.equal(result.coverage.kvCacheHitRate, 2);
+    assert.equal(result.values.kvCacheHitRate, null);
+    assert.equal(result.passed, 0);
+  } finally { await rt.closeAsync(); }
+});
+
+test('local paired evaluator binds each draft to its whole holdout, bypasses cached observations and never applies it', async () => {
+  const { rt, db, add, tick, opts, read } = fixture();
+  try {
+    for (let i=0; i<12; i++) add(i<8 ? 0.55 : 0.45);
+    const cached = await tick();
+    assert.equal(cached.unverified, cached.candidates);
+    const before = db.prepare('SELECT total_changes() AS n').get()!.n;
+    const sample = (r: OfflineReplayRequest): OfflineReplayResult => ({
+      scopeId:r.scopeId,windowId:r.windowId,patch:r.patch,
+      pairs:r.holdout.map(({caseId,observed})=>{
+        const baseline = { fieldType:r.fieldType,scenarioKey:r.scenarioKey,windowTurnCount:1,
+          scpVarResidual:0.45,userReplyEntropy:0.8,userContinuationDepth:0.7,styleLiveliness:0.8,
+          technicalHygieneRate:1,kvCacheHitRate:0.8,p6SilenceRate:0,t2Triggered:false,
+          livingMemoryRecallPrecision:0.75,l0PrefixStable:true,...observed };
+        return { caseId, baseline, counterfactual:{...baseline,scpVarResidual:0.08} };
+      }),
+    });
+    const requests: OfflineReplayRequest[] = [];
+    const evaluated = await observeRsi(db,{ ...opts(),evaluateOffline: async r => {
+      requests.push(r);
+      return sample(r);
+    }});
+    assert.equal(evaluated.reused,false);
+    assert.equal(evaluated.windowId,cached.windowId);
+    assert.equal(requests.length,cached.candidates);
+    assert.ok(requests.length > 0);
+    assert.equal(evaluated.pairedCandidates,requests.length);
+    assert.equal(evaluated.passed,requests.length);
+    assert.ok(evaluated.predictedDelta > 0);
+    for (const r of requests) {
+      assert.doesNotMatch(JSON.stringify(r),/sensitive-trace|"prefix"|im:qq:group|obs-\d/);
+      assert.equal(r.windowId,cached.windowId);
+      assert.equal(new Set(r.holdout.map(p=>p.caseId)).size,4);
+      assert.ok(r.holdout.every(p=>p.observed.scpVarResidual===0.45));
+      assert.ok(r.patch.candidateId && r.patch.cycleId && r.patch.patchContent);
+    }
+    const invalid: ((r:OfflineReplayRequest)=>OfflineReplayResult)[] = [
+      () => sample(requests[0]),
+      r => ({...sample(r),scopeId:'wrong'}),
+      r => ({...sample(r),windowId:'wrong'}),
+      r => ({...sample(r),pairs:sample(r).pairs.slice(1)}),
+      r => ({...sample(r),pairs:sample(r).pairs.map(p=>({...p,caseId:r.holdout[0].caseId}))}),
+      r => ({...sample(r),pairs:sample(r).pairs.map(p=>({...p,baseline:{...p.baseline,scpVarResidual:0.9}}))}),
+      r => {
+        Object.assign(r.patch,{patchContent:'mutated-draft'});
+        Object.assign(r.holdout[0].observed,{scpVarResidual:1});
+        return sample(r);
+      },
+      () => { throw new Error('offline-only'); },
+    ];
+    for (const evaluateOffline of invalid) {
+      const drafts: object[] = [];
+      const result = await observeRsi(db,{...opts(),evaluateOffline,onCandidates:(_id,c)=>drafts.push(...c)});
+      assert.equal(result.passed,0);
+      assert.equal(result.unverified,requests.length);
+      assert.equal(result.predictedDelta,null);
+      assert.equal(drafts.length,requests.length);
+      assert.doesNotMatch(JSON.stringify(drafts),/mutated-draft/);
+      assert.equal(result.holdout.values.scpVarResidual,0.45);
+    }
+    assert.deepEqual(await read(),{...cached,reused:true});
+    assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n,before);
   } finally { await rt.closeAsync(); }
 });
 

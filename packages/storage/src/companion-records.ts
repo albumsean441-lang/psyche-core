@@ -866,6 +866,26 @@ export class CompanionDomainRepo {
    * When the user sends their first reply within 48h after a delivered proactive thread,
    * transition `awaiting_reply -> followup_review` so the same turn's LLM semantically evaluates it.
    */
+  matchFollowups(role: string, audience: string, now: string, session: string,
+    groupSpeaker: string | null, matches: (topic: string) => boolean): ProactiveOutboxRow[] {
+    this.db.prepare("UPDATE proactive_outbox SET followup_status='expired' WHERE role_id=? AND audience_id=? " +
+      "AND followup_status IN ('awaiting_reply','followup_review') AND julianday(followup_due_at)<julianday(?)")
+      .run(role,audience,now);
+    const rows = this.db.prepare("SELECT * FROM proactive_outbox WHERE role_id=? AND audience_id=? " +
+      "AND status='sent' AND followup_status IN ('awaiting_reply','followup_review') " +
+      "AND (target_session_id IS NULL OR target_session_id=?) ORDER BY delivered_at DESC LIMIT 10")
+      .all(role,audience,session).map(row => this.mapOutboxRow(row));
+    const hits = rows.filter(row => {
+      if (groupSpeaker !== null) {
+        try { if (!groupSpeaker || JSON.parse(row.metadataJson).personId !== groupSpeaker) return false; }
+        catch { return false; }
+      }
+      return !!row.followupTopic && matches(row.followupTopic);
+    }).slice(0,3);
+    for (const row of hits) this.db.prepare("UPDATE proactive_outbox SET followup_status='followup_review' WHERE message_id=?").run(row.messageId);
+    return hits;
+  }
+
   markFollowupReviewOnUserReply(roleId: string, audienceId: string, nowIso: string): ProactiveOutboxRow[] {
     // First expire any overdue awaiting_reply items
     this.db.prepare(

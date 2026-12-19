@@ -194,6 +194,7 @@ export class SuperAgentOutbox {
   private readonly storage: CompanionStorage;
   private readonly effects: DurableEffectRunner;
   private readonly nowMs: () => number;
+  followupHours?: (role: string, audience: string, session?: string | null) => number;
   private transport: OutboxTransport | null = null;
   private paused = false;
 
@@ -311,6 +312,7 @@ export class SuperAgentOutbox {
         messageId,
         status: outcome,
         deliveredAt: outcome === 'sent' ? nowIso : null,
+        followupHours: this.followupHours?.(receipt.roleId, receipt.audienceId, receipt.targetSessionId),
       });
       if (outcome === 'sent') {
         // Post a non-waking receipt notice so the next active turn knows a proactive message landed

@@ -589,6 +589,45 @@ def synthesize_textgrad_candidates(
     return candidates
 
 
+# Static checks reject unsafe drafts. Only a paired evaluator can report gain.
+_MIN_REPLAY_PAIRS = 3
+_MEASURED_METRICS = (
+    "scpVarResidual", "userContinuationDepth", "userReplyEntropy", "livingMemoryRecallPrecision",
+    "kvCacheHitRate", "styleLiveliness", "technicalHygieneRate", "p6SilenceRate",
+)
+
+
+def _measured_for(s: Any, niche: str) -> bool:
+    return (
+        isinstance(s, dict) and isinstance(s.get("fieldType"), str) and isinstance(s.get("scenarioKey"), str)
+        and _niche_key(s["fieldType"], s["scenarioKey"]) == niche
+        and type(s.get("windowTurnCount")) is int and 0 < s["windowTurnCount"] <= 2**53 - 1
+        and isinstance(s.get("l0PrefixStable"), bool) and isinstance(s.get("t2Triggered"), bool)
+        and all(type(s.get(k)) in (float, int) and 0 <= s[k] <= 1 for k in _MEASURED_METRICS)
+    )
+
+
+def _same_patch(c: dict[str, Any], patch: dict[str, Any]) -> bool:
+    keys = ("candidateId", "cycleId", "roleId", "audienceId", "targetLayer", "patchKind", "patchContent")
+    if not all(isinstance(c.get(k), str) and c[k] and c[k] == patch.get(k) for k in keys):
+        return False
+    a, b = c.get("memoryParamsDelta"), patch.get("memoryParamsDelta")
+    if a is None or b is None:
+        return a is b
+    return isinstance(a, dict) and isinstance(b, dict) and a == b and all(
+        type(v) in (int, float) and math.isfinite(v) for v in b.values()
+    )
+
+
+def _eligible_canary(c: dict[str, Any]) -> bool:
+    report = c.get("shadowReport") or {}
+    return (
+        c.get("status") in ("SHADOW_PASSED", "CANARY_ACTIVE")
+        and isinstance(report, dict) and report.get("evidence") == "paired" and report.get("passed") is True
+        and type(report.get("pairedCount")) is int and report["pairedCount"] >= _MIN_REPLAY_PAIRS
+    )
+
+
 def shadow_replay_candidate(
     candidate: dict[str, Any],
     *,
@@ -596,229 +635,90 @@ def shadow_replay_candidate(
     baseline_signals: dict[str, Any],
     blacklist: list[dict[str, Any]],
     max_cue_chars: int = 400,
+    paired_replays: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Offline counterfactual shadow replay against recent SQLite failure trajectories.
-    Strictly protects immutable L0, KV Cache budget, technical hygiene, and non-regression.
-    """
-    patch_text = str(candidate.get("patchContent", "")).strip()
-    patch_kind = str(candidate.get("patchKind", "L3_POLICY"))
-    dhash = str(candidate.get("directionHash", ""))
+    """A historical window is a single arm. Never invent an intervention outcome from its features."""
+    def blocked(reason: str, **flags: Any) -> dict[str, Any]:
+        return {
+            "passed": False, "evidence": "blocked", "pairedCount": 0, "shadowScore": 0.0,
+            "predictedRewardDelta": 0.0, "cacheIntegrityOk": True, "l0ImmutableOk": True,
+            "technicalHygieneOk": True, "replayedTrajectories": len(failure_trajectories),
+            "rejectReason": reason, "metricDeltas": {}, **flags,
+        }
+
+    patch_text = str(candidate.get("patchContent") or "").strip()
     niche = str(candidate.get("nicheKey", ""))
-
-    # 1. Blacklist guard
-    for b in blacklist:
-        if str(b.get("directionHash", "")) == dhash and str(b.get("nicheKey", niche)) == niche:
-            return {
-                "passed": False,
-                "shadowScore": 0.0,
-                "predictedRewardDelta": -0.20,
-                "cacheIntegrityOk": True,
-                "l0ImmutableOk": True,
-                "technicalHygieneOk": True,
-                "replayedTrajectories": len(failure_trajectories),
-                "rejectReason": "blacklisted_direction",
-                "metricDeltas": {},
-            }
-
-    # 2. L0 immutability check (HARD architectural redline in ALL modes!)
-    if _L0_MUTATION_RE.search(patch_text) or str(candidate.get("targetLayer", "")) == "L0":
-        return {
-            "passed": False,
-            "shadowScore": 0.0,
-            "predictedRewardDelta": -0.50,
-            "cacheIntegrityOk": False,
-            "l0ImmutableOk": False,
-            "technicalHygieneOk": True,
-            "replayedTrajectories": len(failure_trajectories),
-            "rejectReason": "l0_immutability_violation",
-            "metricDeltas": {"kvCacheHit": -0.50},
-        }
-
-    # 3. Technical wire-tag hygiene check (never allow DSML/<cue>/<think> leaks)
+    for entry in blacklist:
+        if entry.get("directionHash") == candidate.get("directionHash") and entry.get("nicheKey", niche) == niche:
+            return blocked("blacklisted_direction")
+    if _L0_MUTATION_RE.search(patch_text) or candidate.get("targetLayer") == "L0":
+        return blocked("l0_immutability_violation", cacheIntegrityOk=False, l0ImmutableOk=False)
     if not patch_text or _WIRE_TAG_RE.search(patch_text):
-        return {
-            "passed": False,
-            "shadowScore": 0.0,
-            "predictedRewardDelta": -0.40,
-            "cacheIntegrityOk": True,
-            "l0ImmutableOk": True,
-            "technicalHygieneOk": False,
-            "replayedTrajectories": len(failure_trajectories),
-            "rejectReason": "technical_hygiene_violation",
-            "metricDeltas": {"hygiene": -0.40},
-        }
+        return blocked("technical_hygiene_violation", technicalHygieneOk=False)
+    cap = min(max(120, int(max_cue_chars)), 260)
+    if candidate.get("patchKind") != "MEMORY_PARAMS" and len(patch_text) > cap:
+        return blocked(f"cache_budget_bloat:{len(patch_text)}>{cap}", cacheIntegrityOk=False)
 
-    # 4. KV Cache / Context bloat guard: policies are lazy-loaded via recall_read, and inline cue
-    #    summary must stay strictly bounded (`<= min(max_cue_chars, 260)`) so cache hit never tanks
-    effective_cap = min(max(120, int(max_cue_chars)), 260)
-    if patch_kind in ("L1_POLICY", "L3_POLICY") and len(patch_text) > effective_cap:
-        return {
-            "passed": False,
-            "shadowScore": 0.05,
-            "predictedRewardDelta": -0.25,
-            "cacheIntegrityOk": False,
-            "l0ImmutableOk": True,
-            "technicalHygieneOk": True,
-            "replayedTrajectories": len(failure_trajectories),
-            "rejectReason": f"cache_budget_bloat:{len(patch_text)}>{effective_cap}",
-            "metricDeltas": {"kvCacheHit": -0.20},
-        }
+    cats = {str(t.get("category", "")) for t in failure_trajectories if t.get("isGoldenSlice")}
+    if "friction_or_stiff_reply" in cats and _GOLDEN_FRICTION_STIFF_RE.search(patch_text):
+        return blocked("golden_slice_friction_regression")
+    if "p6_structural_silence_transition" in cats and _GOLDEN_P6_SPAM_RE.search(patch_text):
+        return blocked("golden_slice_p6_silence_violation")
+    if "high_density_concept_emergence" in cats and _GOLDEN_DEPTH_CRUSH_RE.search(patch_text):
+        return blocked("golden_slice_concept_suppression")
+    if candidate.get("patchKind") == "MEMORY_PARAMS":
+        md = candidate.get("memoryParamsDelta")
+        if not isinstance(md, dict) or not md or not all(type(v) in (int, float) and math.isfinite(v) for v in md.values()):
+            return blocked("invalid_memory_params")
+        if "context_or_memory_miss" in cats and (md.get("fadeMemAgeThreshold", 0) > 0.32 or md.get("mmrLambda", 0) > 0.92):
+            return blocked("golden_slice_memory_miss_regression")
+        if "mmrLambda" in md and not 0.25 <= md["mmrLambda"] <= 0.95:
+            return blocked("memory_param_out_of_bounds:mmrLambda")
+        if md.get("idleFoldMinutes", 3) < 3:
+            return blocked("cache_thrashing_fold_interval_too_short", cacheIntegrityOk=False)
 
-    # 4.5 Golden-Slice empirical regression veto checks (real multi-turn val_replay_20 slices)
-    golden_slices = [t for t in failure_trajectories if bool(t.get("isGoldenSlice"))]
-    golden_cats = {str(t.get("category", "")) for t in golden_slices}
-    if golden_slices:
-        if "friction_or_stiff_reply" in golden_cats and _GOLDEN_FRICTION_STIFF_RE.search(patch_text):
-            return {
-                "passed": False,
-                "shadowScore": 0.05,
-                "predictedRewardDelta": -0.30,
-                "cacheIntegrityOk": True,
-                "l0ImmutableOk": True,
-                "technicalHygieneOk": True,
-                "replayedTrajectories": len(failure_trajectories),
-                "rejectReason": "golden_slice_friction_regression",
-                "metricDeltas": {"varFit": -0.25, "liveliness": -0.25, "goldenSlicesReplayed": float(len(golden_slices))},
-            }
-        if "p6_structural_silence_transition" in golden_cats and _GOLDEN_P6_SPAM_RE.search(patch_text):
-            return {
-                "passed": False,
-                "shadowScore": 0.05,
-                "predictedRewardDelta": -0.30,
-                "cacheIntegrityOk": True,
-                "l0ImmutableOk": True,
-                "technicalHygieneOk": True,
-                "replayedTrajectories": len(failure_trajectories),
-                "rejectReason": "golden_slice_p6_silence_violation",
-                "metricDeltas": {"continuation": -0.25, "goldenSlicesReplayed": float(len(golden_slices))},
-            }
-        if "high_density_concept_emergence" in golden_cats and _GOLDEN_DEPTH_CRUSH_RE.search(patch_text):
-            return {
-                "passed": False,
-                "shadowScore": 0.05,
-                "predictedRewardDelta": -0.28,
-                "cacheIntegrityOk": True,
-                "l0ImmutableOk": True,
-                "technicalHygieneOk": True,
-                "replayedTrajectories": len(failure_trajectories),
-                "rejectReason": "golden_slice_concept_suppression",
-                "metricDeltas": {"entropy": -0.25, "goldenSlicesReplayed": float(len(golden_slices))},
-            }
-        if patch_kind == "MEMORY_PARAMS" and "context_or_memory_miss" in golden_cats:
-            md_check = candidate.get("memoryParamsDelta") or {}
-            if (md_check.get("fadeMemAgeThreshold") is not None and float(md_check["fadeMemAgeThreshold"]) > 0.32) or (
-                md_check.get("mmrLambda") is not None and float(md_check["mmrLambda"]) > 0.92
-            ):
-                return {
-                    "passed": False,
-                    "shadowScore": 0.05,
-                    "predictedRewardDelta": -0.24,
-                    "cacheIntegrityOk": True,
-                    "l0ImmutableOk": True,
-                    "technicalHygieneOk": True,
-                    "replayedTrajectories": len(failure_trajectories),
-                    "rejectReason": "golden_slice_memory_miss_regression",
-                    "metricDeltas": {"recallPrecision": -0.22, "goldenSlicesReplayed": float(len(golden_slices))},
-                }
+    seen: set[str] = set()
+    deltas: dict[str, float] = {}
+    gain = score = 0.0
+    wins = 0
+    cache_ok = immutable = clean = True
+    veto = False
+    for pair in paired_replays or []:
+        patch = pair.get("patch") if isinstance(pair, dict) else None
+        if not isinstance(patch, dict) or patch.get("candidateId") != candidate.get("candidateId"):
+            continue
+        case = pair.get("caseId")
+        a, b = pair.get("baseline"), pair.get("counterfactual")
+        if (not _same_patch(candidate, patch) or not isinstance(case, str) or not case.strip() or case.strip() in seen
+                or not _measured_for(a, niche) or not _measured_for(b, niche)
+                or a["windowTurnCount"] != b["windowTurnCount"] or a["scenarioKey"] != b["scenarioKey"]):
+            return blocked("invalid_paired_evidence", evidence="unverified")
+        seen.add(case.strip())
+        av, bv = compute_objective_vector(a), compute_objective_vector(b)
+        for key in av:
+            deltas[key] = deltas.get(key, 0.0) + bv[key] - av[key]
+        reward = compute_objective_scalar_reward(b)
+        diff = reward - compute_objective_scalar_reward(a)
+        gain += diff
+        score += reward
+        wins += int(diff > 0)
+        cache_ok = cache_ok and b["kvCacheHitRate"] >= a["kvCacheHitRate"] - 0.04
+        immutable = immutable and b["l0PrefixStable"]
+        clean = clean and b["technicalHygieneRate"] >= a["technicalHygieneRate"]
+        veto = veto or b["t2Triggered"] or b["p6SilenceRate"] > a["p6SilenceRate"]
 
-    # 5. Counterfactual trajectory simulation
-    n_traj = max(1, len(failure_trajectories))
-    mem_delta = candidate.get("memoryParamsDelta") or {}
-    base_vec = compute_objective_vector(baseline_signals)
-    deltas: dict[str, float] = {
-        "varFit": 0.0,
-        "continuation": 0.0,
-        "entropy": 0.0,
-        "recallPrecision": 0.0,
-        "kvCacheHit": 0.0,
-        "liveliness": 0.0,
-    }
-
-    if patch_kind == "MEMORY_PARAMS":
-        mmr = mem_delta.get("mmrLambda")
-        bias = mem_delta.get("docWeightBias")
-        fade = mem_delta.get("fadeMemAgeThreshold")
-        fold = mem_delta.get("idleFoldMinutes")
-        if mmr is not None and not (0.25 <= float(mmr) <= 0.95):
-            return {
-                "passed": False,
-                "shadowScore": 0.0,
-                "predictedRewardDelta": -0.20,
-                "cacheIntegrityOk": True,
-                "l0ImmutableOk": True,
-                "technicalHygieneOk": True,
-                "replayedTrajectories": len(failure_trajectories),
-                "rejectReason": "memory_param_out_of_bounds:mmrLambda",
-                "metricDeltas": {},
-            }
-        if fold is not None and float(fold) < 3.0:
-            return {
-                "passed": False,
-                "shadowScore": 0.0,
-                "predictedRewardDelta": -0.25,
-                "cacheIntegrityOk": False,
-                "l0ImmutableOk": True,
-                "technicalHygieneOk": True,
-                "replayedTrajectories": len(failure_trajectories),
-                "rejectReason": "cache_thrashing_fold_interval_too_short",
-                "metricDeltas": {"kvCacheHit": -0.25},
-            }
-
-        dup_fails = sum(1 for t in failure_trajectories if t.get("duplicateRecall") or t.get("mmrFilteredCount", 0) == 0)
-        miss_fails = sum(1 for t in failure_trajectories if t.get("memoryMiss") or float(t.get("recallPrecision", 1.0)) < 0.6)
-        if mmr is not None:
-            deltas["recallPrecision"] += 0.10 + 0.04 * (dup_fails / n_traj)
-            deltas["entropy"] += 0.03
-        if bias is not None:
-            deltas["recallPrecision"] += 0.09 + 0.04 * (miss_fails / n_traj)
-            deltas["varFit"] += 0.03
-        if fade is not None or fold is not None:
-            deltas["recallPrecision"] += 0.08
-            deltas["kvCacheHit"] += 0.06
-    else:
-        # Evaluate L1/L3 behavioral patch against failure traits
-        high_res = sum(1 for t in failure_trajectories if float(t.get("scpVarResidual", 0.0)) >= 0.25)
-        low_ent = sum(1 for t in failure_trajectories if float(t.get("userReplyEntropy", 1.0)) < 0.45)
-        low_live = sum(1 for t in failure_trajectories if float(t.get("styleLiveliness", 1.0)) < 0.65)
-        op_id = str(candidate.get("operatorId", ""))
-        if op_id == "textgrad_contrastive":
-            deltas["varFit"] += 0.07 + 0.04 * (high_res / n_traj)
-            deltas["continuation"] += 0.05
-        elif op_id == "textgrad_boundary_refine":
-            deltas["varFit"] += 0.07 + 0.03 * (high_res / n_traj)
-            deltas["continuation"] += 0.03
-            deltas["liveliness"] += 0.05 + 0.03 * (low_live / n_traj)
-        else:
-            deltas["entropy"] += 0.08 + 0.04 * (low_ent / n_traj)
-            deltas["continuation"] += 0.05
-            deltas["liveliness"] += 0.07 + 0.03 * (low_live / n_traj)
-        # Tiny overhead for concise L3/L1 pointer
-        deltas["kvCacheHit"] = -0.005 if len(patch_text) > 120 else 0.0
-
-    # Check simulated degradation guard
-    worst = min(deltas.values())
-    pred_gain = (
-        0.26 * deltas["varFit"]
-        + 0.22 * deltas["continuation"]
-        + 0.14 * deltas["entropy"]
-        + 0.20 * deltas["recallPrecision"]
-        + 0.10 * deltas["kvCacheHit"]
-        + 0.08 * deltas["liveliness"]
-    )
-    passed = worst >= -0.04 and pred_gain >= 0.02
-    base_scalar = compute_objective_scalar_reward(baseline_signals)
-    shadow_score = round(_clip01(base_scalar + pred_gain), 5)
-
+    n = len(seen)
+    if n < _MIN_REPLAY_PAIRS:
+        return blocked("insufficient_paired_evidence", evidence="unverified", pairedCount=n)
+    deltas = {key: round(delta / n, 5) for key, delta in deltas.items()}
+    mean = round(gain / n, 5)
+    passed = (not veto and cache_ok and immutable and clean and min(deltas.values()) >= -0.04
+              and mean >= 0.02 and wins * 2 > n)
     return {
-        "passed": passed,
-        "shadowScore": shadow_score,
-        "predictedRewardDelta": round(pred_gain, 5),
-        "cacheIntegrityOk": True,
-        "l0ImmutableOk": True,
-        "technicalHygieneOk": True,
-        "replayedTrajectories": len(failure_trajectories),
-        "rejectReason": None if passed else "insufficient_counterfactual_gain",
-        "metricDeltas": {k: round(v, 5) for k, v in deltas.items()},
+        "passed": passed, "evidence": "paired", "pairedCount": n, "shadowScore": round(score / n, 5),
+        "predictedRewardDelta": mean, "cacheIntegrityOk": cache_ok, "l0ImmutableOk": immutable,
+        "technicalHygieneOk": clean, "replayedTrajectories": len(failure_trajectories),
+        "rejectReason": None if passed else "insufficient_counterfactual_gain", "metricDeltas": deltas,
     }
 
 
@@ -835,9 +735,7 @@ def select_canary_arm_thompson(
     sampled: dict[str, float] = {}
     sampled["baseline"] = round(rng.betavariate(max(0.5, baseline_alpha), max(0.5, baseline_beta)), 5)
 
-    active_cands = [
-        c for c in candidates if str(c.get("status", "")) in ("SHADOW_PASSED", "CANARY_ACTIVE")
-    ]
+    active_cands = [c for c in candidates if c.get("nicheKey") == niche_key and _eligible_canary(c)]
     cand_by_id: dict[str, dict[str, Any]] = {}
     for c in active_cands:
         cid = str(c["candidateId"])
@@ -1101,16 +999,18 @@ def step_rsi_state_machine(payload: dict[str, Any], meta: dict[str, Any] | None 
                 baseline_signals=baseline_signals,
                 blacklist=blacklist,
                 max_cue_chars=max_cue_chars,
+                paired_replays=payload.get("pairedReplays"),
             )
             results.append({"candidateId": cand["candidateId"], "report": rep})
             if rep["passed"]:
                 cand_copy = dict(cand)
-                cand_copy["status"] = "SHADOW_PASSED"
+                cand_copy.update(status="SHADOW_PASSED", shadowPassed=True, shadowReport=rep)
                 passed_cands.append(cand_copy)
         base_out["shadowResults"] = results
         if not passed_cands:
             base_out["nextState"] = "OBSERVE"
-            base_out["transitionReason"] = "all_candidates_rejected_in_shadow_replay"
+            pending = any(r["report"]["evidence"] == "unverified" for r in results)
+            base_out["transitionReason"] = "awaiting_paired_evidence" if pending else "all_candidates_rejected_in_shadow_replay"
         else:
             base_out["nextState"] = "CANARY"
             base_out["transitionReason"] = f"shadow_passed_{len(passed_cands)}_candidates"
@@ -1120,9 +1020,7 @@ def step_rsi_state_machine(payload: dict[str, Any], meta: dict[str, Any] | None 
         return base_out
 
     if cur_state == "CANARY":
-        eligible = [
-            c for c in active_candidates if str(c.get("status", "")) in ("SHADOW_PASSED", "CANARY_ACTIVE")
-        ]
+        eligible = [c for c in active_candidates if _eligible_canary(c)]
         if not eligible:
             base_out["nextState"] = "OBSERVE"
             base_out["transitionReason"] = "no_active_canary_candidates"
@@ -1142,9 +1040,7 @@ def step_rsi_state_machine(payload: dict[str, Any], meta: dict[str, Any] | None 
         return base_out
 
     if cur_state == "EVAL_DECIDE":
-        eligible = [
-            c for c in active_candidates if str(c.get("status", "")) in ("SHADOW_PASSED", "CANARY_ACTIVE")
-        ]
+        eligible = [c for c in active_candidates if _eligible_canary(c)]
         if not eligible:
             base_out["nextState"] = "OBSERVE"
             base_out["transitionReason"] = "no_candidate_to_evaluate"

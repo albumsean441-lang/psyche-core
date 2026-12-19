@@ -50,6 +50,7 @@ export type DshSessionSurfaceOp =
   | { readonly op: 'replace'; readonly start: number; readonly end: number };
 
 export interface DshSessionEventLike {
+  readonly time?: number | string;
   readonly seq: number;
   readonly type: string;
   readonly data?: unknown;
@@ -206,14 +207,18 @@ export function projectDshSessionSurface(session: RealDshSessionLike): DshSurfac
     const ev = readDshSessionEventAt(session, seq);
     if (!ev) continue;
     const data = ev.data && typeof ev.data === 'object' ? (ev.data as Record<string, unknown>) : undefined;
+    const stamp = ev.time ?? data?.ts;
+    const time = typeof stamp === 'number' ? stamp : Date.parse(String(stamp ?? ''));
+    const ts = Number.isFinite(time) && Math.abs(time) < 8.64e15 ? new Date(time).toISOString() : undefined;
     if (ev.type === 'user/message') {
       const { text } = extractTextFromBlocks(data?.content);
       const source = data?.source as { kind?: unknown; senderId?: unknown } | undefined;
       views.push({
         seq: ev.seq,
         type: 'user/message',
+        ts,
         sourceKind: classifyDshEventSource(ev.type, data, text),
-        ...(source?.kind === 'companion-im' && typeof source.senderId === 'string' ? { sourceSpeakerId: source.senderId } : {}),
+        ...(source?.kind === 'companion-im' && typeof source.senderId === 'string' ? { sourceSpeakerId: source.senderId, speakerId: source.senderId } : {}),
         text,
       });
     } else if (ev.type === 'assistant/message') {
@@ -222,6 +227,7 @@ export function projectDshSessionSurface(session: RealDshSessionLike): DshSurfac
       views.push({
         seq: ev.seq,
         type: 'assistant/message',
+        ts,
         text,
         hasToolCalls,
       });
@@ -316,6 +322,16 @@ export function adaptDshSessionForCompactor(dshSession: RealDshSessionLike): Dsh
       return typeof res === 'number' ? res : res.seq;
     },
   };
+}
+
+export function clearStaleCues(session: RealDshSessionLike) {
+  if (!isRealDshSession(session) || typeof session.append !== 'function') return;
+  const adapted = adaptDshSessionForCompactor(session);
+  for (const n of adapted.surfaceNodes) {
+    if (n.sourceKind !== 'companion-cue') continue;
+    adapted.append('user/message',{role:'user',content:[{type:'text',text:'[expired turn cue]'}],
+      source:{kind:'compact-checkpoint'},surfaceOp:{op:'replace',startSeq:n.seq,endSeq:n.seq},sourceEventSeqs:[n.seq]});
+  }
 }
 
 export function planColdCacheFold(

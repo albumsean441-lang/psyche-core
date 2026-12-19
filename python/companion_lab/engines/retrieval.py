@@ -307,6 +307,15 @@ def _apply_channel_slot_floors(
     return chosen, u_used, c_used
 
 
+def topic_drift(text: str, recent: list[str]) -> float:
+    current = _quick_tokens(text)
+    history = [_quick_tokens(t[:500]) for t in recent[-6:] if isinstance(t, str) and t.strip()]
+    if not current or not history:
+        return 0.0
+    similarity = max(len(current & prev) / max(1, len(current | prev)) for prev in history)
+    return round(1.0 - similarity, 6)
+
+
 def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
     t_start = time.perf_counter()
     tok_ver = str(payload.get("tokenizerVersion", ""))
@@ -344,6 +353,7 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
     target_speaker = str(opts.get("targetSpeakerPersonId") or "").strip() or None
 
     query_text = str(payload.get("queryText", ""))
+    drift = topic_drift(query_text, payload.get("recentTurnTexts") or [])
     query_fts_match = str(payload.get("queryFtsMatch", "")).strip()
     query_tokens = [str(t) for t in (payload.get("queryTokens") or [])]
     query_vec_raw = payload.get("queryVector")
@@ -564,27 +574,49 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
             try:
                 arows = conn.execute(
                     f"""
-                    SELECT a.parent_mem_id, bm25(memory_atoms_fts) AS raw_bm25
+                    SELECT a.parent_mem_id, a.decay_type, a.ttl_days,
+                           julianday(?) - julianday(a.last_accessed_at) AS age,
+                           bm25(memory_atoms_fts) AS raw_bm25,
+                           m.audience_id, m.epistemic_kind, m.first_person_cue,
+                           m.valence, m.arousal, m.importance, m.relevancy,
+                           COALESCE(ro.handle, 'mem/' || m.mem_id) AS recall_handle
                     FROM memory_atoms_fts af
                     JOIN memory_atoms a ON a.atom_id = af.atom_id
                     JOIN memories m ON m.mem_id = a.parent_mem_id
+                    LEFT JOIN recall_objects ro ON ro.target_table='memories' AND ro.target_pk=m.mem_id
+                      AND ro.role_id=m.role_id AND ro.audience_id=m.audience_id AND ro.visibility=m.visibility
                     WHERE memory_atoms_fts MATCH ?
                       AND a.status = 'active'
-                      AND a.expires_at > ?
+                      AND julianday(a.expires_at) > julianday(?)
+                      AND a.role_id=m.role_id AND a.audience_id=m.audience_id AND a.visibility=m.visibility
+                      {extra_sql}
                       AND m.role_id = ?
                       {scope_cond_sql}
                       AND m.status IN ('active', 'adopted')
                     ORDER BY raw_bm25 ASC
                     LIMIT 25
                     """,
-                    [query_fts_match, now_iso, *scope_params],
+                    [now_iso, query_fts_match, now_iso, *extra_params, *scope_params],
                 ).fetchall()
                 for ar in arows:
                     pmid = str(ar["parent_mem_id"])
                     if pmid in exclude_ids:
                         continue
                     rr = max(0.0, -float(ar["raw_bm25"]))
-                    atom_hits_by_mem[pmid] = max(atom_hits_by_mem.get(pmid, 0.0), rr / (1.0 + rr))
+                    ttl = max(1.0, float(ar["ttl_days"] or 1))
+                    age = max(0.0, float(ar["age"] or 0))
+                    decay = (max(0.0, 1 - age/ttl) if ar["decay_type"] == "linear" else
+                             (1.0 if age <= ttl else 0.05) if ar["decay_type"] == "step" else 2**(-2*age/ttl))
+                    if decay <= 0 or rr <= 0:
+                        continue
+                    atom_hits_by_mem[pmid] = max(atom_hits_by_mem.get(pmid, 0.0), decay * rr / (1.0 + rr))
+                    # A fact can be present only in the atom FTS and absent from the parent summary.
+                    if pmid not in candidates:
+                        candidates[pmid] = {
+                            "mem_id": pmid, "handle": str(ar["recall_handle"]),
+                            **{name: ar[name] for name in ("audience_id", "epistemic_kind", "first_person_cue",
+                                                         "valence", "arousal", "importance", "relevancy")},
+                        }
             except sqlite3.OperationalError:
                 pass
         atom_ms = (time.perf_counter() - t_atom) * 1000.0
@@ -593,7 +625,7 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
             return {
                 "shouldEmit": False,
                 "skipReason": "no_hybrid_hits" if has_query_vec else "no_fts_hits",
-                "topicDriftScore": 1.0,
+                "topicDriftScore": drift,
                 "cards": [],
                 "spilledHandles": [],
                 "recallTrace": {
@@ -677,17 +709,19 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
             mph = ",".join("?" for _ in mids)
             atom_rows = conn.execute(
                 f"""
-                SELECT parent_mem_id, content, status, expires_at
-                FROM memory_atoms
-                WHERE parent_mem_id IN ({mph})
+                SELECT a.parent_mem_id, a.content, a.status, a.expires_at,
+                       julianday(a.expires_at) > julianday(?) AS unexpired,
+                       (a.role_id=m.role_id AND a.audience_id=m.audience_id AND a.visibility=m.visibility) AS in_scope
+                FROM memory_atoms a JOIN memories m ON m.mem_id=a.parent_mem_id
+                WHERE a.parent_mem_id IN ({mph})
                 """,
-                mids,
+                [now_iso, *mids],
             ).fetchall()
             has_any_atoms: set[str] = set()
             for ar in atom_rows:
                 pmid = str(ar["parent_mem_id"])
                 has_any_atoms.add(pmid)
-                if str(ar["status"]) == "active" and str(ar["expires_at"]) > now_iso:
+                if str(ar["status"]) == "active" and ar["unexpired"] and ar["in_scope"]:
                     live_atoms_by_mem.setdefault(pmid, []).append(str(ar["content"]))
             for pmid in has_any_atoms:
                 if pmid not in live_atoms_by_mem and pmid in candidates:
@@ -698,7 +732,7 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
             return {
                 "shouldEmit": False,
                 "skipReason": "all_atoms_expired",
-                "topicDriftScore": 1.0,
+                "topicDriftScore": drift,
                 "cards": [],
                 "spilledHandles": [],
                 "recallTrace": {
@@ -725,6 +759,9 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
         # Score-level normalization inside Document Route & Graph Route
+        if opts.get("docWeightBias") is not None:
+            doc_w = min(0.95, max(0.05, doc_w + float(opts["docWeightBias"])))
+            graph_w = 1 - doc_w
         fts_norm_all = _min_max_norm({m: fts_raw_map[m] for m in fts_raw_map if m in candidates})
         vec_norm_all = _min_max_norm({m: vec_scores[m] for m in vec_scores if m in candidates})
         doc_span = max(len(fts_rank), len(vec_rank), 1)
@@ -874,7 +911,7 @@ def retrieve_memories(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "shouldEmit": len(cards) > 0,
             "skipReason": None if cards else "already_in_surface",
-            "topicDriftScore": 1.0,
+            "topicDriftScore": drift,
             "cards": cards,
             "spilledHandles": spilled[:12],
             "recallTrace": {

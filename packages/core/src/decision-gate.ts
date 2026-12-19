@@ -89,8 +89,26 @@ export interface DebounceCompletenessDecision {
 const EXPLICIT_REFUSAL_RE = /(别插|别接|别吵|别回|闭嘴|别打断|滚开)/;
 const BYSTANDER_NOISE_RE =
   /^(?:路过(?:吃瓜)?|吃瓜|哈哈+|hh+|233+|ok+|okay|嗯+[嗯啊呀]?|哦+|好[的呀]?|收到|111+|\+1|草|确实|懂了|nb|666+|\[(?:图片|表情|语音|视频)\])[。！!~～.\s]*$/i;
+// Bare topic words and punctuation alone are weak openings in a busy room.
 const OPEN_GROUP_HOOK_RE =
-  /(\?|？|有没有人|谁懂|救命|怎么(?:办|回事|写|搞)|咋办|吃啥|推荐|求助|帮(?:我)?看看|报错|bug|代码|开题|配置|哪里错|为什么|啥情况|求推荐|有人吗)/i;
+  /(?:有没有人|谁懂|救命|怎么(?:办|回事|写|搞|用|解决|处理|设置|配置)|咋办|吃啥|求(?:助|推荐|教|解)|帮(?:我|忙)?(?:看看|看下|查下|解释|分析|翻译|推荐)|哪[里儿]错|有人吗|能否帮|请问|谁(?:能|会|知道)|\b(?:can anyone|how (?:can|do) i|any suggestions)\b)/i;
+const IMPLICIT_QUESTION_RE =
+  /(?:能不能|有没有|是什么|为什么|什么(?:意思|情况|原因|区别)|啥情况|为啥|怎么办|咋回事|哪个|哪里|如何|怎么|多少|[吗嘛呢么][。！!~～… ]*$)/u;
+const PROBLEM_RE = /报错|失败|不生效|崩溃|打不开|无法|没反应|(?:连|装|用|上|下)不了|卡住|出错|\b(?:error|failed|exception)\b/i;
+const FOLLOWUP_RE = /^(?:那|可[是我]|不对|还是|依然|仍然|所以|接着|继续|你刚|我刚|我试|试了|换了|具体|我的意思|不是这个|能再|然后呢)|答非所问|没看懂|没听懂/u;
+
+function relatedRecentText(text: string, recent: readonly string[]) {
+  const clean = (s:string) => s.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu,'').slice(0,160);
+  const query = clean(text);
+  if (query.length < 4) return false;
+  const grams = new Set(Array.from({length:query.length-1},(_,i)=>query.slice(i,i+2)));
+  return recent.slice(-4).some(line=>{
+    const previous = clean(line.replace(/^[^:\n]{1,48}:\s+/u,''));
+    if (previous.length < 4 || previous === query) return false;
+    const hits = [...grams].filter(g=>previous.includes(g)).length;
+    return hits >= 2 && hits >= Math.min(previous.length-1,grams.size)*0.3;
+  });
+}
 const DANGLING_FRAGMENT_RE =
   /(?:^(?:等等|等下|等一下|那个|话说|对了|其实|就是|我刚刚|我有个事|问你个事|想跟你说|等我发一下|稍等)[，,、：:….\s]*$|(?:但是|不过|然后|而且|因为|所以|比如|就是说|另外|还有|顺便)[，,、：:….\s]*$|[，,、；;：:…]$|\.\.\.$)/i;
 const TERMINAL_COMPLETE_RE = /[。！？!?]$/;
@@ -530,6 +548,8 @@ export function scoreGroupWillingnessRuleOnly(params: {
   readonly quotedReplyToRole?: boolean;
   readonly senderIsThirdPartyBot?: boolean;
   readonly interjectionWeight?: number;
+  readonly recentTurns?: readonly string[];
+  readonly recentReplyToSpeaker?: boolean;
 }): { readonly score: number; readonly reason: string; readonly noise?: ThirdPartyBotOrCardNoiseResult } {
   const clean = params.text.trim();
   if (!clean) return { score: 0, reason: 'empty_message' };
@@ -555,9 +575,25 @@ export function scoreGroupWillingnessRuleOnly(params: {
     return { score: 0.12, reason: 'bystander_chatter_skip', noise };
   }
   const w = Math.max(0.2, Math.min(1.0, params.interjectionWeight ?? 0.7));
-  if (OPEN_GROUP_HOOK_RE.test(clean)) {
+  const n = clean.replace(/[\s\p{P}\p{S}]/gu,'').length;
+  const question = n >= 3 && (/[?？]/.test(clean) || IMPLICIT_QUESTION_RE.test(clean));
+  const problem = n >= 5 && PROBLEM_RE.test(clean);
+  const clarification = /^[?？]{1,3}$/.test(clean);
+  if (params.recentReplyToSpeaker && (question || problem || clarification || FOLLOWUP_RE.test(clean))) {
+    return {score:clamp01(0.55 + 0.25*w), reason:'confirmed_conversation_followup', noise};
+  }
+  if (OPEN_GROUP_HOOK_RE.test(clean) || (question && /[?？]/.test(clean))) {
     const score = clamp01(0.58 + 0.28 * w + Math.min(0.1, clean.length / 200));
     return { score, reason: 'open_group_hook', noise };
+  }
+  // Topic continuity adjusts a score but never grants the direct-address bypass.
+  if ((question || problem) && relatedRecentText(clean,params.recentTurns ?? [])) {
+    return {score:clamp01(0.47 + 0.24*w + Math.min(0.07,n/250)), reason:'related_group_followup',noise};
+  }
+  const vague = n < 10 && /^(?:这|那|它|他|她|这样|这个|那个)/u.test(clean) && /[吗嘛呢么][。！!~～… ]*$/u.test(clean);
+  const specific = /能不能|有没有|为什么|为啥|咋回事|哪里|如何|怎么|什么(?:意思|情况|原因|区别)|多少/u.test(clean);
+  if ((question && specific && !vague) || (problem && /配置|运行|安装|连接|接口|加载|服务|编译|登录|代码|插件/.test(clean))) {
+    return {score:clamp01(0.41 + 0.23*w + Math.min(0.11,n/150)), reason:'implicit_question_or_problem',noise};
   }
   const lenScore = Math.min(0.22, clean.length / 180);
   const base = clamp01(0.18 + 0.24 * w + lenScore);
@@ -683,6 +719,7 @@ export class DecisionGate {
     readonly quotedReplyToRole?: boolean;
     readonly senderIsThirdPartyBot?: boolean;
     readonly interjectionWeight?: number;
+    readonly recentReplyToSpeaker?: boolean;
     readonly config?: Partial<DecisionGateConfig>;
     readonly llmOverride?: DshLlmLike;
   }): Promise<GroupWillingnessDecision> {
@@ -736,12 +773,16 @@ export class DecisionGate {
       };
     }
 
+    // Verified receipt context is advisory, never an address/permission bypass.
+    const recentTurns = params.recentReplyToSpeaker
+      ? [...(params.recentTurns ?? []), '[投递记录] 刚才的回复已完整送达给当前发言者，结合话题判断是否在追问。']
+      : params.recentTurns ?? [];
     let scored: { readonly score: number; readonly reason: string; readonly backend: DecisionBackendKind; readonly viaDshFallback?: boolean } | null = null;
     if (cfg.backend === 'dsh_llm') {
       scored = await this.scoreViaDshLlm({
         task: 'group_reply_willingness',
         text: params.text,
-        recentTurns: params.recentTurns ?? [],
+        recentTurns,
         interjectionWeight: params.interjectionWeight ?? 0.7,
         cfg,
         llmOverride: params.llmOverride,
@@ -750,7 +791,7 @@ export class DecisionGate {
       scored = await this.scoreViaOpenAiChat({
         task: 'group_reply_willingness',
         text: params.text,
-        recentTurns: params.recentTurns ?? [],
+        recentTurns,
         interjectionWeight: params.interjectionWeight ?? 0.7,
         cfg,
       });
@@ -758,7 +799,7 @@ export class DecisionGate {
       scored = await this.scoreViaOllama({
         task: 'group_reply_willingness',
         text: params.text,
-        recentTurns: params.recentTurns ?? [],
+        recentTurns,
         interjectionWeight: params.interjectionWeight ?? 0.7,
         cfg,
       });
@@ -769,7 +810,7 @@ export class DecisionGate {
         audienceId: params.audienceId,
         text: params.text,
         senderName: params.senderName,
-        recentTurns: params.recentTurns ?? [],
+        recentTurns,
         interjectionWeight: params.interjectionWeight ?? 0.7,
         cfg,
       });
@@ -777,7 +818,7 @@ export class DecisionGate {
       scored = await this.scoreViaLocalOnnx({
         task: 'group_reply_willingness',
         text: params.text,
-        recentTurns: params.recentTurns ?? [],
+        recentTurns,
         interjectionWeight: params.interjectionWeight ?? 0.7,
         directMentioned: false,
         quotedReplyToRole: false,
@@ -791,7 +832,7 @@ export class DecisionGate {
       const dshFb = await this.scoreViaDshLlm({
         task: 'group_reply_willingness',
         text: params.text,
-        recentTurns: params.recentTurns ?? [],
+        recentTurns,
         interjectionWeight: params.interjectionWeight ?? 0.7,
         cfg,
         llmOverride: params.llmOverride,

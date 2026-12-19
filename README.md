@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.7.0 · Developer Beta" height="26"></a>
+  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.8.0 · Developer Beta" height="26"></a>
   <a href="./package.json"><img src="./docs/media/runtime.svg" alt="Node.js 24+" height="26"></a>
   <a href="./LICENSE"><img src="./docs/media/license.svg" alt="AGPL-3.0-only" height="26"></a>
 </p>
@@ -20,7 +20,9 @@
   <a href="https://github.com/albumsean441-lang/psyche-dsh-im">QQ 接入</a>
 </p>
 
-**PsycheCore** 是 DeepSeek Harness（DSH）的长期记忆与会话决策插件。普赛珂能在群聊里按发言人接续话题。你可以追溯一条记忆的出处，查看它为什么被召回，以及回复是否送达。
+**PsycheCore** 是面向 DeepSeek Harness（DSH）的陪伴式智能体架构实验。它把长期记忆、群聊决策和反馈学习接入同一场对话。你可以追溯一条记忆的出处，查看它为什么被召回，以及回复是否送达。
+
+**0.8.0** 新增[运行观察与候选审核](#运行观察与候选审核)。配合 **Psyche DSH IM 0.5.0**，群友中途插话时，普赛珂会区分群级记录和个人反馈。主动联系、技能蒸馏和策略演化默认停留在观察阶段。[查看本次更新](./CHANGELOG.md)
 
 ## 快速开始
 
@@ -39,7 +41,7 @@ dsh --profile web
 <details>
 <summary><strong>接入 QQ 群聊与私聊</strong>　·　Psyche DSH IM</summary>
 
-在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.2.0**。重新启动宿主后，在 IM 面板连接机器人。
+在同一个 DSH 配置中安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，推荐搭配 **IM 0.5.0**。重新启动宿主后，在 IM 面板连接机器人。
 
 ```sh
 dsh plugin --profile web add github:albumsean441-lang/psyche-dsh-im
@@ -85,6 +87,16 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 
 </details>
 
+<details>
+<summary><strong>从旧版升级或回退</strong>　·　Core 0.8.0 与 IM 0.5.0</summary>
+
+1. 停止宿主写入，备份 DSH 配置、Core 数据库和 IM 数据目录，保留原版本安装包。若 SQLite 仍有 WAL 文件，请使用一致性备份或将数据库及其配套文件一并保存。
+2. 建议先用隔离副本试装。Core 从 0.7.0 升级后仍为 Schema v10，首次启动会补建候选、观察状态及任务用量表。接入 QQ 时同步更新 IM，并检查群聊、工具和模型的现有授权。
+3. 重启后用 `/companion` 检查状态，在「运行观察与候选审核」查看对应范围。试运行可用于核对配置，完整投递统计需要真实回执。
+4. 如需回退，停止宿主，另存升级后产生的数据，再恢复原版本插件、对应的配置和同一时间点的备份。回退到备份时间点会丢失其后的变更。
+
+</details>
+
 ## 一句「我回来了」
 
 <picture>
@@ -105,6 +117,7 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 
 - **回访预期**　每位发言人初始的预期间隔为一小时。两次直接互动至少相隔五分钟才算一次有效间隔。积累五次后，系统就会根据最近最多十二次有效间隔的中位数调整预期。群里的普通发言不会消耗这份预期。
 - **SCP 预测**　首轮只建立状态。个人有效样本量低于 6 时，使用同一角色在同群的共享预测。达到 6 后，先用本人过去的偏差修正群体预测。达到 25 后，使用独立个人预测。前两个阶段都要求群内至少两位贡献者、合计有效样本量达到 25，否则显示「样本不足」。个人轨迹从第一轮起独立积累。误差衡量对话特征与预测的偏离，无法单独说明发言人是否满意。
+- **预测核验**　用上一轮的反馈极性预测当前轮。6 到 25 之间还会额外记录平滑加权的误差，供离线比较。计算个人与群体的差异 `D_erg` 时排除本人，其他成员的有效观测不足或协方差不稳定时保留缺失原因。
 
 实现见[交互轨迹](./packages/core/src/interaction-observations.ts)与 [SCP 引擎](./python/companion_lab/engines/scp_field.py)。
 
@@ -135,6 +148,18 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 
 同源接口在新版 DSH 使用宿主已认证的访问者。旧版通过 `connection.admit` 或 `connection.requestRejection` 核验请求。宿主未提供准入服务时返回 503。独立的本地 API 仍使用原有认证配置。
 
+## 运行观察与候选审核
+
+打开 **DSH 设置 → 陪伴引擎 → 常规 → 运行观察与候选审核**，点击「查看」，按角色和会话范围切换。
+
+| 想确认什么 | 在哪里看 |
+| --- | --- |
+| 回复是否送达，用了多少 token | 查看近 24 小时的生成和回执统计，展开角色任务用量。供应商上报与估算分开记录 |
+| 系统准备联系谁、学到了什么 | 展开主动联系、关系约定、个人模型、概念、技能或 RSI 候选，可标记已阅或删除 |
+| 哪些设置会跨会话生效 | 切到角色自身范围 `role_self` 查看治理快照和角色日程。日程对该角色的所有会话生效 |
+
+**标记已阅只记录审阅时间。** 不会发送消息、注册技能或切换策略。候选可能包含对话片段，按 30 天保留期清理。请限制管理界面的访问权限，并避免在角色公共日程填写个人信息。群内用语提问、表达试用和工具权限仍由各自的开关控制。
+
 ## 控制台
 
 从一条回复往回查，可以看到哪些记忆进入了上下文、哪些内容占用了预算，也可以逐条裁决相互矛盾的记录。
@@ -158,7 +183,7 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 
 ## 技术文档
 
-TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算，返回结果或写入建议。当前数据库为 **Schema v9**，部分设计文档仍描述早期版本，版本差异见[更新记录](./CHANGELOG.md)。
+TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算，返回结果或写入建议。当前数据库为 **Schema v10**，部分设计文档仍描述早期版本，版本差异见[更新记录](./CHANGELOG.md)。
 
 | 想了解什么 | 从哪里读起 |
 | --- | --- |
@@ -174,7 +199,7 @@ TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算
 
 - **LivingMemory v2**　全文索引和向量检索为召回提供候选。Python [检索引擎](./python/companion_lab/engines/retrieval.py)用最大边际相关性（MMR）来减少重复，让相近的记忆给其他线索留出上下文空间。
 - **递归观察**　当对话里出现「你怎么又忘了」这样的话，[观察模块](./python/companion_lab/engines/recursive_obs.py)会结合延迟、投递中断等信号，估计用户是否在追问系统的行为。
-- **策略演化**　[认知引擎](./packages/core/src/living-cognitive-engine.ts)包含递归自改进（RSI）与三阶段蒸馏。默认的 `observe` 模式下，使用本地辅助进程折叠会话时可以按发言人[试算蒸馏](./packages/core/src/plugin.ts)，只保存汇总计数。试算不会发布个人模型、执行技能或自动修改策略。
+- **策略演化**　[认知引擎](./packages/core/src/living-cognitive-engine.ts)包含递归自改进（RSI）与三阶段蒸馏。默认的 `observe` 模式下，折叠会话时可以按发言人[试算蒸馏](./packages/core/src/plugin.ts)，保留摘要和待审候选。单次高预测误差不会作为用户不满的证据。
 
 </details>
 
@@ -182,9 +207,10 @@ TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算
 
 在 `observe` 模式下，IM 会话空闲后，打开演化监控台的最近周期，或在对应会话查看 `/companion`。完整统计也可从已认证的 `/api/companion/rsi/state` 的 `observations` 字段读取。
 
-1. [观察器](./packages/core/src/rsi-observer.ts) 按角色和受众匹配生成记录与完整送达回执，剔除中断、重复和无法对应的记录。最近最多取 12 轮，至少 6 轮才开始诊断。若有更早的独立窗口，可用于比较基线。
+1. [观察器](./packages/core/src/rsi-observer.ts) 按角色和受众匹配生成记录与完整送达回执，剔除中断、重复、无法对应和多人归属不清的记录。最近最多取 12 轮，至少 6 轮才开始诊断。若有更早的独立窗口，可用于比较基线。
 2. 最新三分之一留给回放。诊断使用其余轮次的预测误差、参与深度和文本多样性等信号。指标样本少于 3 次则标记为缺失，缺少标注时不推断记忆召回精度。模拟器需要完整输入，缺失位置在模拟时使用中性参考值。
-3. 检出偏移后，至少有 2 轮留出样本可评分才生成候选。回放使用已有统计信号做本地模拟，不重新调用模型。相同窗口复用结果。观察摘要不含对话正文，候选随内存库释放。离线通过不代表用户反馈改善，不会触发线上试用、自动晋升或技能执行。
+3. 检出偏移且至少有 2 轮可用留出样本时生成候选。观察器在独立内存库中运行，默认复用相同窗口的结果，不重新调用模型。留出统计描述原有策略的表现，缺少对照时，候选显示为待验证，预计增益留空。
+4. 本地开发者可通过 `observeRsi` 的 `evaluateOffline` 回调提供同一留出样本在原策略和候选策略下的独立测量。评估会核对作用域、窗口、完整候选和留出点，至少需要 3 对有效结果。通过离线评估也不会自动在线上试用。
 
 ### 让角色学习一个群的说话方式
 
@@ -199,7 +225,7 @@ TypeScript 负责写入 SQLite。可选的 Python 辅助进程执行算法计算
 | 试用 | 每 12 次合适的回复机会最多一次，每群至少间隔 6 小时，同一表达至少间隔 24 小时。仅在原有回复决策通过后加入一条可选提示 |
 | 反馈 | 回复确实呈现该形式且完整投递后，10 分钟内引用并说“别这么说”等明确负反馈会停用它。原对话成员也可在 90 秒内直接提及角色反馈，期间不能有其他已送达回复 |
 
-表达不会跨群调用，也不改写角色设定。习惯、节奏、黑话和 RSI 各自沿用原开关。需要同时安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，建议使用 0.4.0。升级前备份 SQLite，首次启动将新增群表达状态表，数据库版本升至 10。
+表达不会跨群调用，也不改写角色设定。习惯、节奏、黑话和 RSI 各自沿用原开关。需要同时安装 [Psyche DSH IM](https://github.com/albumsean441-lang/psyche-dsh-im)，建议搭配 0.5.0。
 
 ### 给群聊和私聊分配工具
 
@@ -256,7 +282,7 @@ npm run test:ts
 npm run test:py
 ```
 
-使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.7.0.tgz` 安装。
+使用 `npm pack` 打包当前版本，再运行 `dsh plugin --profile web add ./dsh-companion-lab-0.8.0.tgz` 安装。
 
 只想看控制台时，可跳过 DSH，使用内存数据库单独启动。退出进程后本次数据会清空。
 

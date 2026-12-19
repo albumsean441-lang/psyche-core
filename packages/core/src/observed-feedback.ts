@@ -25,6 +25,7 @@ export function turnSignals(text: string, elapsed: number | null, expected: numb
 }
 
 type Sample = {
+  trajectory?: { groupOnly?: boolean };
   signals?: { effectiveness: ReturnType<typeof turnSignals>['effectiveness']; alignmentObserved: boolean;
               gapObserved: boolean; closed: boolean };
   scp?: { symbolicCompetitionIndex: number; isPlayfulTaskBanter: boolean };
@@ -37,11 +38,17 @@ export function observedWindow(storage: CompanionStorage, role: string, audience
   const samples: Sample[] = [];
   for (const row of storage.connection.prepare(
     'SELECT sidecar_trace_json FROM turn_telemetry WHERE role_id=? AND audience_id=? ' +
-    'AND output_tokens>0 ORDER BY created_at DESC LIMIT 20'
+    "AND output_tokens>0 AND (CASE WHEN json_valid(sidecar_trace_json) THEN json_extract(sidecar_trace_json,'$.requiresReceipt') END IS NOT 1 " +
+    "OR EXISTS (SELECT 1 FROM channel_observations o WHERE o.session_id=turn_telemetry.session_id AND o.role_id=turn_telemetry.role_id " +
+    "AND o.audience_id=turn_telemetry.audience_id AND o.outcome_code='DELIVERED_OK' AND json_valid(o.notes_json) " +
+    "AND json_extract(o.notes_json,'$.source')='companion_bridge_v1' AND julianday(o.occurred_at)>=julianday(turn_telemetry.created_at) " +
+      "AND json_extract(o.notes_json,'$.generationTraceId')=turn_telemetry.trace_id AND json_extract(o.notes_json,'$.interrupted')=0 " +
+    "AND json_extract(o.notes_json,'$.deliveredCount')>0 AND json_extract(o.notes_json,'$.deliveredCount')=json_extract(o.notes_json,'$.totalCount'))) " +
+    "ORDER BY julianday(created_at) DESC, rowid DESC LIMIT 20"
   ).all(role, audience)) {
     try {
       const v = JSON.parse(String(row.sidecar_trace_json));
-      if (v && !v.error && !v.funnelStage) samples.push(v);
+    if (v && !v.error && !v.funnelStage && v.trajectory?.groupOnly !== true) samples.push(v);
     } catch { /* Ignore legacy malformed telemetry. */ }
   }
   const scp = samples.flatMap(v => v.scp && Number.isFinite(v.scp.symbolicCompetitionIndex) ? [v.scp] : []);

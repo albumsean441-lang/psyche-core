@@ -44,6 +44,7 @@ import type {
   RsiStepResponse,
   RsiTransitionRecord,
   SandboxVerificationReport,
+  ShadowReplayPair,
   ShadowReplayReport,
   SkillSandboxExecutePayload,
   SkillSandboxExecuteResponse,
@@ -712,225 +713,124 @@ function fallbackSynthesizeCandidates(params: {
   return out;
 }
 
+// Static checks can veto unsafe patches. They cannot show that a patch works.
+// Only a matched, independently measured pair can contribute a reward delta.
+const MIN_REPLAY_PAIRS = 3;
+const measuredMetrics = ['scpVarResidual', 'userContinuationDepth', 'userReplyEntropy',
+  'livingMemoryRecallPrecision', 'kvCacheHitRate', 'styleLiveliness', 'technicalHygieneRate',
+  'p6SilenceRate'] as const;
+
+function measuredFor(s: ObjectiveSignalSnapshot, niche: string): boolean {
+  return !!s && typeof s.fieldType === 'string' && typeof s.scenarioKey === 'string' &&
+    buildNicheKey(s.fieldType, s.scenarioKey) === niche &&
+    Number.isSafeInteger(s.windowTurnCount) && s.windowTurnCount > 0 &&
+    typeof s.l0PrefixStable === 'boolean' && typeof s.t2Triggered === 'boolean' &&
+    measuredMetrics.every(k => Number.isFinite(s[k]) && s[k] >= 0 && s[k] <= 1);
+}
+
+function samePatch(c: RsiCandidatePatch, patch: ShadowReplayPair['patch']): boolean {
+  const fields = ['candidateId','cycleId','roleId','audienceId','patchKind','targetLayer','patchContent'] as const;
+  if (!fields.every(k => typeof c[k] === 'string' && c[k].length > 0 && patch[k] === c[k])) return false;
+  const a = c.memoryParamsDelta, b = patch.memoryParamsDelta;
+  if (a === null || b === null) return a === b;
+  return !!a && !!b && Object.keys(a).length === Object.keys(b).length &&
+    Object.entries(a).every(([k,v]) => Number.isFinite(v) && b[k as keyof LivingMemoryTuningParams] === v);
+}
+
+function eligibleCanary(c: RsiCandidatePatch) {
+  return (c.status === 'SHADOW_PASSED' || c.status === 'CANARY_ACTIVE') &&
+    c.shadowReport?.evidence === 'paired' && c.shadowReport.passed &&
+    (c.shadowReport.pairedCount ?? 0) >= MIN_REPLAY_PAIRS;
+}
+
 function fallbackShadowReplay(
   candidate: RsiCandidatePatch,
   failures: readonly Readonly<Record<string, unknown>>[],
-  baselineSignals: ObjectiveSignalSnapshot,
+  pairs: readonly ShadowReplayPair[],
   blacklist: readonly RsiBlacklistRecord[],
   maxCueChars: number,
 ): ShadowReplayReport {
+  const blocked = (reason: string, flags: Partial<ShadowReplayReport> = {}): ShadowReplayReport => ({
+    passed: false, evidence: 'blocked', pairedCount: 0, shadowScore: 0, predictedRewardDelta: 0,
+    cacheIntegrityOk: true, l0ImmutableOk: true, technicalHygieneOk: true,
+    replayedTrajectories: failures.length, rejectReason: reason, metricDeltas: {}, ...flags,
+  });
   const patchText = candidate.patchContent.trim();
-  for (const b of blacklist) {
-    if (b.directionHash === candidate.directionHash && b.nicheKey === candidate.nicheKey) {
-      return {
-        passed: false,
-        shadowScore: 0,
-        predictedRewardDelta: -0.2,
-        cacheIntegrityOk: true,
-        l0ImmutableOk: true,
-        technicalHygieneOk: true,
-        replayedTrajectories: failures.length,
-        rejectReason: 'blacklisted_direction',
-        metricDeltas: {},
-      };
-    }
+  if (blacklist.some(b => b.directionHash === candidate.directionHash && b.nicheKey === candidate.nicheKey)) {
+    return blocked('blacklisted_direction');
   }
   if (L0_MUTATION_RE.test(patchText) || (candidate.targetLayer as string) === 'L0') {
-    return {
-      passed: false,
-      shadowScore: 0,
-      predictedRewardDelta: -0.5,
-      cacheIntegrityOk: false,
-      l0ImmutableOk: false,
-      technicalHygieneOk: true,
-      replayedTrajectories: failures.length,
-      rejectReason: 'l0_immutability_violation',
-      metricDeltas: { kvCacheHit: -0.5 },
-    };
+    return blocked('l0_immutability_violation', { cacheIntegrityOk: false, l0ImmutableOk: false });
   }
   if (!patchText || WIRE_TAG_RE.test(patchText)) {
-    return {
-      passed: false,
-      shadowScore: 0,
-      predictedRewardDelta: -0.4,
-      cacheIntegrityOk: true,
-      l0ImmutableOk: true,
-      technicalHygieneOk: false,
-      replayedTrajectories: failures.length,
-      rejectReason: 'technical_hygiene_violation',
-      metricDeltas: { hygiene: -0.4 },
-    };
+    return blocked('technical_hygiene_violation', { technicalHygieneOk: false });
   }
   const cap = Math.min(Math.max(120, maxCueChars), 260);
-  if ((candidate.patchKind === 'L1_POLICY' || candidate.patchKind === 'L3_POLICY') && patchText.length > cap) {
-    return {
-      passed: false,
-      shadowScore: 0.05,
-      predictedRewardDelta: -0.25,
-      cacheIntegrityOk: false,
-      l0ImmutableOk: true,
-      technicalHygieneOk: true,
-      replayedTrajectories: failures.length,
-      rejectReason: `cache_budget_bloat:${patchText.length}>${cap}`,
-      metricDeltas: { kvCacheHit: -0.2 },
-    };
+  const length = Array.from(patchText).length;
+  if (candidate.patchKind !== 'MEMORY_PARAMS' && length > cap) {
+    return blocked(`cache_budget_bloat:${length}>${cap}`, { cacheIntegrityOk: false });
   }
-
-  // 4.5 Golden-Slice empirical regression veto checks (real multi-turn val_replay_20 slices)
-  const goldenSlices = failures.filter((t) => Boolean(t.isGoldenSlice));
-  const goldenCats = new Set(goldenSlices.map((t) => String(t.category ?? '')));
-  if (goldenSlices.length > 0) {
-    if (goldenCats.has('friction_or_stiff_reply') && GOLDEN_FRICTION_STIFF_RE.test(patchText)) {
-      return {
-        passed: false,
-        shadowScore: 0.05,
-        predictedRewardDelta: -0.3,
-        cacheIntegrityOk: true,
-        l0ImmutableOk: true,
-        technicalHygieneOk: true,
-        replayedTrajectories: failures.length,
-        rejectReason: 'golden_slice_friction_regression',
-        metricDeltas: { varFit: -0.25, liveliness: -0.25, goldenSlicesReplayed: goldenSlices.length },
-      };
-    }
-    if (goldenCats.has('p6_structural_silence_transition') && GOLDEN_P6_SPAM_RE.test(patchText)) {
-      return {
-        passed: false,
-        shadowScore: 0.05,
-        predictedRewardDelta: -0.3,
-        cacheIntegrityOk: true,
-        l0ImmutableOk: true,
-        technicalHygieneOk: true,
-        replayedTrajectories: failures.length,
-        rejectReason: 'golden_slice_p6_silence_violation',
-        metricDeltas: { continuation: -0.25, goldenSlicesReplayed: goldenSlices.length },
-      };
-    }
-    if (goldenCats.has('high_density_concept_emergence') && GOLDEN_DEPTH_CRUSH_RE.test(patchText)) {
-      return {
-        passed: false,
-        shadowScore: 0.05,
-        predictedRewardDelta: -0.28,
-        cacheIntegrityOk: true,
-        l0ImmutableOk: true,
-        technicalHygieneOk: true,
-        replayedTrajectories: failures.length,
-        rejectReason: 'golden_slice_concept_suppression',
-        metricDeltas: { entropy: -0.25, goldenSlicesReplayed: goldenSlices.length },
-      };
-    }
-    if (candidate.patchKind === 'MEMORY_PARAMS' && goldenCats.has('context_or_memory_miss')) {
-      const mdCheck = candidate.memoryParamsDelta ?? {};
-      if (
-        (mdCheck.fadeMemAgeThreshold !== undefined && mdCheck.fadeMemAgeThreshold > 0.32) ||
-        (mdCheck.mmrLambda !== undefined && mdCheck.mmrLambda > 0.92)
-      ) {
-        return {
-          passed: false,
-          shadowScore: 0.05,
-          predictedRewardDelta: -0.24,
-          cacheIntegrityOk: true,
-          l0ImmutableOk: true,
-          technicalHygieneOk: true,
-          replayedTrajectories: failures.length,
-          rejectReason: 'golden_slice_memory_miss_regression',
-          metricDeltas: { recallPrecision: -0.22, goldenSlicesReplayed: goldenSlices.length },
-        };
-      }
-    }
+  const goldenCats = new Set(failures.filter(t => t.isGoldenSlice).map(t => t.category));
+  if (goldenCats.has('friction_or_stiff_reply') && GOLDEN_FRICTION_STIFF_RE.test(patchText)) {
+    return blocked('golden_slice_friction_regression');
   }
-
-  const nTraj = Math.max(1, failures.length);
-  const deltas: Record<string, number> = {
-    varFit: 0,
-    continuation: 0,
-    entropy: 0,
-    recallPrecision: 0,
-    kvCacheHit: 0,
-    liveliness: 0,
-  };
-
+  if (goldenCats.has('p6_structural_silence_transition') && GOLDEN_P6_SPAM_RE.test(patchText)) {
+    return blocked('golden_slice_p6_silence_violation');
+  }
+  if (goldenCats.has('high_density_concept_emergence') && GOLDEN_DEPTH_CRUSH_RE.test(patchText)) {
+    return blocked('golden_slice_concept_suppression');
+  }
   if (candidate.patchKind === 'MEMORY_PARAMS') {
     const md = candidate.memoryParamsDelta ?? {};
+    if (!Object.keys(md).length || !Object.values(md).every(Number.isFinite)) return blocked('invalid_memory_params');
+    if (goldenCats.has('context_or_memory_miss') && ((md.fadeMemAgeThreshold ?? 0) > 0.32 || (md.mmrLambda ?? 0) > 0.92)) {
+      return blocked('golden_slice_memory_miss_regression');
+    }
     if (md.mmrLambda !== undefined && (md.mmrLambda < 0.25 || md.mmrLambda > 0.95)) {
-      return {
-        passed: false,
-        shadowScore: 0,
-        predictedRewardDelta: -0.2,
-        cacheIntegrityOk: true,
-        l0ImmutableOk: true,
-        technicalHygieneOk: true,
-        replayedTrajectories: failures.length,
-        rejectReason: 'memory_param_out_of_bounds:mmrLambda',
-        metricDeltas: {},
-      };
+      return blocked('memory_param_out_of_bounds:mmrLambda');
     }
     if (md.idleFoldMinutes !== undefined && md.idleFoldMinutes < 3) {
-      return {
-        passed: false,
-        shadowScore: 0,
-        predictedRewardDelta: -0.25,
-        cacheIntegrityOk: false,
-        l0ImmutableOk: true,
-        technicalHygieneOk: true,
-        replayedTrajectories: failures.length,
-        rejectReason: 'cache_thrashing_fold_interval_too_short',
-        metricDeltas: { kvCacheHit: -0.25 },
-      };
+      return blocked('cache_thrashing_fold_interval_too_short', { cacheIntegrityOk: false });
     }
-    const dupFails = failures.filter((t) => Boolean(t.duplicateRecall) || Number(t.mmrFilteredCount ?? 1) === 0).length;
-    const missFails = failures.filter((t) => Boolean(t.memoryMiss) || Number(t.recallPrecision ?? 1) < 0.6).length;
-    if (md.mmrLambda !== undefined) {
-      deltas.recallPrecision += 0.1 + 0.04 * (dupFails / nTraj);
-      deltas.entropy += 0.03;
-    }
-    if (md.docWeightBias !== undefined) {
-      deltas.recallPrecision += 0.09 + 0.04 * (missFails / nTraj);
-      deltas.varFit += 0.03;
-    }
-    if (md.fadeMemAgeThreshold !== undefined || md.idleFoldMinutes !== undefined) {
-      deltas.recallPrecision += 0.08;
-      deltas.kvCacheHit += 0.06;
-    }
-  } else {
-    const highRes = failures.filter((t) => Number(t.scpVarResidual ?? 0) >= 0.25).length;
-    const lowEnt = failures.filter((t) => Number(t.userReplyEntropy ?? 1) < 0.45).length;
-    const lowLive = failures.filter((t) => Number(t.styleLiveliness ?? 1) < 0.65).length;
-    if (candidate.operatorId === 'textgrad_contrastive') {
-      deltas.varFit += 0.07 + 0.04 * (highRes / nTraj);
-      deltas.continuation += 0.05;
-    } else if (candidate.operatorId === 'textgrad_boundary_refine') {
-      deltas.varFit += 0.07 + 0.03 * (highRes / nTraj);
-      deltas.continuation += 0.03;
-      deltas.liveliness += 0.05 + 0.03 * (lowLive / nTraj);
-    } else {
-      deltas.entropy += 0.08 + 0.04 * (lowEnt / nTraj);
-      deltas.continuation += 0.05;
-      deltas.liveliness += 0.07 + 0.03 * (lowLive / nTraj);
-    }
-    deltas.kvCacheHit = patchText.length > 120 ? -0.005 : 0;
   }
 
-  const worst = Math.min(...Object.values(deltas));
-  const predGain =
-    0.26 * deltas.varFit +
-    0.22 * deltas.continuation +
-    0.14 * deltas.entropy +
-    0.2 * deltas.recallPrecision +
-    0.1 * deltas.kvCacheHit +
-    0.08 * deltas.liveliness;
-  const passed = worst >= -0.04 && predGain >= 0.02;
-  const baseScalar = computeObjectiveScalarReward(baselineSignals);
+  const seen = new Set<string>();
+  const deltas: Record<string,number> = {};
+  let gain = 0, score = 0, wins = 0, veto = false;
+  let cacheIntegrityOk = true, l0ImmutableOk = true, technicalHygieneOk = true;
+  for (const pair of pairs) {
+    if (pair?.patch?.candidateId !== candidate.candidateId) continue;
+    const { caseId, baseline: a, counterfactual: b } = pair;
+    if (!samePatch(candidate,pair.patch) || typeof caseId !== 'string' || !caseId.trim() || seen.has(caseId.trim()) ||
+        !measuredFor(a,candidate.nicheKey) || !measuredFor(b,candidate.nicheKey) ||
+        a.windowTurnCount !== b.windowTurnCount || a.scenarioKey !== b.scenarioKey) {
+      return blocked('invalid_paired_evidence', { evidence: 'unverified' });
+    }
+    seen.add(caseId.trim());
+    const av = computeObjectiveVector(a), bv = computeObjectiveVector(b);
+    for (const key of Object.keys(av)) deltas[key] = (deltas[key] ?? 0) + bv[key] - av[key];
+    const reward = computeObjectiveScalarReward(b);
+    const diff = reward - computeObjectiveScalarReward(a);
+    gain += diff;
+    score += reward;
+    if (diff > 0) wins++;
+    cacheIntegrityOk &&= b.kvCacheHitRate >= a.kvCacheHitRate - 0.04;
+    l0ImmutableOk &&= b.l0PrefixStable;
+    technicalHygieneOk &&= b.technicalHygieneRate >= a.technicalHygieneRate;
+    veto ||= b.t2Triggered || b.p6SilenceRate > a.p6SilenceRate;
+  }
+  const n = seen.size;
+  if (n < MIN_REPLAY_PAIRS) {
+    return blocked('insufficient_paired_evidence', { evidence: 'unverified', pairedCount: n });
+  }
+  for (const key of Object.keys(deltas)) deltas[key] = roundN(deltas[key] / n);
+  const mean = roundN(gain / n);
+  const passed = !veto && cacheIntegrityOk && l0ImmutableOk && technicalHygieneOk &&
+    Math.min(...Object.values(deltas)) >= -0.04 && mean >= 0.02 && wins * 2 > n;
   return {
-    passed,
-    shadowScore: roundN(clip01(baseScalar + predGain)),
-    predictedRewardDelta: roundN(predGain),
-    cacheIntegrityOk: true,
-    l0ImmutableOk: true,
-    technicalHygieneOk: true,
-    replayedTrajectories: failures.length,
-    rejectReason: passed ? null : 'insufficient_counterfactual_gain',
-    metricDeltas: Object.fromEntries(Object.entries(deltas).map(([k, v]) => [k, roundN(v)])),
+    passed, evidence: 'paired', pairedCount: n, shadowScore: roundN(score / n), predictedRewardDelta: mean,
+    cacheIntegrityOk, l0ImmutableOk, technicalHygieneOk, replayedTrajectories: failures.length,
+    rejectReason: passed ? null : 'insufficient_counterfactual_gain', metricDeltas: deltas,
   };
 }
 
@@ -947,7 +847,7 @@ export function selectCanaryArmThompson(
   };
   const byId = new Map<string, RsiCandidatePatch>();
   for (const c of candidates) {
-    if (c.status !== 'SHADOW_PASSED' && c.status !== 'CANARY_ACTIVE') continue;
+    if (c.nicheKey !== nicheKey || !eligibleCanary(c)) continue;
     byId.set(c.candidateId, c);
     sampled[c.candidateId] = roundN(sampleBeta(c.thompsonAlpha, c.thompsonBeta, rng));
   }
@@ -1196,15 +1096,17 @@ function fallbackStepRsi(payload: RsiStepPayload, seed: string): RsiStepResponse
       const report = fallbackShadowReplay(
         c,
         payload.recentFailureTrajectories,
-        baselineSignals,
+        payload.pairedReplays ?? [],
         payload.blacklist,
         payload.maxCueChars,
       );
       shadowResults.push({ candidateId: c.candidateId, report });
-      if (report.passed) passed.push({ ...c, status: 'SHADOW_PASSED' });
+      if (report.passed) passed.push({ ...c, status: 'SHADOW_PASSED', shadowPassed: true, shadowReport: report });
     }
     if (passed.length === 0) {
-      return { ...base, shadowResults, nextState: 'OBSERVE', transitionReason: 'all_candidates_rejected_in_shadow_replay' };
+      const pending = shadowResults.some(r => r.report.evidence === 'unverified');
+      return { ...base, shadowResults, nextState: 'OBSERVE',
+        transitionReason: pending ? 'awaiting_paired_evidence' : 'all_candidates_rejected_in_shadow_replay' };
     }
     return {
       ...base,
@@ -1216,9 +1118,7 @@ function fallbackStepRsi(payload: RsiStepPayload, seed: string): RsiStepResponse
   }
 
   if (curState === 'CANARY') {
-    const eligible = payload.activeCandidates.filter(
-      (c) => c.status === 'SHADOW_PASSED' || c.status === 'CANARY_ACTIVE',
-    );
+    const eligible = payload.activeCandidates.filter(eligibleCanary);
     if (eligible.length === 0) {
       return { ...base, nextState: 'OBSERVE', transitionReason: 'no_active_canary_candidates' };
     }
@@ -1236,9 +1136,7 @@ function fallbackStepRsi(payload: RsiStepPayload, seed: string): RsiStepResponse
   }
 
   if (curState === 'EVAL_DECIDE') {
-    const eligible = payload.activeCandidates.filter(
-      (c) => c.status === 'SHADOW_PASSED' || c.status === 'CANARY_ACTIVE',
-    );
+    const eligible = payload.activeCandidates.filter(eligibleCanary);
     if (eligible.length === 0) {
       return { ...base, nextState: 'OBSERVE', transitionReason: 'no_candidate_to_evaluate' };
     }
@@ -1450,9 +1348,9 @@ function fallbackDistillExtract(payload: DistillExtractPayload): DistillExtractR
       for (const m of text.matchAll(/(?:最讨厌|反感|别用|不要用|严禁|受不了|绝不|hate|dislike|never use|avoid)\s*([^，。！？\n]{2,36})/gi)) {
         newRedlines.push(m[1].trim().slice(0, 60));
       }
-      const fm = text.match(/(敷衍|客服腔|太啰嗦|跳步|胡编|答非所问|打官腔|机械|听不懂重点|robotic|evasive|hallucinat)/i);
+      // SCP residuals describe prediction quality, not a speaker's verdict.
+      const fm = text.match(/(?:^|[。！!，,；;\n]\s*)(?:(?:你(?:的)?(?:刚才|又|这次|这样|现在)?|这(?:个回答|语气|回复)|(?:你的?|这个)?(?:回答|回复|说话)(?:得)?|我(?:最)?(?:讨厌|反感|受不了)|请?(?:别|不要|不许)(?:再|用)?)(?:也|真的|太|很|有点|这么|总是|实在|像|在){0,3}|(?:your (?:answer|reply) (?:was|is|sounds)|you(?:'re| are| sound)|stop) (?:too |so )?)?(敷衍|客服腔|太啰嗦|跳步|胡编|答非所问|打官腔|机械|听不懂重点|robotic|evasive|hallucinat(?:ing|ed|ion))(?:我|了|啦|啊|吧|呢|呀|哦|一点|的回答|的回复|得很){0,3}(?=$|[，。！!,.；;\n])/i);
       if (fm) newFrictions.push(`trigger:${fm[1]}`);
-      else if (payload.scpPredictionError >= 0.35) newFrictions.push(`high_pred_error_context:${text.slice(0, 36)}`);
     }
 
     const merged = {
@@ -1460,7 +1358,7 @@ function fallbackDistillExtract(payload: DistillExtractPayload): DistillExtractR
       reasoningHabits: mergeUniqueStr(prevDoc.reasoningHabits, newHabits, 12),
       implicitPriors: mergeUniqueStr(prevDoc.implicitPriors, newPriors, 12),
       aestheticRedlines: mergeUniqueStr(prevDoc.aestheticRedlines, newRedlines, 12),
-      frictionTriggers: mergeUniqueStr(prevDoc.frictionTriggers, newFrictions, 12),
+      frictionTriggers: mergeUniqueStr(prevDoc.frictionTriggers.filter(t => !t.startsWith('high_pred_error_context:')), newFrictions, 12),
     };
     const changed = JSON.stringify(merged) !== JSON.stringify(prevDoc);
     const prevEma = payload.existingUserModel?.predictionErrorEma ?? payload.scpPredictionError;
@@ -1672,6 +1570,7 @@ export class LivingCognitiveEngine {
     readonly audienceId: string;
     readonly currentSignals: ObjectiveSignalSnapshot;
     readonly recentFailureTrajectories?: readonly Readonly<Record<string, unknown>>[];
+    readonly pairedReplays?: readonly ShadowReplayPair[];
     readonly goldenSlicesPath?: string | null;
     readonly useGoldenSlicesInShadowReplay?: boolean;
     readonly canaryObservations?: readonly {
@@ -1734,8 +1633,10 @@ export class LivingCognitiveEngine {
       stateMachine: sm,
       currentSignals: params.currentSignals,
       recentFailureTrajectories: effectiveFailures,
+      pairedReplays: sm.state === 'SHADOW_REPLAY' ? params.pairedReplays : undefined,
       activeElite,
-      activeCandidates,
+      activeCandidates: sm.state === 'CANARY' || sm.state === 'EVAL_DECIDE'
+        ? activeCandidates.filter(eligibleCanary) : activeCandidates,
       canaryObservations: combinedObs,
       blacklist,
       metaOperators,
@@ -1768,6 +1669,22 @@ export class LivingCognitiveEngine {
     } else {
       stepOutput = fallbackStepRsi(payload, seed);
       fallbackUsed = true;
+    }
+
+    // A legacy sidecar may still grant operator bonuses to an unevaluated patch.
+    // Recheck claimed promotions against the host's evidence before persisting.
+    if (sm.state === 'SHADOW_REPLAY' && !fallbackUsed) {
+      const passed = stepOutput.shadowResults.filter(r => r.report.passed);
+      if (stepOutput.shadowResults.some(r => !r.report.evidence) ||
+          (stepOutput.nextState === 'CANARY') !== (passed.length > 0) ||
+          passed.some(r => {
+            const c = activeCandidates.find(x => x.candidateId === r.candidateId);
+            return !c || r.report.evidence !== 'paired' || !fallbackShadowReplay(c, effectiveFailures,
+              payload.pairedReplays ?? [], blacklist, payload.maxCueChars).passed;
+          })) {
+        stepOutput = fallbackStepRsi(payload, seed);
+        fallbackUsed = true;
+      }
     }
 
     // Commit ALL Write Intents atomically inside a single TS SQLite transaction
@@ -1803,10 +1720,11 @@ export class LivingCognitiveEngine {
           if (!existing) continue;
           this.storage.cognitive.upsertCandidate({
             ...existing,
-            shadowPassed: sr.report.passed,
-            shadowScore: sr.report.shadowScore,
+            shadowPassed: sr.report.evidence === 'unverified' ? null : sr.report.passed,
+            shadowScore: sr.report.evidence === 'paired' ? sr.report.shadowScore : null,
             shadowReport: sr.report,
-            status: sr.report.passed ? 'SHADOW_PASSED' : 'SHADOW_REJECTED',
+            status: sr.report.evidence === 'unverified' ? 'SYNTHESIZED' :
+              sr.report.passed ? 'SHADOW_PASSED' : 'SHADOW_REJECTED',
             updatedAt: nowIso,
           });
         }
@@ -1817,7 +1735,7 @@ export class LivingCognitiveEngine {
         const chosen = activeCandidates.find(
           (c) => c.candidateId === stepOutput.canarySelection?.candidate?.candidateId,
         );
-        if (chosen && chosen.status === 'SHADOW_PASSED') {
+        if (chosen && chosen.status === 'SHADOW_PASSED' && eligibleCanary(chosen)) {
           this.storage.cognitive.upsertCandidate({
             ...chosen,
             status: 'CANARY_ACTIVE',
@@ -1841,9 +1759,7 @@ export class LivingCognitiveEngine {
         for (const o of combinedObs) {
           obsCountByCand.set(o.candidateId, (obsCountByCand.get(o.candidateId) ?? 0) + 1);
         }
-        const eligible = activeCandidates.filter(
-          (c) => c.status === 'SHADOW_PASSED' || c.status === 'CANARY_ACTIVE',
-        );
+        const eligible = activeCandidates.filter(eligibleCanary);
         const evaluated =
           eligible.find((c) => stepOutput.transitionReason.includes(c.candidateId)) ??
           (stepOutput.newBlacklistIntent
@@ -1920,7 +1836,8 @@ export class LivingCognitiveEngine {
             stepOutput.rollbackTargetHash ?? sm.signedBaselineHash,
             nowIso,
           );
-          if (stepOutput.newBlacklistIntent) {
+          if (rolledBackTo?.memoryParams) nextMemParams = rolledBackTo.memoryParams;
+            if (stepOutput.newBlacklistIntent) {
             this.storage.cognitive.addBlacklistEntry(stepOutput.newBlacklistIntent);
           }
           nextRollbacks += 1;
@@ -2032,7 +1949,7 @@ export class LivingCognitiveEngine {
           cycleId: sm.activeCycleId,
           statuses: ['SHADOW_PASSED', 'CANARY_ACTIVE'],
         })
-        .filter((c) => c.nicheKey === nicheKey);
+        .filter((c) => c.nicheKey === nicheKey && eligibleCanary(c));
       if (cands.length > 0) {
         const pick = selectCanaryArmThompson(cands, nicheKey, params.seed ?? `${params.roleId}:${Date.now()}`);
         if (!pick.isBaseline && pick.candidate) {
@@ -2106,7 +2023,10 @@ export class LivingCognitiveEngine {
       limit: 50,
     });
     const cand = list.find((c) => c.candidateId === params.candidateId);
-    if (!cand) return null;
+    const sm = this.storage.cognitive.listStateMachines(params.roleId).find(row=>row.audienceId===params.audienceId);
+    if (!cand || sm?.state !== 'CANARY' || sm.activeCycleId !== cand.cycleId ||
+        !eligibleCanary(cand) || !Number.isFinite(reward) ||
+        buildNicheKey(params.signals.fieldType,params.signals.scenarioKey) !== cand.nicheKey) return null;
 
     const updated = this.storage.cognitive.upsertCandidate({
       ...cand,
@@ -2186,12 +2106,14 @@ export class LivingCognitiveEngine {
     readonly scpPredictionError?: number;
     readonly sourceHandles?: readonly string[];
     readonly autoVerifySkills?: boolean;
+    readonly previewModel?: IdiographicUserModelRecord | null;
     readonly previewOnly?: boolean;
     readonly bubbleCoalesceWindowSec?: number;
     readonly nowIso?: string;
     readonly traceId?: string;
   }): Promise<{
     readonly userModel: IdiographicUserModelRecord | null;
+    readonly intents?: DistillExtractResponse;
     readonly preview?: { readonly models: number; readonly crystals: number; readonly skills: number };
     readonly crystals: readonly ConceptCrystalRecord[];
     readonly skills: readonly ExecutableSkillRecord[];
@@ -2203,8 +2125,10 @@ export class LivingCognitiveEngine {
       params.turns,
       params.bubbleCoalesceWindowSec ?? DEFAULT_MULTI_BUBBLE_WINDOW_SEC,
     );
-    const existingUserModel = params.previewOnly ? null :
-      this.storage.cognitive.getUserModel(params.roleId, params.audienceId, params.personId);
+    const storedModel = this.storage.cognitive.getUserModel(params.roleId, params.audienceId, params.personId);
+    const prev = params.previewModel;
+    const existingUserModel = params.previewOnly && prev && prev.roleId === params.roleId &&
+      prev.audienceId === params.audienceId && prev.personId === params.personId ? prev : storedModel;
     const existingCrystals = params.previewOnly ? [] : this.storage.cognitive.listConceptCrystals({
       roleId: params.roleId,
       audienceId: params.audienceId,
@@ -2259,6 +2183,7 @@ export class LivingCognitiveEngine {
     // mutates the current model (including an existing verified one).
     if (params.previewOnly) {
       return {
+        intents: extractRes,
         userModel: null, crystals: [], skills: [], fallbackUsed, auditNotes: [],
         preview: {
           models: Number(extractRes.userModelIntent?.changed === true),

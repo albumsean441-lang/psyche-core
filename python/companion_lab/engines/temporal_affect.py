@@ -73,6 +73,15 @@ def update_aion_horizon(
 
 def evaluate_temporal_affect(payload: dict[str, Any]) -> dict[str, Any]:
     """Evaluate Temporal Affect under Chronos/Aion gating and discriminant validity."""
+    if "offlineSeries" in payload:
+        series = payload["offlineSeries"][-128:]
+        drafts = (payload.get("offlineDrafts") or [])[:6]
+        valid = [row for row in series if isinstance(row, list) and len(row) == 3 and all(
+            isinstance(x, (float, int)) and math.isfinite(x) for x in row)]
+        return {"samples": len(valid), "offlineOnly": True,
+                "rqa": compute_rqa(valid) if len(valid) >= 8 else None,
+                "rwd": score_rwd_candidates(drafts[:1], drafts[-1]["vector"],
+                    [d["vector"] for d in drafts[1:-1]]) if len(drafts) >= 3 else []}
     mode = str(payload.get("mode", "chronos_aion_gated"))
     field_type = str(payload.get("fieldType", "session_isolated"))
     priors = resolve_temporal_affect_priors(field_type)

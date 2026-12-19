@@ -87,10 +87,9 @@ export class GroupTrials {
     const recent = this.storage.connection.prepare(
       `SELECT notes_json FROM channel_observations
        WHERE role_id=? AND audience_id=? AND outcome_code='VOLUNTARY_SILENCE_GROUP_SKIP'
-       AND (? IS NULL OR session_id=?) ORDER BY occurred_at DESC LIMIT 100`,
+       AND (? IS NULL OR session_id=?) ORDER BY julianday(occurred_at) DESC LIMIT 100`,
     ).all(ctx.roleId, ctx.audienceId, layer === 'session' ? ctx.sessionId : null, ctx.sessionId);
     const skips = { daily: 0, interval: 0, decision: 0, other: 0 };
-    const scores: number[] = [];
     for (const row of recent) {
       let n;
       try { n = JSON.parse(String(row.notes_json)); } catch { continue; }
@@ -99,10 +98,26 @@ export class GroupTrials {
       else if (n.reason === 'group_interject_min_interval') skips.interval++;
       else if (n.stage === 'decision_gate') {
         skips.decision++;
-        if (Number.isFinite(n.score)) scores.push(n.score);
       } else skips.other++;
     }
+    // Accepted scores are saved on generations. Sample the same latest 100 decisions
+    // across both sources, and exclude explicit mentions and unscored fast-gate rules.
+    const decisions = this.storage.connection.prepare(`
+      SELECT score,accepted FROM (
+        SELECT decision_score AS score,1 AS accepted,created_at AS at,session_id FROM turn_telemetry
+        WHERE role_id=? AND audience_id=? AND output_tokens>0 AND decision_score IS NOT NULL
+          AND json_valid(sidecar_trace_json) AND json_extract(sidecar_trace_json,'$.trajectory.scenario')='interjection'
+        UNION ALL
+        SELECT json_extract(notes_json,'$.score'),0,occurred_at,session_id FROM channel_observations
+        WHERE role_id=? AND audience_id=? AND outcome_code='VOLUNTARY_SILENCE_GROUP_SKIP'
+          AND json_valid(notes_json) AND json_extract(notes_json,'$.stage')='decision_gate'
+          AND json_extract(notes_json,'$.source')='companion_bridge_v1'
+      ) WHERE (? IS NULL OR session_id=?) AND score BETWEEN 0 AND 1
+        ORDER BY julianday(at) DESC LIMIT 100`).all(ctx.roleId,ctx.audienceId,ctx.roleId,ctx.audienceId,
+          layer === 'session' ? ctx.sessionId : null,ctx.sessionId);
     const view = {
+      scoredAccepted:decisions.filter(x=>x.accepted).length,
+      scoredSkipped:decisions.filter(x=>!x.accepted).length,
       revision, layer, until: active?.until ?? null, effective: state.rule, source: state.source,
       used: state.used, skips, suggested: state.suggested, adjustment: state.adjustment,
       autoAvailable: ctx.evolution === 'auto', adaptive: active?.adaptive === true,
@@ -123,8 +138,10 @@ export class GroupTrials {
     ])).digest('hex');
     if (request.action === 'preview') {
       return { ...view, token, proposed: rule, hours,
-        crossed: scores.filter(s => s < state.rule.threshold && s >= rule.threshold).length,
-        scored: scores.length, remaining: Math.max(0, rule.daily - state.used) };
+        crossed: decisions.filter(x=> x.accepted
+          ? Number(x.score) >= state.rule.threshold && Number(x.score) < rule.threshold
+          : Number(x.score) < state.rule.threshold && Number(x.score) >= rule.threshold).length,
+        scored: decisions.length, remaining: Math.max(0, rule.daily - state.used) };
     }
     if (request.token !== token) throw new Error('配置已变化，请重新预览');
     const trial: Trial = { rule, until: ctx.now + hours * 3600000, adaptive, baseline: state.feedback };

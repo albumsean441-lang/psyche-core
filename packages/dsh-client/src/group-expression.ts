@@ -59,7 +59,8 @@ export function ExpressionPanel({ zh, disabled }: { zh: boolean; disabled: boole
       !row.live && note(zh ? '当前绑定未同步或处于试运行，暂不学习或试用。' : 'Learning paused while offline or in dry run.'),
       note(zh ? '30 天内至少 3 人、5 次示范、4 种说法，跨度至少 10 分钟。每 12 次合适的回复机会最多试一次，每群间隔至少 6 小时。' :
         'Requires 3 people, 5 examples and 4 variants spanning 10 minutes in 30 days. At most one trial per 12 eligible turns and 6 hours.'),
-      row.enabled && !row.features.length && note(zh ? '等待本群的新示范。' : 'Waiting for examples.'),
+      row.needsReconfirm && note(zh ? '群会话或机器人已更换。请核对后重新开启，旧会话示范不会继承。' : 'Binding changed. Confirm the new session to restart learning.'),
+    row.enabled && !row.features.length && note(zh ? '等待本群的新示范。' : 'Waiting for examples.'),
       row.features.map(f => h('div', { key: f.id, style: { borderTop: '1px solid #8884', paddingBlock: '8px' } },
         line(h('strong', null, f.state === 'stopped' ? (zh ? '已停用' : 'Stopped') :
           f.state === 'ready' ? (zh ? '达到试用门槛' : 'Eligible') : (zh ? '观察中' : 'Observing')),

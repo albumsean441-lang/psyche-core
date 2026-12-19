@@ -59,7 +59,7 @@ export function buildL1StateShiftMessage(
 }
 
 export class SparseCueEmitter {
-  private readonly maxCueChars: number;
+  private maxCueChars: number;
   private readonly surfaceHandles = new Set<string>();
 
   constructor(maxCueChars = 400, initialHandles: readonly string[] = []) {
@@ -69,6 +69,10 @@ export class SparseCueEmitter {
 
   get knownSurfaceHandles(): string[] {
     return [...this.surfaceHandles];
+  }
+
+  updateLimit(chars: number) {
+    this.maxCueChars = Math.max(120, chars);
   }
 
   clearSurfaceHandles(): void {
@@ -125,7 +129,9 @@ export class SparseCueEmitter {
       body = body.slice(0, this.maxCueChars - 1) + '…';
     }
     const renderedText = `<cue turn="${params.turnNo}" ttl="1">\n${body}\n</cue>`;
-    const emittedHandles = newCards.map((c) => c.handle);
+    // Charge only complete cards. The last line may be clipped by the cue budget.
+    const visible = recallLines.filter(line => body.split('\n').includes(line));
+    const emittedHandles = newCards.filter((_, i) => visible.includes(recallLines[i])).map(c => c.handle);
     for (const h of emittedHandles) {
       this.surfaceHandles.add(h);
     }
@@ -135,8 +141,8 @@ export class SparseCueEmitter {
       emitted: true,
       skipReason: null,
       recallHandles: emittedHandles,
-      recallLines,
-      steeringLines,
+      recallLines: visible,
+      steeringLines: steeringLines.filter(line => body.includes('- ' + line)),
       renderedText,
       byteLength: Buffer.byteLength(renderedText, 'utf8'),
     };

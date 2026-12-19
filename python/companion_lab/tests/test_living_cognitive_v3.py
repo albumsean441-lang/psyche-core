@@ -213,6 +213,35 @@ class TestLivingCognitiveEngineV3(unittest.TestCase):
         self.assertFalse(rep_blk["passed"])
         self.assertEqual(rep_blk["rejectReason"], "blacklisted_direction")
 
+    def test_shadow_paired_evidence_binding_coverage_and_controls(self) -> None:
+        c = {"candidateId": "candidate", "cycleId": "cycle", "roleId": "role", "audienceId": "a",
+             "nicheKey": "private_dm::deep_research", "operatorId": "memory_param_mmr_tune",
+             "patchKind": "MEMORY_PARAMS", "targetLayer": "MEMORY",
+             "patchContent": "调整召回多样性", "memoryParamsDelta": {"mmrLambda": 0.7}}
+        base = _healthy_signals(livingMemoryRecallPrecision=0.3)
+        after = _healthy_signals(livingMemoryRecallPrecision=0.92)
+        pairs = [{"caseId": x, "patch": c, "baseline": base, "counterfactual": after} for x in ("1","2","3")]
+
+        def evaluate(ps):
+            return shadow_replay_candidate(c, failure_trajectories=[{}, {"memoryMiss": True}],
+                                           baseline_signals=base, blacklist=[], paired_replays=ps)
+
+        for bad in ([], pairs[:2], pairs + pairs[:1],
+                    [dict(x, patch=dict(c, patchContent="占位文字")) for x in pairs],
+                    [dict(x, patch=dict(c, memoryParamsDelta={"mmrLambda": 0.8})) for x in pairs],
+                    [dict(x, patch=dict(c, roleId="someone_else")) for x in pairs],
+                    [dict(x, counterfactual={}) for x in pairs],
+                    [dict(x, counterfactual=dict(after, kvCacheHitRate=None)) for x in pairs]):
+            result = evaluate(bad)
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["evidence"], "unverified")
+            self.assertEqual(result["predictedRewardDelta"], 0)
+        self.assertFalse(evaluate([dict(x, counterfactual=base) for x in pairs])["passed"])
+        self.assertFalse(evaluate([dict(x, counterfactual=dict(after, l0PrefixStable=False)) for x in pairs])["passed"])
+        self.assertFalse(evaluate([dict(x, counterfactual=dict(after, t2Triggered=True)) for x in pairs])["passed"])
+        self.assertTrue(evaluate(pairs)["passed"])
+        self.assertEqual(evaluate(pairs)["pairedCount"], 3)
+
     def test_full_7_state_cycle_to_commit_and_meta_evolve_via_rpc(self) -> None:
         app = SidecarApp()
         base = _healthy_signals(scpVarResidual=0.22, userContinuationDepth=0.55, userReplyEntropy=0.50, styleLiveliness=0.68)
@@ -235,7 +264,7 @@ class TestLivingCognitiveEngineV3(unittest.TestCase):
             "lastDiagnosis": None,
         }
 
-        def call_step(cur_sig, cands=None, obs=None):
+        def call_step(cur_sig, cands=None, obs=None, pairs=None):
             res = app.dispatch({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -249,6 +278,7 @@ class TestLivingCognitiveEngineV3(unittest.TestCase):
                         "currentSignals": cur_sig,
                         "recentFailureTrajectories": [{"scpVarResidual": 0.45, "userReplyEntropy": 0.34}],
                         "activeCandidates": cands or [],
+                        "pairedReplays": pairs or [],
                         "canaryObservations": obs or [],
                         "blacklist": [],
                         "metaOperators": meta_ops,
@@ -281,12 +311,20 @@ class TestLivingCognitiveEngineV3(unittest.TestCase):
         sm["state"] = r3["nextState"]
 
         # 4. SHADOW_REPLAY -> CANARY
-        r4 = call_step(drift, cands=cands)
+        unverified = call_step(drift, cands=cands)
+        self.assertEqual(unverified["nextState"], "OBSERVE")
+        self.assertEqual(unverified["transitionReason"], "awaiting_paired_evidence")
+        self.assertTrue(all(not r["report"]["passed"] for r in unverified["shadowResults"]))
+
+        pairs = [{"caseId": x, "patch": dict(cands[0]), "baseline": drift, "counterfactual": improved}
+                 for x in ("a", "b", "c")]
+        r4 = call_step(drift, cands=cands, pairs=pairs)
         self.assertEqual(r4["nextState"], "CANARY")
         self.assertIsNotNone(r4["canarySelection"])
         for sr in r4["shadowResults"]:
             for c in cands:
                 if c["candidateId"] == sr["candidateId"]:
+                    c["shadowReport"] = sr["report"]
                     c["shadowPassed"] = sr["report"]["passed"]
                     c["status"] = "SHADOW_PASSED" if sr["report"]["passed"] else "SHADOW_REJECTED"
         sm["state"] = r4["nextState"]

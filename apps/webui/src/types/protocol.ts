@@ -627,6 +627,8 @@ export interface EvolutionCycleLogEntry {
     replayedTurns: number;
     candidates: number;
     passed: number;
+    unverified?: number;
+    blocked?: number;
     reused: boolean;
     observedAt: string;
     cause: string | null;
@@ -682,11 +684,11 @@ export interface SnaNode {
   readonly centrality: number;
   readonly turnCount: number;
   readonly mentionCount: number;
-  readonly meanKappaComp: number;
-  readonly maxPK: number;
-  readonly meanHostility: number;
+  readonly meanKappaComp: number | null;
+  readonly maxPK: number | null;
+  readonly meanHostility: number | null;
   readonly audienceGaze: number;
-  readonly fieldAffinity: 'public_group' | 'dual_public_dm';
+  readonly fieldAffinity: 'public_group' | 'dual_public_dm' | 'private_dm';
   readonly community?: number;
   readonly communityLabel?: string;
 }
@@ -695,7 +697,7 @@ export interface SnaEdge {
   readonly source: string;
   readonly target: string;
   readonly weight: number;
-  readonly tension: number;
+  readonly tension: number | null;
   readonly kind: 'mention' | 'reply' | 'gaze' | 'conflict_probe';
   readonly label: string;
 }
@@ -704,11 +706,12 @@ export interface SnaFieldGraph {
   readonly meta: {
     readonly audienceId: string;
     readonly totalInteractions: number;
-    readonly meanSymbolicCompetition: number;
-    readonly peakTensionTurn: number;
-    readonly communityCohesion: number;
+    readonly meanSymbolicCompetition: number | null;
+    readonly peakTensionTurn: number | null;
+    readonly communityCohesion: number | null;
     readonly aiInterjectionRatio: number;
     readonly communityCount?: number;
+    readonly source?: string;
   };
   readonly nodes: readonly SnaNode[];
   readonly edges: readonly SnaEdge[];

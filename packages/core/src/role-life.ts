@@ -175,7 +175,17 @@ export function applyAsymmetricAffectUpdate(
   };
 }
 
-function isInsideQuietHours(hourLocal: number, startHour: number, endHour: number): boolean {
+export function inferDialogueAffect(cur:AffectAxes,userText:string,assistantText:string) {
+  const text = userText+' '+assistantText;
+  return {
+    joy: POSITIVE_CUE_RE.test(text) ? Math.min(10, cur.joy + 1) : cur.joy,
+    anger: ANGER_CUE_RE.test(userText) ? Math.min(10, cur.anger + 2) : cur.anger,
+    sorrow: SORROW_CUE_RE.test(userText) ? Math.min(10, cur.sorrow + 2) : cur.sorrow,
+    fear: FEAR_CUE_RE.test(userText) ? Math.min(10, cur.fear + 2) : cur.fear,
+  };
+}
+
+export function isInsideQuietHours(hourLocal: number, startHour: number, endHour: number): boolean {
   if (startHour === endHour) return false;
   if (startHour < endHour) {
     return hourLocal >= startHour && hourLocal < endHour;
@@ -197,6 +207,7 @@ export class RoleLifeEngine {
     roleId: string,
     nowIso: string,
     defaults?: { readonly baselineJoy?: number; readonly halfLifeMin?: number },
+    persist = true,
   ): RoleLifeStateRow {
     const existing = this.storage.domain.getRoleLifeState(roleId);
     if (existing) {
@@ -228,7 +239,7 @@ export class RoleLifeEngine {
       lastActivityAt: nowIso,
       updatedAt: nowIso,
     };
-    this.storage.domain.upsertRoleLifeState(created);
+    if (persist) this.storage.domain.upsertRoleLifeState(created);
     return created;
   }
 
@@ -304,14 +315,7 @@ export class RoleLifeEngine {
     const maxDelta = params.settings?.affectMaxEscalationDelta ?? 2;
 
     const cur = this.getOrCreateState(params.roleId, params.nowIso, { baselineJoy, halfLifeMin });
-    const text = `${params.userText} ${params.assistantText ?? ''}`;
-
-    const inferredProposal: AffectProposal = params.proposal ?? {
-      joy: POSITIVE_CUE_RE.test(text) ? Math.min(10, cur.joy + 1) : cur.joy,
-      anger: ANGER_CUE_RE.test(params.userText) ? Math.min(10, cur.anger + 2) : cur.anger,
-      sorrow: SORROW_CUE_RE.test(params.userText) ? Math.min(10, cur.sorrow + 2) : cur.sorrow,
-      fear: FEAR_CUE_RE.test(params.userText) ? Math.min(10, cur.fear + 2) : cur.fear,
-    };
+    const inferredProposal: AffectProposal = params.proposal ?? inferDialogueAffect(cur,params.userText,params.assistantText ?? '');
 
     const { next, clampedAxes } = applyAsymmetricAffectUpdate(
       { joy: cur.joy, anger: cur.anger, sorrow: cur.sorrow, fear: cur.fear },
@@ -464,7 +468,7 @@ export class RoleLifeEngine {
     readonly settings: EffectiveCompanionSettings['life'];
     readonly localHour?: number;
   }): GateDecision {
-    if (!params.settings.restGateEnabled) {
+    if (!params.settings.enabled || !params.settings.restGateEnabled) {
       return { allowImmediate: true, deferSeconds: 0, reason: null, bypassReason: 'gate_disabled', delayInstruction: null };
     }
     const clean = params.userText.trim();
@@ -509,7 +513,7 @@ export class RoleLifeEngine {
     readonly nowIso: string;
     readonly settings: EffectiveCompanionSettings['life'];
   }): GateDecision {
-    if (!params.settings.busyGateEnabled) {
+    if (!params.settings.enabled || !params.settings.busyGateEnabled) {
       return { allowImmediate: true, deferSeconds: 0, reason: null, bypassReason: 'gate_disabled', delayInstruction: null };
     }
     const clean = params.userText.trim();

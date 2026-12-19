@@ -183,6 +183,42 @@ class TestLivingMemoryV2Python(unittest.TestCase):
                 got = retrieve_memories({**payload, "localQuery128": bad})
                 self.assertEqual([c["handle"] for c in got["cards"]], ["mem/remote"])
 
+    def test_atom_only_recall_respects_person_expiry_decay_and_room(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "facts.sqlite3"
+            db = _create_v5_test_db(path)
+            for person, room, last in (("a", "one", "2026-12-19"), ("b", "one", "2026-12-13"),
+                                       ("other", "two", "2026-12-19"), ("old", "one", "2026-12-19")):
+                expires = "2026-12-20T02:00:00+08:00" if person == "old" else "2027-01-01"
+                db.execute("""INSERT INTO memories(mem_id,role_id,audience_id,visibility,owner_person_id,
+                              epistemic_kind,first_person_cue,status)
+                              VALUES (?,'role',?,'group_public',?,'reality','a different cue','active')""",
+                           (person,room,person))
+                db.execute("""INSERT INTO memory_atoms(atom_id,parent_mem_id,role_id,audience_id,visibility,
+                              content,decay_type,ttl_days,last_accessed_at,expires_at)
+                              VALUES (?,?,'role',?,'group_public','pineapple','linear',10,?,?)""",
+                           (person,person,room,last,expires))
+                db.execute("INSERT INTO memory_atoms_fts VALUES (?, 'pineapple')", (person,))
+            for i in range(8):
+                db.execute("INSERT INTO memory_atoms_fts VALUES (?, 'other')", (str(i),))
+            db.commit()
+            db.close()
+
+            def query(**opts):
+                return retrieve_memories({"scope":{"roleId":"role","audienceId":"one",
+                    "allowedVisibilities":["group_public"]}, "queryText":"pineapple",
+                    "queryTokens":["pineapple"],"queryFtsMatch":"pineapple","dbPath":str(path),
+                    "tokenizerVersion":EXPECTED_TOKENIZER_VERSION,
+                    "retrievalOptions":{"nowIso":"2026-12-19T20:00:00Z",**opts}})["cards"]
+            # Identical parent cues must deduplicate. Disable MMR separately to compare raw decay.
+            self.assertEqual([c["handle"] for c in query()], ["mem/a"])
+            cards = query(mmrLambda=1.0)
+            self.assertEqual([v["handle"] for v in cards], ["mem/a","mem/b"])
+            self.assertGreater(cards[0]["finalScore"], cards[1]["finalScore"])
+            self.assertEqual(query(targetSpeakerPersonId="b")[0]["handle"], "mem/b")
+            self.assertEqual(query(targetSpeakerPersonId="other"), [])
+            self.assertEqual(query(excludeMemIds=["a","b"]), [])
+
     def test_expired_atom_filtering_and_mmr_diversity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "v2.sqlite3"

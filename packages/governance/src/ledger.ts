@@ -72,7 +72,7 @@ export function computeTokenAccounting(params: {
   readonly usageSource: 'provider_report' | 'estimated';
   readonly enRefFertility?: number;
 }): TokenAccountingRecord {
-  const unicodeChars = params.userText.length;
+  const unicodeChars = Array.from(params.userText).length;
   const utf8Bytes = Buffer.byteLength(params.userText, 'utf8');
   const enRef = params.enRefFertility ?? 0.25;
   const fertilityChar = params.userPromptTokens / Math.max(1, unicodeChars);
@@ -159,7 +159,7 @@ export class GovernanceLedger {
       outcomeCode: params.outcomeCode,
       vetoLayer: params.vetoLayer,
       attackOnsetToCutoffSec: params.attackOnsetToCutoffSec ?? null,
-      occurredAt: params.occurredAt,
+      occurredAt: new Date(params.occurredAt).toISOString(),
       notesJson: JSON.stringify(params.notes ?? {}),
     };
     this.storage.recordChannelObservation(obs);

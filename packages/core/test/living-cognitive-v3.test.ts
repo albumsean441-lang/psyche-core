@@ -22,7 +22,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { ObjectiveSignalSnapshot } from '../../protocol/src/index.ts';
+import type { ObjectiveSignalSnapshot, ShadowReplayPair } from '../../protocol/src/index.ts';
 import { CompanionStorage, SCHEMA_VERSION } from '../../storage/src/index.ts';
 import { executeRecallRead } from '../../memory/src/index.ts';
 import { CompanionApiServer } from '../../api-server/src/index.ts';
@@ -225,6 +225,61 @@ test('SQLite Schema v6 live-migrates legacy v5 database preserving existing reca
   }
 });
 
+test('RSI shadow requires independent measured outcomes for the exact candidate and refuses stale passes', async () => {
+  const baseCfg = defaultCompanionLabConfig(':memory:');
+  const runtime = new CompanionLabRuntime({ ...baseCfg, roleId: 'psyche', sidecar: { ...baseCfg.sidecar, enabled: false } });
+  const scope = { roleId: 'psyche', audienceId: 'aud_dm_alice' };
+  const nowIso = '2026-12-02T10:00:00.000Z';
+  const currentSignals = makeSignals({ scpVarResidual: 0.6 });
+  const tick = { ...scope, nowIso, currentSignals, useGoldenSlicesInShadowReplay: false };
+  const store = runtime.storage.cognitive;
+  try {
+    seedDmAndGroupScopes(runtime, nowIso);
+    await runtime.cognitive.stepRsiStateMachine(tick);
+    await runtime.cognitive.stepRsiStateMachine(tick);
+    const syn = await runtime.cognitive.stepRsiStateMachine(tick);
+    const patch = syn.stepOutput.synthesizedCandidates[0];
+    const pairs = ['a','b','c'].map(caseId => ({
+      caseId, patch, baseline: currentSignals, counterfactual: makeSignals(),
+    }));
+    const trial = async (pairedReplays: ShadowReplayPair[]) => {
+      store.saveStateMachine(syn.stateMachine);
+      store.upsertCandidate(patch);
+      const step = await runtime.cognitive.stepRsiStateMachine({
+        ...tick, recentFailureTrajectories: [{}, { scpVarResidual: 0.98, styleLiveliness: 0.1 }], pairedReplays,
+      });
+      const report = step.stepOutput.shadowResults.find(r => r.candidateId === patch.candidateId)!.report;
+      assert.equal(step.stateMachine.state, report.passed ? 'CANARY' : 'OBSERVE');
+      return report;
+    };
+    for (const invalid of [
+      [], pairs.slice(0,2), [...pairs,pairs[0]],
+      pairs.map(x => ({...x, patch:{...x.patch,patchContent:'无关的占位文字'}})),
+      pairs.map(x => ({...x, patch:{...x.patch,audienceId:'another'}})),
+      pairs.map(x => ({...x, counterfactual:{...x.counterfactual,kvCacheHitRate:Number.NaN}})),
+    ]) {
+      const r = await trial(invalid);
+      assert.equal(r.evidence,'unverified');
+      assert.equal(r.passed,false);
+      assert.equal(r.predictedRewardDelta,0);
+    }
+    const unchanged = await trial(pairs.map(x => ({...x,counterfactual:x.baseline})));
+    assert.equal(unchanged.evidence,'paired');
+    assert.equal(unchanged.passed,false);
+    assert.equal(unchanged.predictedRewardDelta,0);
+    const regression = await trial(pairs.map(x => ({...x,counterfactual:makeSignals({l0PrefixStable:false})})));
+    assert.equal(regression.passed,false);
+    assert.equal(regression.l0ImmutableOk,false);
+    const verified = await trial(pairs);
+    assert.equal(verified.passed,true);
+    assert.equal(verified.pairedCount,3);
+    store.upsertCandidate({...patch, status:'SHADOW_PASSED',shadowPassed:true,
+      shadowReport:{...verified,evidence:undefined,pairedCount:undefined}});
+    const stale = await runtime.cognitive.stepRsiStateMachine(tick);
+    assert.equal(stale.stateMachine.state,'OBSERVE');
+  } finally { await runtime.closeAsync(); }
+});
+
 test('7-State Frontier RSI State Machine runs full cycle, syncs LivingMemory params, decays stale elites, and enforces QUARANTINE circuit breaker', async () => {
   const baseCfg = defaultCompanionLabConfig(':memory:');
   const runtime = new CompanionLabRuntime({
@@ -300,6 +355,10 @@ test('7-State Frontier RSI State Machine runs full cycle, syncs LivingMemory par
       audienceId: 'aud_dm_alice',
       currentSignals: memDrift,
       recentFailureTrajectories: [{ memoryMiss: true, duplicateRecall: true }],
+      pairedReplays: ['a','b','c'].map(caseId => ({
+        caseId, patch: s3.stepOutput.synthesizedCandidates[0], baseline: memDrift,
+        counterfactual: { ...memDrift, livingMemoryRecallPrecision: 0.92 },
+      })),
       nowIso: '2026-12-02T10:13:00.000Z',
     });
     assert.equal(s4.stateMachine.state, 'CANARY');
@@ -371,7 +430,11 @@ test('7-State Frontier RSI State Machine runs full cycle, syncs LivingMemory par
     assert.ok(s6.committedElite);
     assert.equal(s6.stateMachine.state, 'META_EVOLVE');
     // Verify volatile mmrLambda synced from committed MEMORY_PARAMS elite
-    assert.equal(runtime.experimentConfig.mmrLambda, s6.stateMachine.activeMemoryParams.mmrLambda);
+    assert.equal(runtime.experimentConfig.mmrLambda, baseCfg.experiment.mmrLambda);
+    assert.equal(runtime.memoryTuningForScope('psyche','aud_dm_alice'), undefined);
+    runtime.updateVolatileExperiment({evolutionMode:'auto'});
+    assert.deepEqual(runtime.memoryTuningForScope('psyche','aud_dm_alice'), s6.stateMachine.activeMemoryParams);
+    assert.equal(runtime.memoryTuningForScope('psyche','another-room'), undefined);
     // Verify L0 prefix hash stayed 100% immutable!
     assert.equal(runtime.activeL0Hash, 'frozen_l0_hash_v1');
 
@@ -438,6 +501,10 @@ test('7-State Frontier RSI State Machine runs full cycle, syncs LivingMemory par
         roleId: 'psyche',
         audienceId: 'aud_dm_alice',
         currentSignals: polDrift,
+        pairedReplays: ['a','b','c'].map(caseId => ({
+          caseId, patch: syn.stepOutput.synthesizedCandidates[0], baseline: polDrift,
+          counterfactual: { ...polDrift, scpVarResidual: 0.08 },
+        })),
         nowIso: `2026-12-02T10:${tBase + 3}:00.000Z`,
       });
       assert.equal(shadowStep.stateMachine.state, 'CANARY');

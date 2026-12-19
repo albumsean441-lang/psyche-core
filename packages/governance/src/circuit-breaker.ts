@@ -20,7 +20,12 @@ export class ProviderCircuitBreaker {
       }
       return false;
     }
-    return true;
+    return false;
+  }
+
+  cancelProbe(provider: string) {
+    const state = this.states.get(provider);
+    if (state?.state === 'HALF_OPEN') state.state = 'OPEN';
   }
 
   recordSuccess(provider: string): void {

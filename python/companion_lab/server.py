@@ -46,13 +46,15 @@ class SidecarApp:
         t0 = time.perf_counter()
 
         try:
+            requested = ""
             if method == "health.capabilities":
                 data = self.registry.capabilities()
                 algo_id = "system"
                 algo_ver = "0.1.0"
             elif method in METHOD_TO_SLOT:
                 slot = METHOD_TO_SLOT[method]
-                algo_id = str(meta.get("algorithmId", ""))
+                requested = str(meta.get("algorithmId", ""))
+                algo_id = self.registry.resolved_id(slot, requested)
                 algo_ver, fn = self.registry.resolve(slot, algo_id)
                 data = fn(payload, meta)
             else:
@@ -72,8 +74,8 @@ class SidecarApp:
                         "algorithmId": algo_id,
                         "algorithmVersion": algo_ver,
                         "computeMs": elapsed_ms,
-                        "fallbackUsed": False,
-                        "diagnostics": {"method": method},
+                        "fallbackUsed": bool(requested and requested != algo_id),
+                        "diagnostics": {"method": method, "requestedId": requested},
                     },
                 },
             }

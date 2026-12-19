@@ -12,7 +12,7 @@
 import type { DecisionBackendKind, DshLlmLike, FieldType, ReasoningEffort } from '../../protocol/src/index.ts';
 import type { CompanionStorage, ConfigLayerKind } from '../../storage/src/index.ts';
 import type { DshLlmRoute, DshNativeLlmServiceLike } from './dsh-llm-bridge.ts';
-import { createDshLlmBridge } from './dsh-llm-bridge.ts';
+import { createDshLlmBridge, resolveReasoningTokenBudget } from './dsh-llm-bridge.ts';
 
 export type CompanionTaskKind =
   | 'chat'
@@ -47,6 +47,7 @@ export interface CompanionLayerPatch {
     readonly affectHalfLifeMin?: number;
     readonly affectMaxEscalationDelta?: number;
     readonly restGateEnabled?: boolean;
+    readonly enforceDelay?: boolean;
     readonly busyGateEnabled?: boolean;
     readonly quietHoursStart?: number;
     readonly quietHoursEnd?: number;
@@ -102,6 +103,7 @@ export interface EffectiveCompanionSettings {
     readonly affectHalfLifeMin: number;
     readonly affectMaxEscalationDelta: number;
     readonly restGateEnabled: boolean;
+    readonly enforceDelay?: boolean;
     readonly busyGateEnabled: boolean;
     readonly quietHoursStart: number;
     readonly quietHoursEnd: number;
@@ -165,6 +167,7 @@ export const DEFAULT_EFFECTIVE_SETTINGS: EffectiveCompanionSettings = {
     affectHalfLifeMin: 180,
     affectMaxEscalationDelta: 2,
     restGateEnabled: true,
+    enforceDelay: false,
     busyGateEnabled: true,
     quietHoursStart: 23,
     quietHoursEnd: 7,
@@ -262,7 +265,7 @@ function seedDefaultProvenance(
 
 export class MultiRoleConfigManager {
   private readonly storage: CompanionStorage;
-  private readonly dailyTokenSpend = new Map<string, number>();
+  private readonly reserved = new Map<string, number>();
 
   constructor(storage: CompanionStorage) {
     this.storage = storage;
@@ -423,11 +426,69 @@ export class MultiRoleConfigManager {
 
   // ---- Daily Background & Proactive Token Budget Ledger ----
 
-  recordTokenSpend(roleId: string, bucket: 'background' | 'proactive', tokens: number, dayKey: string): number {
-    const key = `${roleId}|${bucket}|${dayKey}`;
-    const next = (this.dailyTokenSpend.get(key) ?? 0) + Math.max(0, Math.floor(tokens));
-    this.dailyTokenSpend.set(key, next);
-    return next;
+  recordTokenSpend(roleId: string, bucket: 'background' | 'proactive', tokens: number, dayKey: string,
+    task: CompanionTaskKind = 'background', provider = 'unknown', estimated = false): number {
+    const n = Number.isFinite(tokens) ? Math.max(0, Math.floor(tokens)) : 0;
+    this.storage.connection.prepare('INSERT INTO task_spend VALUES(?,?,?,?,?,?,?) ' +
+      'ON CONFLICT(role_id,day,bucket,task,provider) DO UPDATE SET reported=reported+excluded.reported,estimated=estimated+excluded.estimated')
+      .run(roleId,dayKey,bucket,task,provider,estimated ? 0 : n,estimated ? n : 0);
+    return this.spent(roleId,dayKey,bucket);
+  }
+
+  private spent(role: string, day: string, bucket: string) {
+    return Number(this.storage.connection.prepare('SELECT sum(reported+estimated) AS n FROM task_spend ' +
+      'WHERE role_id=? AND day=? AND bucket=?').get(role,day,bucket)?.n ?? 0);
+  }
+
+  guardedTask(params: Parameters<MultiRoleConfigManager['createTaskLlm']>[0],
+    breaker: import('../../governance/src/circuit-breaker.ts').ProviderCircuitBreaker,
+    now: () => number): DshLlmLike | undefined {
+    const llm = this.createTaskLlm(params);
+    if (!llm) return;
+    const { task, roleId } = params;
+    const bucket = task === 'proactive' || task === 'judge' ? 'proactive' : 'background';
+    return {complete: async req => {
+      const date = new Date(now());
+      const dayKey = new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,10);
+      const route = this.resolveTaskRoute({...params,fallbackRoute:params.fallbackRoute()});
+      const cfg = this.resolve(params).settings.routing[task];
+      const provider = route.route?.provider ?? 'dsh';
+      const maxTokens = route.maxTokens ?? req.maxTokens;
+      const input = Math.max(1, Math.ceil(Buffer.byteLength((req.system ?? '')+req.prompt+JSON.stringify(req.messages ?? []))/3));
+      const request = {...req,maxTokens,temperature:route.temperature ?? req.temperature,
+        disableThinking:cfg?.disableThinking ?? req.disableThinking,reasoningEffort:cfg?.reasoningEffort ?? req.reasoningEffort};
+      const native = params.baseLlm && !('complete' in params.baseLlm);
+      const caps = resolveReasoningTokenBudget(request,{defaultDisableThinking:task==='decision',
+        defaultReasoningEffort:task==='worker'?'high':undefined});
+      const estimate = native ? input + caps.initialMaxTokens +
+        (caps.retryMaxTokens>caps.initialMaxTokens ? input + caps.retryMaxTokens : 0) : input + (maxTokens ?? 1024);
+      const k = roleId+'|'+bucket+'|'+dayKey;
+      if (!this.hasBudget({...params,bucket,dayKey,estimatedTokens:estimate}).allowed) throw new Error('task_budget_exhausted');
+      if (!breaker.canCall(provider,now())) throw new Error('provider_circuit_open');
+      this.reserved.set(k,(this.reserved.get(k) ?? 0)+estimate);
+      try {
+        const result = await llm.complete(request);
+        breaker.recordSuccess(provider);
+        const usage = result.usage;
+        const valid = (n?:number) => Number.isSafeInteger(n) && n!>=0 ? n : undefined;
+        const prompt = valid(usage?.promptTokens);
+        const output = valid(usage?.completionTokens);
+        const reported = (prompt ?? 0) + Math.max(output ?? 0, valid(usage?.reasoningTokens) ?? 0)
+          + (valid(usage?.cacheReadTokens) ?? 0);
+        const missing = (prompt == null ? input : 0) + (output == null ? Math.ceil(Buffer.byteLength(result.text)/3) : 0);
+        this.recordTokenSpend(roleId,bucket,reported,dayKey,task,provider);
+        if (missing) this.recordTokenSpend(roleId,bucket,missing,dayKey,task,provider,true);
+        return result;
+      } catch (err) {
+        if (/\b(429|50[0-4])\b|timeout|timed out|rate.?limit|quota|econn|overload|unavailable/i.test(String(err)))
+          breaker.recordHardFailure(provider,now());
+        else breaker.cancelProbe(provider);
+        throw err;
+      } finally {
+        const remaining = (this.reserved.get(k) ?? 0)-estimate;
+        if (remaining > 0) this.reserved.set(k,remaining); else this.reserved.delete(k);
+      }
+    }};
   }
 
   hasBudget(params: {
@@ -444,7 +505,7 @@ export class MultiRoleConfigManager {
         ? resolved.settings.budget.dailyProactiveTokens
         : resolved.settings.budget.dailyBackgroundTokens;
     const key = `${params.roleId}|${params.bucket}|${params.dayKey}`;
-    const used = this.dailyTokenSpend.get(key) ?? 0;
+    const used = this.spent(params.roleId,params.dayKey,params.bucket)+(this.reserved.get(key) ?? 0);
     const est = Math.max(0, params.estimatedTokens ?? 0);
     return {
       allowed: used + est <= limit,

@@ -30,7 +30,7 @@ from ..empirical_priors import resolve_scp_var1_priors
 
 
 STATE_DIM = 4  # [maintenance, engagement_depth, criterion_alignment, adverse_hostility]
-EXOG_DIM = 3   # [audience_gaze, rule_switch, narrative_polarity]
+EXOG_DIM = 3   # [audience_gaze, rule_switch, previous speaker polarity]
 REGRESSOR_DIM = 1 + STATE_DIM + EXOG_DIM  # 8
 MIN_EFFECTIVE_N_FOR_D_ERG = 25.0
 # Forecast policy. These are separate from the statistical reporting threshold.
@@ -189,6 +189,33 @@ class RidgeRLSVAR1:
         }
 
 
+def _validated_covariance(value: Any) -> tuple[np.ndarray | None, int | None, str | None]:
+    """Reject missing, nonsymmetric, indefinite, and effectively singular baselines.
+
+    Never add diagonal jitter here. It would manufacture variation on axes with
+    no empirical between-person evidence.
+    """
+    if value is None:
+        return None, None, "NO_BETWEEN_BASELINE"
+    try:
+        cov = np.asarray(value, dtype=np.float64)
+        if (cov.shape != (STATE_DIM, STATE_DIM) or not np.isfinite(cov).all()
+                or not np.allclose(cov, cov.T, atol=1e-12, rtol=1e-9)):
+            return None, None, "INVALID_BETWEEN_BASELINE"
+        eigen = np.linalg.eigvalsh(cov)
+    except (ValueError, TypeError, OverflowError, np.linalg.LinAlgError):
+        return None, None, "INVALID_BETWEEN_BASELINE"
+    # Axes are bounded to [0,1]. Resolve rank relative to the strongest axis
+    # with an absolute floor for covariance made entirely of numerical noise.
+    tol = max(1e-12, float(eigen[-1]) * 1e-8)
+    if eigen[0] < -tol:
+        return None, None, "INVALID_BETWEEN_BASELINE"
+    rank = int(np.count_nonzero(eigen > tol))
+    if rank < STATE_DIM:
+        return None, rank, "INSUFFICIENT_BETWEEN_RANK"
+    return cov, rank, None
+
+
 def compute_ergodicity_divergence(
     phi_individual: np.ndarray,
     between_person_cov: np.ndarray | None,
@@ -200,13 +227,16 @@ def compute_ergodicity_divergence(
 
     Enforces Refinement #1: if N_eff < 25, returns ('INSUFFICIENT_N', None).
     """
-    if n_eff < min_n_eff:
+    if not math.isfinite(n_eff) or n_eff < min_n_eff:
         return "INSUFFICIENT_N", None
-    if between_person_cov is None:
-        return "NO_BETWEEN_BASELINE", None
+    cov, _, reason = _validated_covariance(between_person_cov)
+    if cov is None:
+        return reason or "NO_BETWEEN_BASELINE", None
+    return _divergence(phi_individual, cov)
 
+
+def _divergence(phi_individual: np.ndarray, cov: np.ndarray) -> tuple[str, float | None]:
     phi = np.asarray(phi_individual, dtype=np.float64).reshape(STATE_DIM, STATE_DIM)
-    cov = np.asarray(between_person_cov, dtype=np.float64).reshape(STATE_DIM, STATE_DIM)
 
     std_phi = float(np.std(phi))
     std_cov = float(np.std(cov))
@@ -300,7 +330,6 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
 
     exog_in = payload.get("exogenousInputs") or {}
     rule_switch = float(exog_in.get("ruleSwitch", 0.0))
-    narrative_pol = float(exog_in.get("narrativePolarity", 0.0))
 
     # Field-blind ablation treats every port identically (nullifies gaze & field split)
     if mode == "dyadic_field_blind":
@@ -322,7 +351,6 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
         6,
     )
 
-    exog_vec = np.array([gaze, rule_switch, narrative_pol], dtype=np.float64)
     field_priors = resolve_scp_var1_priors(field_type)
     eff_forgetting = float(
         payload["forgettingFactor"]
@@ -345,11 +373,26 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
         diag_prior=eff_diag,
         state=payload.get("prevVarState"),
     )
+    # Previous releases used alignment/hostility from the very point being
+    # predicted. Drop just that column from old sufficient statistics and refit
+    # before scoring. Never reset personal history or change its effective N.
+    previous = payload.get("prevVarState")
+    if previous and previous.get("lagged_polarity") is not True:
+        var.A[-1, :] = var.A[:, -1] = 0.0
+        var.B[-1, :] = 0.0
+        var.W = np.linalg.solve(var.A + var.ridge_lambda * np.eye(REGRESSOR_DIM),
+                                var.B + var.ridge_lambda * var.w0)
+    # Reconstruct the lag on this side too, even for legacy RPC callers still
+    # sending current polarity. A fresh speaker begins without a polarity cue.
+    lagged = 0.0 if var.last_e is None else (
+        -1.0 if var.last_e[3] > 0.5 else 2.0 * _clip01(float(var.last_e[2])) - 1.0
+    )
+    exog_vec = np.array([gaze, rule_switch, lagged], dtype=np.float64)
     # Never let the item being scored qualify its own personal predictor.
     prior_n = var.n_eff
     initialized = var.last_e is not None
     use_group = field_type == "public_group" and mode == "scp_idiographic"
-    shared_err = adjusted_err = None
+    shared_err = adjusted_err = smooth_err = None
     group = _group_weights(payload.get("groupPrior")) if initialized and use_group else None
     if group is not None:
         z = np.concatenate(([1.0], var.last_e, exog_vec))
@@ -362,6 +405,13 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
                     adjusted = _adjusted_prediction(var, group, z)
                     if np.isfinite(adjusted).all():
                         adjusted_err = round(float(np.linalg.norm(target - adjusted)), 6)
+                        # Shadow comparator only: blend the forecast vectors
+                        # before scoring. No outcome-based choice of weights.
+                        t = (prior_n - MIN_PERSONAL_ADJUSTMENT_N) / (
+                            MIN_INDEPENDENT_FORECAST_N - MIN_PERSONAL_ADJUSTMENT_N)
+                        weight = t * t * (3.0 - 2.0 * t)
+                        smooth = (1.0 - weight) * adjusted + weight * (z @ var.W)
+                        smooth_err = round(float(np.linalg.norm(target - smooth)), 6)
                 except np.linalg.LinAlgError:
                     pass  # Keep the valid group prediction.
     var_metrics = var.update(effectiveness, exog_vec)
@@ -375,15 +425,21 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         source, error = "individual", individual_err
 
-    between_cov = payload.get("betweenPersonCov")
+    between_rank = None
     if mode == "ergodic_pooled":
         erg_status, d_erg = "POOLED_ASSUMED", 0.0
+    elif var.n_eff < MIN_EFFECTIVE_N_FOR_D_ERG:
+        erg_status, d_erg = "INSUFFICIENT_N", None
+    elif not use_group or (payload.get("betweenPersonCov") is None and "betweenEligible" not in payload):
+        erg_status, d_erg = "NO_BETWEEN_BASELINE", None
+    elif type(payload.get("betweenEligible")) is not int or not STATE_DIM < payload["betweenEligible"] <= 128:
+        erg_status, d_erg = "INSUFFICIENT_BETWEEN_PEERS", None
     else:
-        erg_status, d_erg = compute_ergodicity_divergence(
-            var.phi_matrix(),
-            np.array(between_cov, dtype=np.float64) if between_cov is not None else None,
-            var.n_eff,
-        )
+        cov, between_rank, reason = _validated_covariance(payload.get("betweenPersonCov"))
+        if cov is None:
+            erg_status, d_erg = reason, None
+        else:
+            erg_status, d_erg = _divergence(var.phi_matrix(), cov)
 
     p5_discontinuity = (error or 0.0) if rule_switch > 0.5 else 0.0
 
@@ -407,11 +463,14 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
         "individualError": individual_err,
         "groupError": shared_err,
         "adjustedError": adjusted_err,
+        "smoothError": smooth_err,
+        "laggedPolarity": lagged,
+        "betweenRank": between_rank,
         "ergodicityStatus": erg_status,
         "dErg": d_erg,
         "p5DiscontinuityNorm": p5_discontinuity,
         "phiMatrix": [[round(float(v), 6) for v in row] for row in var.phi_matrix()],
-        "nextVarState": var.to_dict(),
+        "nextVarState": {**var.to_dict(), "lagged_polarity": True},
         "effectiveVarPriors": {
             "forgettingFactor": eff_forgetting,
             "ridgeLambda": eff_ridge,

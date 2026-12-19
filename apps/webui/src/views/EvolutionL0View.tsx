@@ -329,13 +329,16 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                   <div>
                     {rsi.status === 'insufficient' ? '有效样本不足，等待更多回执' :
                       rsi.status === 'frozen' ? '检测到外部干扰，暂停生成候选' :
-                      rsi.status === 'replayed' ? `离线通过 ${rsi.passed} / ${rsi.candidates} 项候选` : '本轮未进入候选回放'}
+                      rsi.status === 'replayed' ? (rsi.unverified == null
+                        ? `旧版模拟通过 ${rsi.passed} / ${rsi.candidates} 项，效果待验证`
+                        : `配对验证通过 ${rsi.passed} · 待验证 ${rsi.unverified} · 未通过 ${rsi.blocked ?? 0}`)
+                        : '本轮未进入候选回放'}
                     {rsi.cause && ` · ${rsi.cause}`}{rsi.reused && ' · 沿用上次结果'}
                   </div>
                   <details>
                     <summary style={{ cursor: 'pointer' }}>诊断样本覆盖</summary>
                     <div>预测误差 {rsi.coverage.scpVarResidual} 轮 · 用户文本熵 {rsi.coverage.userReplyEntropy} 轮 · 缓存用量 {rsi.coverage.kvCacheHitRate} 轮</div>
-                    <div>缺少标注时不计算记忆召回精度。候选通过表示模拟检查通过，实际效果尚未验证。</div>
+                    <div>缺少标注时不计算记忆召回精度。通过格式检查的候选仍需配对验证，观察模式不会应用候选策略。</div>
                     <code style={{ overflowWrap: 'anywhere' }}>{rsi.stages.join(' → ')}</code>
                   </details>
                 </>}

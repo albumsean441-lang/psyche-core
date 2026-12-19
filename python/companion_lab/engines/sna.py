@@ -392,6 +392,7 @@ def build_privacy_payload(
     deg = degree_centrality(adj)
     btw = betweenness(adj, directed=cfg.directed)
     comm = louvain_communities(adj)
+    labels = label_propagation(adj)
 
     nodes_out = []
     for node_id in sorted(graph.nodes):
@@ -405,6 +406,7 @@ def build_privacy_payload(
             "degree": round(float(deg.get(node_id, 0.0)), 6),
             "betweenness": round(float(btw.get(node_id, 0.0)), 6),
             "community": cid,
+            "propagatedCommunity": labels.get(node_id),
             "communityLabel": f"c{cid}",
         })
 

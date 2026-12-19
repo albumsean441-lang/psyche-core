@@ -158,7 +158,9 @@ export class GroupExpressionLearning {
   status(r: RoomKey, now = Date.now()) {
     const current = this.load(r, true);
     const book = current?.book;
-    return { enabled: !!current?.since, features: (book?.features ?? []).map(f => {
+    const needsReconfirm = !current && !!this.storage.connection.prepare(
+      'SELECT 1 FROM group_expression_rooms WHERE role_id=? AND audience_id=? AND enabled_ms>0').get(...key(r));
+    return { needsReconfirm, enabled: !!current?.since, features: (book?.features ?? []).map(f => {
       const evidence = freshProofs(f, now);
       return { id: f.id, guide: guide(f), speakers: new Set(evidence.map(p => p.person)).size, examples: evidence.length,
         state: f.stopped ? 'stopped' : enough(evidence) ? 'ready' : 'pending', used: f.used, positive: f.positive };

@@ -80,6 +80,9 @@ describe('TS <-> Python Sidecar E2E Integration', () => {
       const result = await rt.prepareTurnCue({ sessionId: room, turnNo: n, userText: text,
         speakerChannelHint: 'qq_official', speakerExternalUserId: speaker, traceId, directMentioned: true, nowIso });
       rt.finalizeDeliveredTurn(room, '嗯，接着说吧', nowIso, { outputTokens: 7, turnNo: n });
+      const plan = rt.planOutboundDelivery({sessionId:room,rawText:'嗯，接着说吧',turnNo:n,nowIso}).richPlan;
+      rt.settleImDeliveryReceipt({sessionId:room,planId:plan.planId,outcomeCode:'DELIVERED_OK',
+        deliveredCount:1,totalCount:1,interrupted:false,providerMessageIds:['m'+n],settledAtIso:nowIso,deliveryMode:'external'});
       const row = rt.storage.connection.prepare('SELECT sidecar_trace_json FROM turn_telemetry WHERE trace_id=?').get(traceId);
       return { result, trace: JSON.parse(String(row!.sidecar_trace_json)) };
     };
@@ -116,7 +119,18 @@ describe('TS <-> Python Sidecar E2E Integration', () => {
       const reset = await turn('roomA', 'alex', 7, '我回来了，刚才怎么忘了上下文？');
       assert.equal(reset.trace.temporal.gatePassed, false);
       assert.equal(reset.trace.trajectory.evidenceCue, 'recursive_reset');
-      const metrics = rt.buildWindowMetricsFromAudit(reset.result.identity.audienceId);
+      const scoped = reset.result.identity;
+    await rt.research.audit(scoped,new Date(base+8*1200000).toISOString(),rt.sidecar,true);
+    const audit = rt.research.read<any>(scoped,'audit');
+    assert.equal(audit.samples,6);
+    assert.equal(audit.p6.leaked,0);
+    assert.ok(audit.sna && !audit.sna.unavailable, JSON.stringify(audit.sna));
+    assert.ok(audit.governance && !audit.governance.unavailable, JSON.stringify(audit.governance));
+    assert.deepEqual(audit.governance.fertilityAudit,{checked:6,mismatches:0});
+    assert.equal(audit.sna.meta.masked,true);
+    assert.equal(audit.sna.nodes.length,3);
+    assert.doesNotMatch(JSON.stringify(audit.sna),/alex|bob|roomA|roomB|测试原文/);
+    const metrics = rt.buildWindowMetricsFromAudit(reset.result.identity.audienceId);
       assert.deepEqual(metrics.observedSamples, { turns: 6, scp: 6, recursive: 6 });
       assert.equal(metrics.kActiveRate, 1 / 6);
       assert.ok(metrics.pKMax > 0.55);
@@ -165,6 +179,27 @@ describe('TS <-> Python Sidecar E2E Integration', () => {
       assert.equal(mature.scp.predictionSource,'individual');
       assert.equal(mature.scp.predictionError,mature.scp.individualError);
       assert.ok(mature.scp.priorNEff>=25);
+      // alpha / beta have many messages but no observed alignment feedback.
+      assert.equal(mature.scp.betweenEligible,0);
+      assert.equal(mature.scp.ergodicityStatus,'INSUFFICIENT_BETWEEN_PEERS');
+      const cases = ['说得对','说得对，'+'继续'.repeat(26),'不是这个意思','你真蠢，没错','说得对'];
+      for (const [index,text] of cases.entries()) {
+        for (let i=0;i<6;i++) await turn('peer'+index,text);
+      }
+      const flat = await turn('new','说得对');
+      assert.equal(flat.scp.betweenEligible,5);
+      assert.equal(flat.scp.ergodicityStatus,'INSUFFICIENT_BETWEEN_RANK');
+      assert.equal(flat.scp.dErg,null);
+      assert.equal(flat.scp.laggedPolarity,0);
+      // Until now all peers had identical gaps. One later return supplies
+      // independent variation in the fourth axis without a synthetic prior.
+      await turn('peer4','说得对');
+      const complete = await turn('new','不是这个意思');
+      assert.equal(complete.scp.laggedPolarity,1);
+      assert.equal(complete.scp.betweenEligible,5);
+      assert.equal(complete.scp.betweenRank,4);
+      assert.equal(complete.scp.ergodicityStatus,'COMPUTED');
+      assert.ok(Number.isFinite(complete.scp.dErg));
     } finally { await rt.closeAsync(); }
   });
 

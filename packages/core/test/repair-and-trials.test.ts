@@ -168,7 +168,7 @@ test('folding attributed turns previews each speaker separately and cannot publi
     const nodes = ['speaker','other','speaker','unknown','other','speaker','speaker'].map((id, seq) => ({
       seq, type: 'user/message' as const, sourceKind: 'companion-im', sourceSpeakerId: id,
       text: '<dsh_im_source>' + JSON.stringify({ senderId: id, channel: 'qq_official', chatId: 'g1',
-        conversationType: 'group' }) + '</dsh_im_source>我说的「测试概念」是一个演练用词' + seq,
+        conversationType: 'group' }) + '</dsh_im_source>我喜欢把这个步骤称为「测试概念」，定义：只用于离线验证的演练用词' + seq,
     }));
     const agent = { id: 's', session: { id: 's', surfaceNodes: nodes, append() { return nodes.length; } } };
     await rt.runAgentIdleMaintenance(agent as any, { retainRecentTurns: 2, minFoldNodes: 3, nowIso });
@@ -176,6 +176,9 @@ test('folding attributed turns previews each speaker separately and cannot publi
     const preview = JSON.parse(summary).distillationPreview;
     assert.equal(preview.speakers, 2);
     assert.equal(preview.turns, 4);
+    const concepts=rt.storage.connection.prepare("SELECT person_id,body FROM research_candidates WHERE kind='concept' ORDER BY person_id").all();
+    assert.deepEqual(concepts.map(c=>c.person_id),['person:qq:other','person:qq:speaker']);
+    assert.ok(concepts.every(c=>JSON.parse(String(c.body)).samples===2));
     assert.doesNotMatch(summary, /测试概念|unknown|person:qq/);
     for (const t of ['idiographic_user_models','concept_crystals','executable_skills','rsi_candidates']) {
       assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM ' + t).get()?.n, 0);

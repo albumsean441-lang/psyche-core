@@ -88,7 +88,21 @@ export interface CausalDiagnosisResult {
   readonly freezeRecommended: boolean;
 }
 
+/** Supplied only by a trusted paired evaluator. Each case uses the same
+ * held-out input, current policy and exact candidate. Unpaired historical
+ * telemetry and diagnosis priors must never be used to manufacture a pair. */
+export interface ShadowReplayPair {
+  readonly caseId: string;
+  readonly patch: Pick<RsiCandidatePatch, 'candidateId' | 'cycleId' | 'roleId' | 'audienceId' |
+    'patchKind' | 'targetLayer' | 'patchContent' | 'memoryParamsDelta'>;
+  readonly baseline: ObjectiveSignalSnapshot;
+  readonly counterfactual: ObjectiveSignalSnapshot;
+}
+
 export interface ShadowReplayReport {
+  // Legacy rows lack these fields and are ineligible for new canary decisions.
+  readonly evidence?: 'blocked' | 'unverified' | 'paired';
+  readonly pairedCount?: number;
   readonly passed: boolean;
   readonly shadowScore: number;
   readonly predictedRewardDelta: number;
@@ -333,6 +347,7 @@ export interface RsiStepPayload {
   readonly stateMachine: RsiStateMachineRecord;
   readonly currentSignals: ObjectiveSignalSnapshot;
   readonly recentFailureTrajectories: readonly Readonly<Record<string, unknown>>[];
+  readonly pairedReplays?: readonly ShadowReplayPair[];
   readonly activeElite: MapElitesCellRecord | null;
   readonly activeCandidates: readonly RsiCandidatePatch[];
   readonly canaryObservations: readonly {

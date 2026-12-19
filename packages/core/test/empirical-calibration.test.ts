@@ -278,7 +278,13 @@ test('RSI SHADOW_REPLAY loads real 18 golden slices, blocks sealed test_heldout_
       const syn = await runtime.cognitive.stepRsiStateMachine({ roleId: 'psyche', audienceId: 'aud_grp', currentSignals: groupSignals, nowIso: '2026-12-02T14:04:00.000Z' });
       assert.ok(syn.stepOutput.synthesizedCandidates.length >= 2);
 
-      const shadowOk = await runtime.cognitive.stepRsiStateMachine({ roleId: 'psyche', audienceId: 'aud_grp', currentSignals: groupSignals, nowIso: '2026-12-02T14:05:00.000Z' });
+      const shadowOk = await runtime.cognitive.stepRsiStateMachine({
+        roleId: 'psyche', audienceId: 'aud_grp', currentSignals: groupSignals, nowIso: '2026-12-02T14:05:00.000Z',
+        pairedReplays: ['a','b','c'].map(caseId => ({
+          caseId, patch: syn.stepOutput.synthesizedCandidates[0], baseline: groupSignals,
+          counterfactual: { ...groupSignals, scpVarResidual: 0.1 },
+        })),
+      });
       assert.equal(shadowOk.stateMachine.state, 'CANARY');
       assert.equal(shadowOk.stepOutput.shadowResults[0].report.replayedTrajectories, 18);
 

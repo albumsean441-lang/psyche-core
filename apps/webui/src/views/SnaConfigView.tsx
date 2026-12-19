@@ -74,12 +74,14 @@ export function SnaConfigView({ dataset }: Props) {
           <div className="panel-head">
             <div>
               <div className="section-index">SECTION 01 · SNA SOCIAL FIELD &amp; SYMBOLIC CAPITAL</div>
-              <h2 className="section-title">群聊「人–AI–旁观者」场域权重与张力拓扑</h2>
+              <h2 className="section-title">{snaGraph.meta.source === 'confirmed_role_replies' ? '已确认回复的互动图' : '社交互动图'}</h2>
             </div>
             <div className="subbar-group mono" style={{ fontSize: 11 }}>
-              <span>COHESION: {snaGraph.meta.communityCohesion.toFixed(2)}</span>
+              {snaGraph.meta.source === 'confirmed_role_replies' ?
+                <span>最多 24 人 · {snaGraph.meta.totalInteractions} 条回复 · 仅统计成员与角色之间的互动 · 缺测显示为 —</span> :
+                <span>COHESION {snaGraph.meta.communityCohesion?.toFixed(2) ?? '—'}</span>}
               <span style={{ color: 'var(--accent-red)', fontWeight: 600 }}>
-                PEAK κ_comp: T{snaGraph.meta.peakTensionTurn}
+                {snaGraph.meta.peakTensionTurn != null && 'PEAK κ_comp T' + snaGraph.meta.peakTensionTurn}
               </span>
             </div>
           </div>
@@ -119,7 +121,7 @@ export function SnaConfigView({ dataset }: Props) {
                 const src = nodeCoords.get(edge.source);
                 const dst = nodeCoords.get(edge.target);
                 if (!src || !dst) return null;
-                const isHighTension = edge.tension >= 0.45 || edge.kind === 'conflict_probe';
+                const isHighTension = (edge.tension ?? 0) >= 0.45 || edge.kind === 'conflict_probe';
                 const isConnectedToSelected =
                   edge.source === selectedNode?.id || edge.target === selectedNode?.id;
                 return (
@@ -143,7 +145,7 @@ export function SnaConfigView({ dataset }: Props) {
                         fontSize="9"
                         fill={isHighTension ? '#E2001A' : '#0E0F12'}
                       >
-                        t={edge.tension.toFixed(2)}
+                        t={edge.tension?.toFixed(2) ?? '—'}
                       </text>
                     )}
                   </g>
@@ -210,7 +212,7 @@ export function SnaConfigView({ dataset }: Props) {
                       fontSize="9"
                       fill="#4A4C52"
                     >
-                      {node.communityLabel ? `[${node.communityLabel}] ` : ''}w={node.weight.toFixed(2)} · κ={node.meanKappaComp.toFixed(2)}
+                      {node.communityLabel ? `[${node.communityLabel}] ` : ''}w={node.weight.toFixed(2)} · κ={node.meanKappaComp?.toFixed(2) ?? '—'}
                     </text>
                   </g>
                 );
@@ -250,9 +252,9 @@ export function SnaConfigView({ dataset }: Props) {
                 <div className="grid-12 mono" style={{ gap: 8, fontSize: 11 }}>
                   <div className="col-3">WEIGHT: {selectedNode.weight.toFixed(2)}</div>
                   <div className="col-3">CENTRALITY: {selectedNode.centrality.toFixed(2)}</div>
-                  <div className="col-3">MEAN κ_comp: {selectedNode.meanKappaComp.toFixed(4)}</div>
-                  <div className="col-3" style={{ color: selectedNode.maxPK >= 0.7 ? 'var(--accent-red)' : undefined }}>
-                    MAX p_K: {selectedNode.maxPK.toFixed(3)}
+                  <div className="col-3">MEAN κ_comp: {selectedNode.meanKappaComp?.toFixed(4) ?? '—'}</div>
+                  <div className="col-3" style={{ color: (selectedNode.maxPK ?? 0) >= 0.7 ? 'var(--accent-red)' : undefined }}>
+                    MAX p_K: {selectedNode.maxPK?.toFixed(3) ?? '—'}
                   </div>
                 </div>
 
@@ -304,7 +306,7 @@ export function SnaConfigView({ dataset }: Props) {
               <tbody>
                 {snaGraph.nodes.map((n) => {
                   const isSel = selectedNode?.id === n.id;
-                  const isHigh = n.meanKappaComp >= 0.1 || n.maxPK >= 0.7;
+                  const isHigh = (n.meanKappaComp ?? 0) >= 0.1 || (n.maxPK ?? 0) >= 0.7;
                   return (
                     <tr
                       key={n.id}
@@ -332,15 +334,15 @@ export function SnaConfigView({ dataset }: Props) {
                       <td className="num-col">{n.turnCount}</td>
                       <td
                         className="num-col"
-                        style={{ color: n.meanKappaComp >= 0.1 ? 'var(--accent-red)' : undefined, fontWeight: 600 }}
+                        style={{ color: (n.meanKappaComp ?? 0) >= 0.1 ? 'var(--accent-red)' : undefined, fontWeight: 600 }}
                       >
-                        {n.meanKappaComp.toFixed(3)}
+                        {n.meanKappaComp?.toFixed(3) ?? '—'}
                       </td>
                       <td
                         className="num-col"
                         style={{ color: isHigh ? 'var(--accent-red)' : undefined, fontWeight: 600 }}
                       >
-                        {n.maxPK.toFixed(3)}
+                        {n.maxPK?.toFixed(3) ?? '—'}
                       </td>
                     </tr>
                   );
@@ -362,14 +364,14 @@ export function SnaConfigView({ dataset }: Props) {
                       <span>
                         {e.source} → {e.target}
                       </span>
-                      <span style={{ color: e.tension >= 0.45 ? 'var(--accent-red)' : 'var(--ink-secondary)' }}>
-                        tension {e.tension.toFixed(2)}
+                      <span style={{ color: (e.tension ?? 0) >= 0.45 ? 'var(--accent-red)' : 'var(--ink-secondary)' }}>
+                        tension {e.tension?.toFixed(2) ?? '—'}
                       </span>
                     </div>
                     <div className="meter-track">
                       <div
-                        className={`meter-fill ${e.tension >= 0.45 ? 'is-red' : ''}`}
-                        style={{ width: `${Math.min(100, e.tension * 100)}%` }}
+                        className={`meter-fill ${(e.tension ?? 0) >= 0.45 ? 'is-red' : ''}`}
+                        style={{ width: `${Math.min(100, (e.tension ?? 0) * 100)}%` }}
                       />
                     </div>
                   </div>

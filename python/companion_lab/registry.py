@@ -17,7 +17,7 @@ from .engines.retrieval import retrieve_memories
 from .engines.rsi_engine import step_rsi_state_machine
 from .engines.scp_field import evaluate_scp_field
 from .engines.skill_sandbox import execute_skill_in_sandbox, verify_skill_in_sandbox
-from .engines.sna import Interaction, SNAConfig, build_privacy_payload
+from .engines.sna import Interaction, SNAConfig, build_privacy_payload, compute_symbolic_capital
 from .engines.steering import steer_prompt
 from .engines.temporal_affect import evaluate_temporal_affect
 
@@ -98,12 +98,22 @@ class AlgorithmRegistry:
             mask_labels=bool(payload.get("masked", True)),
             now_ts=float(payload.get("nowTs", 0.0)),
         )
-        return build_privacy_payload(interactions, config=cfg)
+        result = build_privacy_payload(interactions, config=cfg)
+        ai = payload.get("aiNodeId")
+        if ai:
+            valid = [v for v in interactions if cfg.allows(v)]
+            persons = sorted({v.source for v in valid if v.target == ai and v.source != ai})
+            if persons:
+                capital = compute_symbolic_capital(valid, ai_node_id=ai, target_person_id=persons[0])
+                result["meta"]["agentCapital"] = capital["ai_capital"]
+                result["meta"]["meanHumanCapital"] = capital["core_mean_capital"]
+                result["meta"]["displacement"] = None  # no independent baseline
+        return result
 
     def _handle_governance(self, payload: dict[str, Any], _meta: dict[str, Any]) -> dict[str, Any]:
         return audit_p6_missingness(
             str(payload["dbPath"]),
-            audience_id=payload.get("audienceId"),
+            audience_id=payload.get("audienceId"), role_id=payload.get("roleId"),
         )
 
     def register(self, slot: str, algorithm_id: str, version: str, fn: HandlerFn) -> None:
@@ -130,6 +140,10 @@ class AlgorithmRegistry:
                 register_fn(self)
                 loaded.append(file.name)
         return loaded
+
+    def resolved_id(self, slot: str, requested: str) -> str:
+        choices = self._slots.get(slot, {})
+        return requested if requested in choices else next(iter(choices), requested)
 
     def resolve(self, slot: str, algorithm_id: str) -> tuple[str, HandlerFn]:
         slot_map = self._slots.get(slot, {})

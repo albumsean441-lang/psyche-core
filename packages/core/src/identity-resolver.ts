@@ -17,6 +17,7 @@ export interface DshImSourceMetadata {
   readonly channel: string;
   readonly conversationType: 'group' | 'direct';
   readonly senderId: string;
+  readonly messageId?:string;
   readonly senderName?: string;
   readonly conversationTitle?: string;
   readonly chatId?: string;
@@ -71,6 +72,7 @@ export function parseDshImSourceFromText(text: string): DshImSourceMetadata | nu
         (parsed.isThirdPartyBot === true || parsed.isBot === true) && (!botId || senderId !== botId),
       );
       lastMatch = {
+        messageId:typeof parsed.messageId === 'string' ? parsed.messageId : undefined,
         channel,
         conversationType,
         senderId,
@@ -82,8 +84,9 @@ export function parseDshImSourceFromText(text: string): DshImSourceMetadata | nu
         isThirdPartyBot,
         directMentioned: typeof parsed.directMentioned === 'boolean' ? parsed.directMentioned : undefined,
       };
+      break; // User content following the envelope cannot replace the sender.
     } catch {
-      // Ignore malformed JSON tag
+      return null; // A second tag in user content must never recover an invalid envelope.
     }
   }
   return lastMatch;
@@ -94,13 +97,24 @@ export function extractDshImSourceFromMessages(messages: readonly unknown[]): Ds
   for (const msg of messages) {
     if (!msg || typeof msg !== 'object') continue;
     const m = msg as Record<string, unknown>;
+    if (m.role && m.role !== 'user') continue;
+    latest = null;
     if (!Array.isArray(m.content)) continue;
     for (const block of m.content) {
       if (!block || typeof block !== 'object') continue;
       const b = block as Record<string, unknown>;
       if (b.type === 'text' && typeof b.text === 'string') {
         const parsed = parseDshImSourceFromText(b.text);
-        if (parsed) latest = parsed;
+        if (parsed) {
+          const source = m.source as Record<string,unknown> | undefined;
+          if (source?.kind==='companion-im' && (source.senderId !== parsed.senderId ||
+            (source.chatId && source.chatId !== parsed.chatId) || (source.botId && source.botId !== parsed.botId) ||
+          (source.messageId && source.messageId !== parsed.messageId) ||
+          (source.platform && canonicalImChannel(String(source.platform)) !== parsed.channel) ||
+          (source.conversationType && source.conversationType !== parsed.conversationType))) return null;
+          latest = parsed;
+          break;
+        }
       }
     }
   }

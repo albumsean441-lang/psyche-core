@@ -112,7 +112,7 @@ _PRIOR_RE = re.compile(
     re.I,
 )
 _FRICTION_RE = re.compile(
-    r"(敷衍|客服腔|太啰嗦|跳步|胡编|答非所问|打官腔|机械|听不懂重点|robotic|evasive|hallucinat)",
+    r"(?:^|[。！!，,；;\n]\s*)(?:(?:你(?:的)?(?:刚才|又|这次|这样|现在)?|这(?:个回答|语气|回复)|(?:你的?|这个)?(?:回答|回复|说话)(?:得)?|我(?:最)?(?:讨厌|反感|受不了)|请?(?:别|不要|不许)(?:再|用)?)(?:也|真的|太|很|有点|这么|总是|实在|像|在){0,3}|(?:your (?:answer|reply) (?:was|is|sounds)|you(?:'re| are| sound)|stop) (?:too |so )?)?(敷衍|客服腔|太啰嗦|跳步|胡编|答非所问|打官腔|机械|听不懂重点|robotic|evasive|hallucinat(?:ing|ed|ion))(?:我|了|啦|啊|吧|呢|呀|哦|一点|的回答|的回复|得很){0,3}(?=$|[，。！!,.；;\n])",
     re.I,
 )
 _CONCEPT_DEF_RE = re.compile(
@@ -184,7 +184,7 @@ def distill_tier1_user_model(
     scp_prediction_error: float,
     source_handles: list[str],
 ) -> dict[str, Any] | None:
-    """Tier 1: Prediction-error driven Idiographic User Model refinement."""
+    """Keep forecast error in its EMA. Only explicit feedback describes friction."""
     user_texts = [str(t.get("text", "")).strip() for t in turns if str(t.get("role", "")) == "user" and str(t.get("text", "")).strip()]
     if not user_texts:
         return None
@@ -218,19 +218,18 @@ def distill_tier1_user_model(
             new_priors.append(m.group(1).strip()[:80])
         for m in _REDLINE_RE.finditer(text):
             new_redlines.append(m.group(1).strip()[:60])
-        if _FRICTION_RE.search(text) or scp_prediction_error >= 0.30:
-            fm = _FRICTION_RE.search(text)
-            if fm:
-                new_frictions.append(f"trigger:{fm.group(1)}")
-            elif scp_prediction_error >= 0.35:
-                new_frictions.append(f"high_pred_error_context:{text[:36]}")
+        fm = _FRICTION_RE.search(text)
+        if fm:
+            new_frictions.append(f"trigger:{fm.group(1)}")
 
     merged = {
         "conceptVocabulary": _merge_unique(vocab, new_vocab, 24),
         "reasoningHabits": _merge_unique(habits, new_habits, 12),
         "implicitPriors": _merge_unique(priors, new_priors, 12),
         "aestheticRedlines": _merge_unique(redlines, new_redlines, 12),
-        "frictionTriggers": _merge_unique(frictions, new_frictions, 12),
+        "frictionTriggers": _merge_unique(
+            [t for t in frictions if not t.startswith("high_pred_error_context:")], new_frictions, 12
+        ),
     }
 
     prev_ema = float((existing_model or {}).get("predictionErrorEma", scp_prediction_error))

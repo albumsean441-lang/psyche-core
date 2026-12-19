@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { ReviewPanel } from './review.ts';
 import { ExpressionPanel } from './group-expression.ts';
 import { ToolAccessPanel } from './tool-access.ts';
 
@@ -807,6 +808,7 @@ function CompanionSettingsPanel(props: CompanionPanelProps) {
         )
       : null,
 
+    activePage === 'general' ? h(ReviewPanel, { zh, disabled: readonly || saving }) : null,
     activePage === 'general' ? h(ExpressionPanel, { zh, disabled: readonly || saving }) : null,
     pageMode === 'general' ? h('button', {
       className: 'dcl-btn', type: 'button', 'aria-expanded': showTools,

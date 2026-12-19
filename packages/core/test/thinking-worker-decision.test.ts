@@ -96,6 +96,9 @@ describe('High-Thinking Adaptation, Heavy-Task Style Exemption, Engineering Tick
     assert.ok(Number(seenOpts[0].maxTokens) >= 8192);
     assert.ok(Number(seenOpts[1].maxTokens) >= 14336);
     assert.equal(out.retriedForEmptyContent, true);
+  assert.equal(out.usage?.promptTokens,400);
+  assert.equal(out.usage?.completionTokens,24);
+  assert.equal(out.usage?.reasoningTokens,9216);
     assert.ok((out.reasoningTokens ?? 0) >= 9000);
     assert.ok(out.text.includes('export const ok = true'));
 
