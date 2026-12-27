@@ -54,9 +54,10 @@ async function reply(rt:CompanionLabRuntime,n:number,answer='那就来聊聊啦'
     userText:'<dsh_im_source>{}</dsh_im_source>\n'+text});
   rt.finalizeDeliveredTurn(room,answer,stamp(n),{turnNo:n,outputTokens:5});
   const plan=rt.planOutboundDelivery({sessionId:room,rawText:answer,nowIso:stamp(n)}).richPlan;
-  const settle=(mode?:'dry_run'|'local', partial=false) => rt.settleImDeliveryReceipt({
+  const settle=(mode?:'dry_run'|'local', partial=false, omitQuoteIds=false) => rt.settleImDeliveryReceipt({
     sessionId:room,planId:plan.planId,outcomeCode:'DELIVERED_OK',settledAtIso:stamp(n),deliveryMode:mode,
-    deliveredCount:1,totalCount:partial?2:1,interrupted:false,providerMessageIds:['out-'+n]});
+    deliveredCount:1,totalCount:partial?2:1,interrupted:false,providerMessageIds:['out-'+n],
+    ...(omitQuoteIds && {providerQuoteIds:[]})});
   return {cue:t.cue.renderedText,settle};
 }
 async function prime(rt:CompanionLabRuntime) {
@@ -146,6 +147,21 @@ test('per-room rotation, privacy, opt-out across restarts and a 30 day evidence 
   } finally {await rt.closeAsync();dir.remove()}
 });
 
+test('a full matched delivery without quote ids earns use once but never accepts a guessed quote',async()=>{
+  const rt=runtime();
+  try{
+    const r=await prime(rt);
+    const a=await reply(rt,712);
+    a.settle(undefined,false,true);a.settle(undefined,false,true);
+    const state=()=>rt.expressions.status(r,start+720000).features[0];
+    assert.deepEqual([state().trials,state().used],[1,1]);
+    await gate(rt,713,'别再这样说话','B','g',true,'out-712');
+    assert.equal(state().state,'ready');
+    await gate(rt,714,'你在嘲讽我吗','A');
+    assert.equal(state().state,'stopped');
+  }finally{await rt.closeAsync()}
+});
+
 test('wrong situation, missing wording, partial sends and simulations cannot earn receipt credit',async()=>{
   for(const mode of ['partial','dry_run','local','ignored','disabled'] as const){
     const rt=runtime();
@@ -216,5 +232,65 @@ test('a trial stays rare with more eligible turns; only attributed feedback chan
       result.settle();
     }
     assert.match((await reply(rt,90000)).cue,/仅在自然时/);
+  }finally{await rt.closeAsync()}
+});
+
+test('an unseen response sequence requires distinct human prompts, transfers in context and stops on attributed criticism',async()=>{
+  const rt=runtime();
+  try{
+    const room=await init(rt);
+    const input=['今天爬完山了','最近练起吉他','我刚写完作业','这周要去旅行','今天准备画画','这两天开始跑步'];
+    const responses=['嗯，我想听听细节，祝你顺利','哦，我也想听音乐，祝你开心',
+      '好呀，我觉得挺轻松，祝你好运','好呀，我还挺好奇的，祝你愉快','诶，我有点好奇心，祝你开心','嗯，我还有点期待，祝你开心'];
+    // The second response signals agreement rather than a first-person reaction.
+    for(let i=0;i<6;i++) {
+      await gate(rt,10+130*i,input[i],'ask'+i,'g',false);
+      await gate(rt,15+130*i,responses[i],'person'+i,'g',false);
+    }
+    const info=()=>rt.expressions.status(room,start+760000).features.filter(f=>f.fromPair);
+    assert.equal(info().length,1);
+    assert.deepEqual([info()[0].state,info()[0].examples,info()[0].speakers],['ready',5,5]);
+    assert.match(info()[0].guide,/近况.*应一声.*自己的反应.*祝愿/);
+    const persisted=rt.storage.connection.prepare('select state_json from group_expression_rooms').get()!;
+    assert.doesNotMatch(JSON.stringify([persisted,info()]),/想听|音乐|作业|吉他|画画|爬完|person[0-9]/);
+    for(let n=701;n<=712;n++){
+      const msg=await reply(rt,n,'说来听听','你这会在做什么');
+      assert.doesNotMatch(msg.cue,/仅在自然时/);msg.settle();
+    }
+    assert.doesNotMatch((await reply(rt,713,'辛苦了','今天好累，认真点')).cue,/仅在自然时/);
+    const msg=await reply(rt,714,'嗯，我还挺期待的，祝你顺利','今天准备出发');
+    assert.match(msg.cue,/近况.*应一声.*自己的反应.*祝愿/);
+    msg.settle();
+    assert.deepEqual([info()[0].trials,info()[0].used],[1,1]);
+    await gate(rt,715,'你说话好冲','B','g',false,'not-this');
+    assert.equal(info()[0].state,'ready');
+    await gate(rt,716,'别阴阳怪气了','B','g',false,'out-714');
+    assert.equal(info()[0].state,'stopped');
+  }finally{await rt.closeAsync()}
+});
+
+test('pairs cannot bridge a third-party message, form an echo chamber or resurrect a retired rule',async()=>{
+  const rt=runtime();
+  try{
+    const room=await init(rt);
+    for(let i=0;i<5;i++){
+      const t=10+160*i;
+      const variant='春夏秋冬雨'[i];
+      await gate(rt,t,'今天去赏'+variant,'a','g',false);
+      await rt.evaluateInboundForIm({sessionId:'g',nowIso:stamp(t+1),envelope:{
+        platform:'qq_official',conversationType:'group',botId:'pc',chatId:'g',
+        senderId:'peer',messageId:'bot'+i,isThirdPartyBot:true,text:'播报时间',directMentioned:false}});
+      await gate(rt,t+2,'嗯，我觉得挺好'+variant,'b'+i,'g',false);
+      await gate(rt,t+60,'我准备出门了','a','g',false);
+      await gate(rt,t+65,'先喝点水再去看'+variant,'c'+i,'g',false);
+      await gate(rt,t+115,'好一个会说话的人'+variant,'d'+i,'g',false);
+    }
+    const info=()=>rt.expressions.status(room,start+900000).features;
+    assert.ok(info().some(f=>f.fromPair&&f.examples===5));
+    assert.ok(!info().some(f=>(f.fromPair && f.state==='ready')||f.guide.includes('应一声')||f.guide.includes('反话')));
+    const db=rt.storage.connection;
+    db.prepare("UPDATE group_expression_rooms SET state_json=json_set(state_json,'$.features[0].form','understate')").run();
+    assert.equal(info()[0].state,'stopped');
+    assert.doesNotMatch(info()[0].guide,/反话/);
   }finally{await rt.closeAsync()}
 });

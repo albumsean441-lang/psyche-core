@@ -2,7 +2,7 @@
 
 # 从原始证据到一次召回
 
-**Core 0.8.0 · SQLite Schema v10**　[全部表、字段与索引](./SCHEMA.md) · [建表定义](../packages/storage/src/schema.ts) · [启动迁移](../packages/storage/src/db.ts)
+**Core 0.9.0 · SQLite Schema v10**　[全部表、字段与索引](./SCHEMA.md) · [建表定义](../packages/storage/src/schema.ts) · [启动迁移](../packages/storage/src/db.ts)
 
 ## 存储边界
 

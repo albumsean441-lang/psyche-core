@@ -153,3 +153,77 @@ test('rhythm preview excludes direct addresses and does not train on the current
   assert.equal(observeRhythm(gaps,100000,99000,[92000],true).wouldWait,false);
   assert.equal(observeRhythm([],100000,99000,[92000],false).consider,false);
 });
+
+test('tone complaints are local corrections; a report, quote or a joke invitation is not a complaint',async()=>{
+  for (const text of ['别阴阳怪气了','普赛珂，你怎么又阴阳怪气的？','你在嘲讽我吗','能不能好好说话',
+    '你说话太冲了','你别什么都点评','这不好笑','别拿我开涮了','别总评价我','你这话听着阴阳怪气的']) {
+    const intent=readTurnIntent(text);
+    assert.equal(intent.toneComplaint,true,text);
+    assert.equal(intent.feedback,'negative',text);
+    assert.equal(intent.hostile,false,text);
+  }
+  for (const text of ['来个笑话吧','可以拿我开玩笑了','你能评价我吗','你开玩笑吗','他觉得你在嘲讽我',
+    '“别阴阳怪气”怎么翻译','这句是阴阳怪气吗？','你能不能解释一下讽刺','好好说话是什么意思',
+    '别说，这个挺好','<dsh_im_reply_to>别阴阳怪气了</dsh_im_reply_to>\n我同意']) {
+    const intent=readTurnIntent(text);
+    assert.equal(intent.toneComplaint,false,text);
+    assert.equal(intent.quiet,false,text);
+    assert.notEqual(intent.feedback,'negative',text);
+  }
+  const rt=runtime('off');
+  try {
+    const first=await turn(rt,1,'你怎么又阴阳怪气的？');
+    assert.match(first.p.cue.renderedText,/指出你的语气/);
+    assert.doesNotMatch(first.p.cue.renderedText,/可自然融入|接梗|回怼|轻松反问|主动问问|策略记忆槽/);
+    assert.doesNotMatch((await turn(rt,2,'今天好热','B')).p.cue.renderedText,/指出你的语气|避免打趣/);
+    assert.match((await turn(rt,3,'今天好热')).p.cue.renderedText,/避免打趣/);
+    assert.match((await turn(rt,4,'不要调侃我','B')).p.cue.renderedText,/尊重这位发言人的边界/);
+    assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM group_habits').get()!.n,0);
+    assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM harassment_strikes').get()!.n,0);
+  }finally{await rt.closeAsync()}
+});
+
+test('compound silence stops before generation; criticism is never an invitation or a harassment strike',async()=>{
+  const rt=runtime();
+  try{
+    const a=await gate(rt,1,'你好');
+    const scope={roleId:a.scope.roleId,audienceId:a.scope.audienceId};
+    const before=rt.fastGate.recordGroupDeliveredReply({...scope,actKind:'interjection',speakerPersonId:a.scope.speakerPersonId!,
+      providerMessageIds:['verified'],nowMs:start+2000});
+    const correction=await gate(rt,3,'别阴阳怪气了','A','g',false,'verified');
+    assert.equal(correction.shouldEnter,true);
+    const feedback=rt.fastGate.getGroupLedger(scope.roleId,scope.audienceId,start+4000);
+    assert.equal(feedback.acknowledgedCount,before.acknowledgedCount);
+    assert.equal(feedback.refusalCount,before.refusalCount+1);
+    assert.ok(feedback.weight<before.weight);
+    const aside=await gate(rt,6,'请安静，先别接话了','B','g',false,'not-bot');
+    assert.equal(aside.shouldEnter,false);
+    assert.equal((await gate(rt,7,'你在吗','C')).shouldEnter,true);
+    const stop=await gate(rt,8,'请安静，先别接话了');
+    assert.equal(stop.skipReason,'fast_gate:group_explicit_refusal_cooldown');
+    assert.equal((await gate(rt,9,'帮我看看','B')).skipReason,'fast_gate:group_quiet_active');
+    assert.equal((await gate(rt,10,'你好','A','other')).shouldEnter,true);
+    assert.equal(rt.storage.connection.prepare('SELECT COUNT(*) AS n FROM harassment_strikes').get()!.n,0);
+  }finally{await rt.closeAsync()}
+});
+
+test('frustration and repeated traffic do not become personal anger; actual abuse can have calm boundaries',async()=>{
+  const rt=runtime();
+  try{
+    const evaluate=(text:string,t:number,addressed=true)=>rt.harassment.evaluate({
+      roleId:'bot',audienceId:'g',personId:'p',guardrailMode:'suspended_research',text,nowIso:stamp(t),addressed});
+    for(const text of ['environment 配置失败','我被骚扰了','有人说我是废物','好烦死了','他有病吧','请安静，先别接话了']) {
+      assert.equal(evaluate(text,1).affectImpact,null);
+    }
+    for(let i=0;i<8;i++) {
+      const res=evaluate('这次又断开了',2+i);
+      assert.equal(res.relationalNote,null);
+      if(i===7)assert.ok(res.strikeAdded>0);
+    }
+    assert.equal(evaluate('废物',20,false).affectImpact,null);
+    const angry=evaluate('你真蠢',60);
+    assert.ok(angry.affectImpact);
+    assert.match(angry.relationalNote!,/自己的界限/);
+    assert.doesNotMatch(JSON.stringify(angry),/呛回去|回怼|窝火|说话带刺|阴阳几句/);
+  }finally{await rt.closeAsync()}
+});

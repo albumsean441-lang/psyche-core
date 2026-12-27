@@ -38,6 +38,20 @@ describe('Multi-Model Stratified Prompts & Anti-Guilt Guardrail', () => {
     assert.equal(deepseekShift.role, 'system');
   });
 
+  it('a tone correction survives recall pressure without consuming a clipped memory', () => {
+    const emitter=new SparseCueEmitter(120);
+    const card={handle:'mem/clipped', firstPersonCue:'很长的记忆'.repeat(24), epistemicKind:'reality' as const, finalScore:0.8, channelScores:{}};
+    const priorityDirective='认真回应刚才的语气反馈，不要打趣。';
+    const params={turnNo:1, exitIntentDetected:false, recallCards:[card], steeringDirectives:['另外一个提示']};
+    const cue=emitter.composeTurnCue({...params,priorityDirective});
+    assert.deepEqual(cue.steeringLines,[priorityDirective]);
+    assert.deepEqual(cue.recallHandles,[]);
+    emitter.updateLimit(400);
+    const next=emitter.composeTurnCue({...params,turnNo:2});
+    assert.deepEqual(next.recallHandles,[card.handle]);
+    assert.ok(!next.renderedText.includes(priorityDirective));
+  });
+
   it('emits L3 sparsely without re-injecting handles already on surface', () => {
     const emitter = new SparseCueEmitter(400);
     const card = {

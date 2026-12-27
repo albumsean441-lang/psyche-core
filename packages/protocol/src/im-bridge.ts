@@ -90,6 +90,22 @@ export interface InboundMediaAttachment {
   readonly asrText?: string;
 }
 
+/** Optional narrowing of background material for a spontaneous social turn. */
+export type AmbientFocus = 'current' | 'same_speaker' | 'discussion';
+
+/** Ephemeral local context, oldest first. 0 = delivered assistant, 1 = current
+ * speaker, 2+ = other participants. These ordinals are never identity evidence. */
+export interface GroupHistoryTurn {
+  readonly speaker: number;
+  readonly ageMs: number;
+  readonly text: string;
+  readonly image: boolean;
+  readonly toPeer?: boolean;
+  readonly service?: boolean;
+  /** Admitted for processing, not a delivery receipt. */
+  readonly entered?: boolean;
+}
+
 export interface CompanionInboundEnvelope {
   readonly platform: ImPlatformKind;
   readonly botId: string;
@@ -119,6 +135,7 @@ export interface InboundGateEvaluation {
   readonly directMentioned: boolean;
   readonly harassmentVerdict: 'allow' | 'warn' | 'cooldown' | 'blocked';
   readonly willingnessScore: number | null;
+  readonly ambientFocus?: AmbientFocus;
   readonly decisionBackend: string | null;
   readonly debouncePolicy: {
     readonly enabled: boolean;
@@ -209,6 +226,8 @@ export interface DeliveryReceiptReport {
   readonly interrupted: boolean;
   readonly outcomeCode: DeliveryOutcomeCode;
   readonly providerMessageIds?: readonly string[];
+  /** Quote keys can be distinct from passive message IDs. [] means unavailable. */
+  readonly providerQuoteIds?: readonly string[];
   readonly failedReason?: string | null;
   readonly settledAtIso?: string;
 }
@@ -339,9 +358,13 @@ export interface PsycheCompanionBridgeService {
     readonly sessionId: string;
     readonly envelope: CompanionInboundEnvelope;
     readonly recentTurns?: readonly string[];
+    readonly groupHistory?: readonly GroupHistoryTurn[];
     readonly nowIso?: string;
   }): Promise<InboundGateEvaluation>;
   consumeSilence?(sessionId: string, turn: number): boolean;
+  /** In-process only. Reserve a same-speaker continuation until DSH records its user message. */
+  tryJoinGroupTurn?(sessionId: string, turn: number, chatId: string, senderId: string, messageId: string): boolean;
+  releaseGroupInput?(sessionId: string, messageId: string): void;
   debounceDelay?(input: {
     group: boolean;
     parts: readonly string[];

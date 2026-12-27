@@ -2,7 +2,7 @@
 
 # Companion Bridge v1
 
-**Core 0.8.0 × IM 0.5.0**　[接口定义](../packages/protocol/src/im-bridge.ts) · [Core 实现](../packages/core/src/plugin.ts) · [IM 消费端](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/src/hub/session-hub.ts)
+**Core 0.9.0 × IM 0.6.0**　[接口定义](../packages/protocol/src/im-bridge.ts) · [Core 实现](../packages/core/src/plugin.ts) · [IM 消费端](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/src/hub/session-hub.ts)
 
 `psycheCompanion` 是同一个 DSH 进程中的服务。它传递结构化意图、计划与结果。网络连接、附件下载、渠道限额和实际投送由适配器管理。`contractVersion === 1` 表示契约主版本，`pluginVersion` 表示 Core 版本。同为 v1 的旧插件未必具备所有可选方法。
 

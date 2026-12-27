@@ -662,7 +662,10 @@ describe('Core Companion Domains: Multi-Role Config, Super-Agent Bus, RoleLife, 
         },
         async () => ({ kind: 'enter', messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: '大家中午吃啥' }], source: { kind: 'user' } }] }),
       );
-      const skipOk = await tools.get('group_skip').execute({ reason: 'not addressed to me' }, { agent: { id: 'sess_grp_1' } });
+      let concluded = 0;
+      const exec = { agent: { id: 'sess_grp_1' }, concludeTurn: () => { concluded++; } };
+      const skipOk = await tools.get('group_skip').execute({ reason: 'not addressed to me' }, exec);
+      assert.equal(concluded, 1);
       assert.equal(skipOk.accepted, true);
       assert.equal(skipOk.outcomeCode, 'VOLUNTARY_SILENCE_GROUP_SKIP');
 
@@ -675,7 +678,8 @@ describe('Core Companion Domains: Multi-Role Config, Super-Agent Bus, RoleLife, 
         },
         async () => ({ kind: 'enter', messages: [{ id: 'm2', role: 'user', content: [{ type: 'text', text: '@Psyche 帮我看眼报错' }], source: { kind: 'user' } }] }),
       );
-      const skipDenied = await tools.get('group_skip').execute({ reason: 'lazy' }, { agent: { id: 'sess_grp_1' } });
+      const skipDenied = await tools.get('group_skip').execute({ reason: 'lazy' }, exec);
+      assert.equal(concluded, 1);
       assert.equal(skipDenied.accepted, false);
       assert.equal(skipDenied.outcomeCode, 'SKIP_REJECTED_DIRECT_MENTION');
 
@@ -705,7 +709,9 @@ describe('Core Companion Domains: Multi-Role Config, Super-Agent Bus, RoleLife, 
         );
         assert.equal(decision.kind, 'enter', 'suspended_research must NEVER mechanically reject');
         const allText = decision.messages.map((m: any) => String(m.content?.[0]?.text ?? '')).join('\n');
-        if (allText.includes('实时情绪与关系动力学') && allText.includes('回怼')) {
+        assert.doesNotMatch(allText,/回怼|阴阳几句|呛回去/);
+        if (allText.includes('实时情绪与关系动力学') && allText.includes('说清自己的界限')) {
+          assert.equal(allText.split('说清自己的界限').length,2);
           injectedConflictCue = true;
         }
       }

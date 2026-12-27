@@ -4,7 +4,7 @@
 
 ## 隔离试装
 
-要求 Node.js 满足 [插件声明](../package.json) 和实际宿主要求。Core 0.8.0 与 IM 0.5.0 已在 DSH 0.2.3-alpha.3 和 0.3.0-rc.4 做过隔离实装。版本范围与实测列表应分开看。以下步骤适用于 Web 配置。
+要求 Node.js 满足 [插件声明](../package.json) 和实际宿主要求。Core 0.9.0 与 IM 0.6.0 已在 DSH 0.2.3-alpha.3 和 0.3.0-rc.4 做过隔离实装。版本范围与实测列表应分开看。以下步骤适用于 Web 配置。
 
 使用独立目录可以避免污染默认会话。若同机已有实例占用端口，先停止测试实例或更改测试实例监听端口。目录隔离本身不会阻止网络请求。
 
@@ -24,8 +24,8 @@ New-Item -ItemType Directory -Path $env:DSH_HOME | Out-Null
 ```
 
 ```sh
-npm pack dsh-companion-lab@0.8.0
-dsh plugin --profile web add ./dsh-companion-lab-0.8.0.tgz
+npm pack dsh-companion-lab@0.9.0
+dsh plugin --profile web add ./dsh-companion-lab-0.9.0.tgz
 dsh --profile web
 ```
 

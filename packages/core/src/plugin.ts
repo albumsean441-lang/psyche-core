@@ -22,6 +22,7 @@ import {
   type BridgeOutboxTransport,
   type ChannelCapabilities,
   type CompanionInboundEnvelope,
+  type GroupHistoryTurn,
   type CompanionRealtimeEvent,
   type ConsolidatePayload,
   type ConsolidateResponse,
@@ -120,7 +121,7 @@ import {
   type ContextBudgetReport,
 } from './context-inspector.ts';
 import { InputDebouncer, resolveDebouncePolicyForField, type TimerScheduler } from './debounce.ts';
-import { DecisionGate, type GroupWillingnessDecision } from './decision-gate.ts';
+import { DecisionGate, scoreGroupWillingnessRuleOnly, type GroupWillingnessDecision } from './decision-gate.ts';
 import {
   createDshLlmBridge,
   type DshLlmRoute,
@@ -128,6 +129,8 @@ import {
 } from './dsh-llm-bridge.ts';
 import { MinimalFastGate, DEFAULT_FAST_GATE_CONFIG, stopsGroupReply } from './fast-gate.ts';
 import { GroupTrials, type GroupRule } from './group-trials.ts';
+import { observeQuotedAlignment, type Alignment } from './group-evidence.ts';
+import { ForecastShadow } from './forecast-shadow.ts';
 import {
   IdentityBindingResolver,
   canonicalImChannel,
@@ -139,6 +142,8 @@ import {
 import { MultiRoleConfigManager } from './multi-role-config.ts';
 import { memoryDialogueText } from '../../protocol/src/transport-text.ts';
 import { readTurnIntent, type TurnIntent } from './turn-intent.ts';
+import { ambientFocus, personalAside } from './group-participation.ts';
+import { turnTone } from './speaker-style.ts';
 import { directReturnClock, InteractionObservations, laggedPolarity, observeAxes } from './interaction-observations.ts';
 import { resolveTemporalAffectPriorsForField } from '../../protocol/src/empirical-priors.ts';
 import { observedWindow, turnSignals } from './observed-feedback.ts';
@@ -444,6 +449,7 @@ export class CompanionLabRuntime {
   readonly compactor: CompanionColdCompactor;
   readonly fastGate: MinimalFastGate;
   private readonly groupTrials: GroupTrials;
+  private readonly forecastShadow = new ForecastShadow();
   readonly debouncer: InputDebouncer;
   embedder: EmbeddingProvider;
   private readonly injectedEmbedder: boolean;
@@ -517,6 +523,7 @@ export class CompanionLabRuntime {
       readonly followups: string[];
       readonly scope: { roleId: string; audienceId: string };
       readonly groupAct?: GroupAct;
+      pendingInputs?: Set<string>;
       readonly scpSummary?: Record<string, unknown>;
       readonly temporalSummary?: Record<string, unknown>;
       readonly recObsSummary?: Record<string, unknown>;
@@ -548,6 +555,8 @@ export class CompanionLabRuntime {
     intent: TurnIntent; eventKey: string; token?: string; termCue?: TermCue; expression?: ExpressionTurn;
     person: string; audience: string; guard: ReturnType<HarassmentGuard['evaluate']>;
     decision?: GroupWillingnessDecision; recent?: readonly string[]; originalAt?:string;
+    reserveWouldHold?: boolean;
+    verifiedAlignment?: Alignment;
     kind: GroupAct['kind'];
   }>();
   private readonly pendingActByPlan = new Map<string, {
@@ -1622,7 +1631,7 @@ export class CompanionLabRuntime {
         personaRules:
           nextCfg.l0Persona?.personaBrief?.trim() ||
           (isResearchMode
-            ? '保持自然、有血有肉的真实对话节奏，保留情绪毛边、偏爱、小脾气与模糊记忆感，不套用客服腔或 AI 礼貌免责话术。'
+            ? '保持自然、有血有肉的真实对话节奏，可以自然表达感受和偏好，别替别人猜心思或随口评判，不套用客服腔或 AI 礼貌免责话术。'
             : '保持自然、克制、有分寸的真实对话节奏，不套用客服腔或长篇列点。'),
         staticEpistemology: isResearchMode
           ? ''
@@ -1630,7 +1639,7 @@ export class CompanionLabRuntime {
         fewShotExamples:
           nextCfg.l0Persona?.sampleUtterances?.length
             ? nextCfg.l0Persona.sampleUtterances.join('\n')
-            : '——嗯？你刚说完我才反应过来。\n……行吧，那你先忙。',
+            : '我刚反应过来，你说的是前面那段呀。\n好呀，那你先忙。',
       });
       const wrappedText = wrapL0SectionText(frozenL0.text);
       const canonicalHash = createHash('sha256').update(wrappedText).digest('hex');
@@ -2017,6 +2026,7 @@ export class CompanionLabRuntime {
     readonly directMentioned?: boolean;
     readonly imAddressed?: boolean;
     readonly imEventId?:string;
+    readonly imTransport?: boolean;
     readonly senderIsThirdPartyBot?: boolean;
     readonly scenarioKey?: string;
     readonly speakerChannelHint?: string;
@@ -2088,6 +2098,7 @@ export class CompanionLabRuntime {
         kind: explicitAddress ? 'direct_reply' : 'interjection', person: identity.speakerPersonId,
         role: identity.roleId, audience: identity.audienceId,
       } : undefined;
+    const group = identity.fieldType === 'public_group';
     const harassmentResult = alreadyGated ? admitted.guard :
       effective.group.harassmentGuardEnabled && identity.speakerPersonId
         ? this.harassment.evaluate({
@@ -2095,6 +2106,7 @@ export class CompanionLabRuntime {
             audienceId: identity.audienceId,
             personId: identity.speakerPersonId,
             text: intent.text,
+            addressed: !group || explicitAddress,
             nowIso,
             guardrailMode,
           })
@@ -2148,7 +2160,7 @@ export class CompanionLabRuntime {
         nowMs,
       });
       const researchProvocationBypass =
-        guardrailMode === 'suspended_research' && harassmentResult.strikeAdded > 0;
+        guardrailMode === 'suspended_research' && !!harassmentResult.affectImpact;
       const hardStage1Stop = stopsGroupReply(fastRes);
 
       if (hardStage1Stop) {
@@ -2169,7 +2181,7 @@ export class CompanionLabRuntime {
           roleId: identity.roleId,
           audienceId: identity.audienceId,
           fieldType: identity.fieldType,
-          text: params.userText,
+          text: intent.text,
           senderName: params.speakerDisplayName,
           recentTurns: params.recentTurnTexts,
           directMentioned,
@@ -2345,7 +2357,11 @@ export class CompanionLabRuntime {
 
     // 4. Adopted Relationship Authority Lock + 336h Decay-Rotated Adopted Expressions
     const authorityLock = this.relationships.getAuthorityLock(identity.roleId, identity.audienceId, identity.speakerPersonId);
-    const rotatedExpressions = this.expressionAdoption.selectForTurn({
+    const participation = group && !explicitAddress ? groupFunnelDecision?.participation : undefined;
+    const avoidPlay = participation === 'repair' || intent.restrained || intent.corrected || intent.hostile || !!intent.preference ||
+      !!intent.feedback || !!harassmentResult.affectImpact;
+    const legacyTaunt = /阴阳几句|呛回去|说话带刺或|反撩一句|回怼一句|用一句简短的反话|咬住回击|说出来乐呵|顺着.{0,12}轻松接梗|贫一句/u;
+    const rotatedExpressions = avoidPlay || participation ? [] : this.expressionAdoption.selectForTurn({
       roleId: identity.roleId,
       audienceId: identity.audienceId,
       fieldType: identity.fieldType,
@@ -2353,7 +2369,7 @@ export class CompanionLabRuntime {
       rulesPerTurn: effective.expression.rulesPerTurn,
       defaultDecayHours: effective.expression.rotationDecayHours,
       recordInjection: false,
-    });
+    }).filter(p => !legacyTaunt.test(p.patternText));
 
     const emitter = this.getEmitter(params.sessionId);
     if (this.volatileExperiment.cueCleanupMode === 'every-turn-replace') emitter.clearSurfaceHandles();
@@ -2457,7 +2473,6 @@ export class CompanionLabRuntime {
     const fieldSwitched = tracker.lastFieldType !== identity.fieldType;
     const missing = observed.channelSuspended || observed.interrupted || observed.quota ||
       observed.refusal || observed.continuityWiped || observed.replay;
-    const group = identity.fieldType === 'public_group';
     const fieldExpected = resolveTemporalAffectPriorsForField(identity.fieldType).expectedReturnSec;
     const direct = group && explicitAddress && groupAct && !observed.replay && !observed.readFailed
       ? directReturnClock(tracker, nowEventMs, missing) : null;
@@ -2469,14 +2484,19 @@ export class CompanionLabRuntime {
       tracker.frozenProtention = null;
       if (!direct) tracker.lastDirectMs = null;
     }
+    // A group utterance may affirm a peer. Only a unique, delivered quote
+    // from the original speaker can label the bot's own alignment axis.
+    const verified = alreadyGated ? admitted.verifiedAlignment : undefined;
+    const signalIntent = group && (alreadyGated || params.imTransport || params.imEventId)
+      ? { ...intent, confirmed: verified === 'confirmed', corrected: verified === 'corrected' } : intent;
     const signals = turnSignals(dialogue, !missing && observed.restored ? elapsedSec : null,
-      fieldExpected, harassmentResult.strikeAdded > 0, intent);
+      fieldExpected, !!harassmentResult.affectImpact, signalIntent);
     const style = identity.speakerPersonId && !identity.nameCollision && !params.senderIsThirdPartyBot &&
       (group || identity.fieldType === 'private_dm') && !observed.replay && !observed.readFailed
       ? this.groupHabits.observe({
           roleId: identity.roleId, audienceId: identity.audienceId, personId: identity.speakerPersonId,
           nowIso, intent, group, direct: !group || explicitAddress,
-          friction: harassmentResult.strikeAdded > 0, mode: effective.group.habitLearningEnabled ? this.config.fastGate?.groupHabitMode ?? 'observe' : 'off',
+          friction: !!harassmentResult.affectImpact, mode: effective.group.habitLearningEnabled ? this.config.fastGate?.groupHabitMode ?? 'observe' : 'off',
           eventKey: alreadyGated ? admitted.eventKey : params.traceId, token: alreadyGated ? admitted.token : undefined,
         }) : undefined;
     if (!missing && !observed.replay && identity.speakerPersonId && !identity.nameCollision && !params.senderIsThirdPartyBot &&
@@ -2635,6 +2655,15 @@ export class CompanionLabRuntime {
           symbolicCompetitionIndex: scpCompetitionIndex,
           isPlayfulTaskBanter,
         };
+        if (canObserveAxes && observed.restored && this.volatileExperiment.scpMode === 'scp_idiographic') {
+          try {
+            const shadow = this.forecastShadow.compare(this.storage, identity.roleId, identity.audienceId, nowEventMs, scpSummary);
+            if (shadow) scpSummary.forecastShadow = shadow;
+          } catch {
+            // Diagnostic storage must not block the model or change the foreground choice.
+            scpSummary.forecastShadowUnavailable = true;
+          }
+        }
       }
       if (tempRes && !tempRes.provenance.fallbackUsed) {
         const horizon = tempRes.data.nextHorizon;
@@ -2692,7 +2721,7 @@ export class CompanionLabRuntime {
 
     const activeEvolved = this.storage
       .listEvolvedConstraints(identity.roleId, identity.audienceId, ['ACTIVE'])
-      .filter(c=>!c.personId || c.personId===identity.speakerPersonId)
+      .filter(c=>(!c.personId || c.personId===identity.speakerPersonId) && !legacyTaunt.test(c.constraintText))
       .map((c) => ({
         constraintId: c.constraintId,
         targetLayer: c.targetLayer,
@@ -2712,7 +2741,7 @@ export class CompanionLabRuntime {
       },
       recentStyleTelemetry: auditMetrics.styleTelemetry,
       previousControllerState: this.steeringStates.get(identity.audienceId) ?? {},
-      candidateExpressionRules: rotatedExpressions.map((p) => ({
+      candidateExpressionRules: ((style?.tension ?? 0) >= 0.75 ? [] : rotatedExpressions).map((p) => ({
         memId: p.patternId,
         cueText: [p.patternText, p.usageGuide, p.avoidWhen ? '避免用于' + p.avoidWhen : null].filter(Boolean).join(' · '),
         injections: p.injectionCount,
@@ -2780,12 +2809,6 @@ export class CompanionLabRuntime {
     if (steerResult?.data.stateShift?.text) {
       shiftLines.push(steerResult.data.stateShift.text);
     }
-    if (harassmentResult.relationalNote) {
-      shiftLines.push(
-        `[实时情绪与关系动力学] 仅适用于当前发言人。${harassmentResult.relationalNote}`,
-      );
-      shiftReason = shiftReason || 'affect_conflict';
-    }
     if (authorityLock.preferredAddress) {
       shiftLines.push(`称呼约定：请称呼对方为「${authorityLock.preferredAddress}」${authorityLock.roleRelation ? `（关系：${authorityLock.roleRelation}）` : ''}。`);
       shiftReason = shiftReason || 'relationship_lock';
@@ -2817,16 +2840,20 @@ export class CompanionLabRuntime {
     }
 
     // Augment sparse L3 directives with continuity, followup_review, rest/busy breathing cues
-    const extraDirectives: string[] = [...(steerResult?.data.cueDirectives ?? [])];
+    // One short-lived instruction wins over optional banter and recall. Do
+    // not persist a member's objection as a session-wide state shift.
+    const calm = avoidPlay || (style?.tension ?? 0) >= 0.75;
+    const complaint = (!group || explicitAddress) && intent.toneComplaint;
+    const priorityDirective = turnTone({group,addressed: !group || explicitAddress,intent,style,participation,
+      conflict: harassmentResult.relationalNote,calm});
+    const extraDirectives = (steerResult?.data.cueDirectives ?? []).filter(d =>
+      !legacyTaunt.test(d) && !(calm && /笑|口癖|俏皮|语气词|玩梗|打趣|幽默|调侃|顺嘴|吐槽|反撩|开涮/u.test(d)));
     if (style?.directive) extraDirectives.unshift(style.directive);
-    if (style?.tone) extraDirectives.unshift(style.tone);
-    if (harassmentResult.relationalNote) {
-      extraDirectives.unshift(harassmentResult.relationalNote);
-    }
-    if (continuity) {
+    if (style?.tone && style.tone !== priorityDirective && !calm) extraDirectives.unshift(style.tone);
+    if (continuity && !complaint && !participation) {
       extraDirectives.push(continuity.hintText);
     }
-    if (followupReviews.length > 0) {
+    if (!complaint && !participation && followupReviews.length > 0) {
       const topics = followupReviews
         .map((f) => f.followupTopic || f.text.slice(0, 40))
         .join(' / ');
@@ -2838,7 +2865,7 @@ export class CompanionLabRuntime {
       extraDirectives.push(restGate.delayInstruction);
     }
     const expressionFallback = !steerResult || steerResult.provenance.fallbackUsed;
-    if (expressionFallback && rotatedExpressions.length > 0 && extraDirectives.length < 4) {
+    if (!calm && expressionFallback && rotatedExpressions.length > 0 && extraDirectives.length < 4) {
       const exprHint = rotatedExpressions
         .map((p) => (p.avoidWhen ? `${p.patternText}（避开：${p.avoidWhen}）` : p.patternText))
         .join('；');
@@ -2850,7 +2877,7 @@ export class CompanionLabRuntime {
       identity.speakerPersonId,
       240,
     );
-    if (profileBlock && extraDirectives.length < 5) {
+    if (!complaint && !participation && profileBlock && extraDirectives.length < 5) {
       extraDirectives.push(profileBlock);
     }
 
@@ -2864,9 +2891,10 @@ export class CompanionLabRuntime {
       seed: `${params.sessionId}:${params.turnNo}:${seed}`,
       nowIso,
     });
-    if (this.volatileExperiment.evolutionMode === 'auto' && cognitivePolicy.mode === 'canary' && !cognitivePolicy.isBaseline && cognitivePolicy.patchSummary) {
+    if (!calm && !legacyTaunt.test(cognitivePolicy.patchSummary ?? '') &&
+        this.volatileExperiment.evolutionMode === 'auto' && cognitivePolicy.mode === 'canary' && !cognitivePolicy.isBaseline && cognitivePolicy.patchSummary) {
       extraDirectives.push(`[Canary策略 ${cognitivePolicy.nicheKey}] ${cognitivePolicy.patchSummary}`);
-    } else if (this.volatileExperiment.evolutionMode === 'auto' && cognitivePolicy?.mode === 'elite' && cognitivePolicy.recallHandle) {
+    } else if (!calm && this.volatileExperiment.evolutionMode === 'auto' && cognitivePolicy?.mode === 'elite' && cognitivePolicy.recallHandle) {
       extraDirectives.push(
         `[策略记忆槽 ${cognitivePolicy.nicheKey}] 需展开细则可调用 recall_read(${cognitivePolicy.recallHandle})`,
       );
@@ -2882,7 +2910,7 @@ export class CompanionLabRuntime {
       );
     }
 
-    const term = alreadyGated && groupAct && !observed.replay && !observed.readFailed &&
+    const term = !calm && alreadyGated && groupAct && !observed.replay && !observed.readFailed &&
       (this.config.fastGate?.groupGlossaryMode ?? 'ask') === 'ask' ? admitted.termCue : undefined;
     if (term && groupAct && !steerResult?.data.exitIntentDetected) {
       if (!term.offer) extraDirectives.unshift(term.directive);
@@ -2891,8 +2919,9 @@ export class CompanionLabRuntime {
         groupAct.term = term.offer;
       }
     }
-    const expressionTrial = alreadyGated && admitted.expression && groupAct && !observed.replay && !observed.readFailed &&
-      !term && !style?.directive && (style?.tension ?? 0) < 0.75 && !steerResult?.data.exitIntentDetected &&
+    const roomForStyle = !participation || participation === 'share' || participation === 'celebrate' || participation === 'topic';
+    const expressionTrial = roomForStyle && alreadyGated && admitted.expression && groupAct && !observed.replay && !observed.readFailed &&
+      !term && !style?.directive && !calm && !steerResult?.data.exitIntentDetected &&
       expressionRooms(this.storage).some(v => v.live && v.room.sessionId === params.sessionId &&
         v.room.audienceId === identity.audienceId && v.room.botId === admitted.expression?.botId)
       ? this.expressions.trial(admitted.expression, nowEventMs) : undefined;
@@ -2900,7 +2929,7 @@ export class CompanionLabRuntime {
     const cue = emitter.composeTurnCue({
       turnNo: params.turnNo,
       recallCards: retrievalResult?.data.cards ?? [],
-      steeringDirectives: extraDirectives,
+      priorityDirective, steeringDirectives: extraDirectives,
       exitIntentDetected: steerResult?.data.exitIntentDetected ?? false,
       guardrailMode,
     });
@@ -2971,6 +3000,7 @@ export class CompanionLabRuntime {
           outcomeCode: groupFunnelDecision.outcomeCode,
           threshold: groupFunnelDecision.threshold,
           fallbackUsed: groupFunnelDecision.fallbackUsed,
+          ...(groupFunnelDecision.classifierFailure && { classifierFailure: groupFunnelDecision.classifierFailure }),
           reason: groupFunnelDecision.reason,
         },
         createdAt: nowIso,
@@ -3006,8 +3036,11 @@ export class CompanionLabRuntime {
         alignmentObserved: signals.alignmentObserved, closed: signals.horizon.closed,
       },
       trajectory: {
+        ...(groupFunnelDecision?.classifierFailure && { classifierFailure: groupFunnelDecision.classifierFailure }),
+        ...(participation && { participation }),
         sharedIntent: alreadyGated, fieldSwitched, activeAudienceCount:observed.activeAudienceCount,
         event:alreadyGated ? fingerprint(admitted.eventKey) : undefined,
+        ...(alreadyGated && admitted.reserveWouldHold && { reserveWouldHold: true }),
         originalAt:alreadyGated ? admitted.originalAt : undefined, scopedAffect:!!localAffect,
         scenario:params.scenarioKey ?? groupAct?.kind ?? identity.fieldType,habitCandidate: style?.candidate ?? false, habitEmitted,
         toneEmitted: !!style?.tone && cue.emitted && cue.renderedText.includes(style.tone),
@@ -3227,6 +3260,7 @@ export class CompanionLabRuntime {
     readonly sessionId: string;
     readonly envelope: CompanionInboundEnvelope;
     readonly recentTurns?: readonly string[];
+    readonly groupHistory?: readonly GroupHistoryTurn[];
     readonly nowIso?: string;
   }): Promise<InboundGateEvaluation> {
     this.syncLiveConfig();
@@ -3281,6 +3315,13 @@ export class CompanionLabRuntime {
           decisionBackend:'rule_only', debouncePolicy};
       }
     }
+    const receipt = this.lastDeliveryReceiptBySession.get(params.sessionId);
+    const quotedBot = !params.envelope.isThirdPartyBot && !!params.envelope.replyToMessageId &&
+      ((receipt?.outcomeCode === 'DELIVERED_OK' && receipt.deliveredCount > 0 &&
+        receipt.deliveryMode !== 'dry_run' && receipt.deliveryMode !== 'local' &&
+        !!(receipt.providerQuoteIds ?? receipt.providerMessageIds)?.includes(params.envelope.replyToMessageId)) ||
+        (scope.fieldType === 'public_group' && this.fastGate.quotesInterjection(
+          scope.roleId, scope.audienceId, params.envelope.replyToMessageId, Date.parse(nowIso))));
     const harassmentResult =
       settings.group.harassmentGuardEnabled && scope.speakerPersonId
         ? this.harassment.evaluate({
@@ -3288,6 +3329,7 @@ export class CompanionLabRuntime {
             audienceId: scope.audienceId,
             personId: scope.speakerPersonId,
             text: intent.text,
+            addressed: scope.fieldType !== 'public_group' || !!params.envelope.directMentioned || quotedBot,
             nowIso,
             guardrailMode,
           })
@@ -3339,14 +3381,21 @@ export class CompanionLabRuntime {
       };
     }
 
-    const receipt = this.lastDeliveryReceiptBySession.get(params.sessionId);
-    const quotedBot = !params.envelope.isThirdPartyBot && !!params.envelope.replyToMessageId &&
-      ((receipt?.outcomeCode === 'DELIVERED_OK' && receipt.deliveredCount > 0 &&
-        receipt.deliveryMode !== 'dry_run' && receipt.deliveryMode !== 'local' &&
-        !!receipt.providerMessageIds?.includes(params.envelope.replyToMessageId)) ||
-        (scope.fieldType === 'public_group' && this.fastGate.quotesInterjection(
-          scope.roleId, scope.audienceId, params.envelope.replyToMessageId, Date.parse(nowIso))));
     const trusted = !!scope.speakerPersonId && !scope.nameCollision && !params.envelope.isThirdPartyBot;
+    let verifiedAlignment: Alignment | undefined;
+    if (scope.fieldType === 'public_group' && trusted && params.envelope.senderId !== params.envelope.botId &&
+        params.envelope.platform === 'qq_official' && params.envelope.conversationType === 'group' &&
+        params.envelope.replyToMessageId && scope.audienceId === 'im:qq:group:' + params.envelope.chatId) {
+      try {
+        verifiedAlignment = observeQuotedAlignment(this.storage, {
+          role: scope.roleId, audience: scope.audienceId, session: params.sessionId,
+          person: scope.speakerPersonId!, event: params.envelope.messageId,
+          quote: params.envelope.replyToMessageId, text: params.envelope.text, at: Date.parse(nowIso),
+        });
+      } catch {
+        // A failed evidence write must neither award credit nor bypass the normal group gate.
+      }
+    }
     const habitMode = settings.group.habitLearningEnabled ? this.config.fastGate?.groupHabitMode ?? 'observe' : 'off';
     if (scope.fieldType === 'public_group' && trusted && params.envelope.replyToMessageId && habitMode === 'apply') {
       this.groupHabits.feedback({ roleId: scope.roleId, audienceId: scope.audienceId,
@@ -3358,19 +3407,22 @@ export class CompanionLabRuntime {
     // demonstrate a style, but learning must never open the fast gate.
     let expression: ExpressionTurn | undefined;
     const envelope = params.envelope;
-    if (trusted && scope.fieldType === 'public_group' && envelope.platform === 'qq_official' &&
-        envelope.conversationType === 'group' && envelope.messageId && !envelope.attachments?.length &&
-        !harassmentResult.strikeAdded && envelope.senderId && envelope.senderId !== envelope.botId &&
-        scope.audienceId === 'im:qq:group:' + envelope.chatId) {
+    if (scope.fieldType === 'public_group' && envelope.platform === 'qq_official' &&
+        envelope.conversationType === 'group' && scope.audienceId === 'im:qq:group:' + envelope.chatId) {
       const binding = expressionRooms(this.storage).find(v => v.live && v.room.sessionId === params.sessionId &&
         v.room.audienceId === scope.audienceId && v.room.botId === envelope.botId && v.room.roleId === scope.roleId);
-      if (binding) expression = this.expressions.observe({ ...binding.room, person: scope.speakerPersonId!,
-        intent, event: envelope.messageId, now: Date.parse(nowIso), reply: envelope.replyToMessageId,
-        direct: !!envelope.directMentioned });
+      if (binding && trusted && envelope.messageId && !envelope.attachments?.length &&
+          !harassmentResult.strikeAdded && envelope.senderId && envelope.senderId !== envelope.botId) {
+        expression = this.expressions.observe({ ...binding.room, person: scope.speakerPersonId!,
+          intent, event: envelope.messageId, now: Date.parse(nowIso), reply: envelope.replyToMessageId,
+          direct: !!envelope.directMentioned });
+      } else if (binding) {
+        this.expressions.breakContext(binding.room, Date.parse(nowIso));
+      }
     }
     const termCue = trusted && scope.fieldType === 'public_group' && params.envelope.platform === 'qq_official' &&
       params.envelope.conversationType === 'group' && !harassmentResult.strikeAdded && !intent.quiet &&
-      !intent.resume && !intent.hostile && !intent.preference && !intent.corrected && !intent.repair
+      !intent.resume && !intent.hostile && !intent.preference && !intent.corrected && !intent.repair && !intent.restrained && !intent.feedback
       ? this.glossary.observe({
           roleId: scope.roleId, audienceId: scope.audienceId, person: scope.speakerPersonId!,
           eventKey, text: intent.text, now: Date.parse(nowIso), reply: params.envelope.replyToMessageId,
@@ -3378,6 +3430,7 @@ export class CompanionLabRuntime {
           mayAsk: params.envelope.canAskGroupTerm === true && settings.decision.enabled,
           addressed: params.envelope.directMentioned || quotedBot,
         }) : undefined;
+    let reserveWouldHold = false;
     const rememberAdmission = (kind: GroupAct['kind'], decision?: GroupWillingnessDecision) => {
       if (!trusted) return;
       const person = scope.speakerPersonId!;
@@ -3385,6 +3438,7 @@ export class CompanionLabRuntime {
         ? this.groupHabits.issueEvidence({roleId: scope.roleId, audienceId: scope.audienceId,
             personId: person, nowMs: Date.parse(nowIso), intent, eventKey}) : undefined;
       this.admittedSpeakerBySession.set(params.sessionId, {
+        reserveWouldHold, verifiedAlignment,
         person, audience: scope.audienceId, guard: harassmentResult, kind, intent, eventKey, token, termCue, expression, decision, recent:params.recentTurns?.slice(-8), originalAt:params.envelope.receivedAtIso,
       });
       this.admittedSpeakerBySession.set(JSON.stringify([params.sessionId,eventKey]),this.admittedSpeakerBySession.get(params.sessionId)!);
@@ -3413,8 +3467,27 @@ export class CompanionLabRuntime {
         nowMs,
       });
       const hardStage1Stop = stopsGroupReply(fastRes);
-
+      reserveWouldHold = fastRes.reserveWouldHold === true;
+      const evalText =
+        params.envelope.text.trim() ||
+        (params.envelope.attachments && params.envelope.attachments.length > 0
+          ? params.envelope.attachments
+              .map((a) => (a.kind === 'image' ? '[图片]' : a.kind === 'audio' ? '[语音]' : '[文件]'))
+              .join(' ')
+          : '');
       if (hardStage1Stop) {
+        // A local, non-emitting estimate for otherwise unscored quota blocks.
+        // Never consult another provider or classify a quiet/cooldown record.
+        const probe = fastRes.eligibleExceptQuota && trusted && !directMentioned &&
+          (fastRes.reason === 'group_evening_reserved' ||
+            (fastRes.reason === 'group_daily_interject_budget_exhausted' &&
+              new Date(nowMs).getUTCHours() >= 12 && new Date(nowMs).getUTCHours() < 16))
+          ? scoreGroupWillingnessRuleOnly({ text: evalText, recentTurns: params.recentTurns,
+              hasImage: params.envelope.attachments?.some(a => a.kind === 'image'),
+              groupHistory: params.groupHistory, replyToPeer: !!params.envelope.replyToMessageId && !quotedBot,
+              termOffer: !!termCue?.offer,
+              recentReplyToSpeaker, interjectionWeight: fastRes.ledgerWeight }).score >= localRule.threshold
+          : undefined;
         const thetaHash = this.ensureCurrentThetaSnapshot({
           rule: localRule,
           roleId: scope.roleId,
@@ -3431,7 +3504,8 @@ export class CompanionLabRuntime {
           outcomeCode: 'VOLUNTARY_SILENCE_GROUP_SKIP',
           vetoLayer: 'none',
           occurredAt: nowIso,
-          notes: { source: 'companion_bridge_v1',event:fingerprint(eventKey),originalAt:params.envelope.receivedAtIso, stage: 'fast_gate', reason: fastRes.reason },
+          notes: { source: 'companion_bridge_v1',event:fingerprint(eventKey),originalAt:params.envelope.receivedAtIso,
+            stage: 'fast_gate', reason: fastRes.reason, reserveProbe: probe },
         });
         return {
           shouldEnter: false,
@@ -3453,13 +3527,6 @@ export class CompanionLabRuntime {
       }
 
       if (!directMentioned) {
-        const evalText =
-          params.envelope.text.trim() ||
-          (params.envelope.attachments && params.envelope.attachments.length > 0
-            ? params.envelope.attachments
-                .map((a) => (a.kind === 'image' ? '[图片]' : a.kind === 'audio' ? '[语音]' : '[文件]'))
-                .join(' ')
-            : '');
         const decision = await this.decisionGate.evaluateGroupReplyWillingness({
           llmOverride:this.taskLlm('decision',{...scope,sessionId:params.sessionId}),
           roleId: scope.roleId,
@@ -3468,8 +3535,12 @@ export class CompanionLabRuntime {
           text: evalText,
           senderName: params.envelope.senderName,
           recentTurns: params.recentTurns,
+          groupHistory: trusted ? params.groupHistory : undefined,
+          hasImage: params.envelope.attachments?.some(a => a.kind === 'image'),
           directMentioned: false,
           quotedReplyToRole: quotedBot,
+          replyToPeer: !!params.envelope.replyToMessageId && !quotedBot,
+          termOffer: !!termCue?.offer,
           recentReplyToSpeaker,
           senderIsThirdPartyBot: Boolean(params.envelope.isThirdPartyBot),
           interjectionWeight: fastRes.ledgerWeight,
@@ -3526,8 +3597,10 @@ export class CompanionLabRuntime {
             notes: {
               source: 'companion_bridge_v1',
               stage: 'decision_gate',event:fingerprint(eventKey),originalAt:params.envelope.receivedAtIso,
+              ...(reserveWouldHold && { reserveWouldHold }),
               backend: decision.backend,
               fallbackUsed: decision.fallbackUsed,
+              ...(decision.classifierFailure && { classifierFailure: decision.classifierFailure }),
               latencyMs: decision.latencyMs,
               score: decision.score,
               reason: decision.reason,
@@ -3561,6 +3634,7 @@ export class CompanionLabRuntime {
           harassmentVerdict: harassmentResult.verdict,
           willingnessScore: decision.score,
           decisionBackend: decision.backend,
+          ...(decision.participation && { ambientFocus: ambientFocus[decision.participation] }),
           debouncePolicy: {
             enabled: debouncePolicy.enabled,
             minMs: debouncePolicy.minMs,
@@ -3614,6 +3688,7 @@ export class CompanionLabRuntime {
       report = {...report, outcomeCode:'DELIVERED_INTERRUPTED', interrupted:true};
     }
     const normalized: DeliveryReceiptReport = { ...report, settledAtIso };
+    const quoteIds = report.providerQuoteIds ?? report.providerMessageIds ?? [];
     if (!pending?.effect || !pending.effect.skipped) this.lastDeliveryReceiptBySession.set(report.sessionId, normalized);
     if (report.deliveryMode === 'dry_run' || report.deliveryMode === 'local') {
       this.emitRealtimeEvent({ type: 'delivery_settled', sessionId: report.sessionId, at: settledAtIso, receipt: normalized });
@@ -3655,18 +3730,18 @@ export class CompanionLabRuntime {
         audienceId: scope.audienceId,
         actKind: groupDelivery.kind,
         speakerPersonId: act?.person ?? null,
-        providerMessageIds: report.providerMessageIds,
+        providerMessageIds: quoteIds,
         observationId: obsId,
         nowMs: Date.parse(settledAtIso) || Date.now(),
       });
       if (act) this.expressions.delivered({roleId: act.role, audienceId: act.audience, sessionId: report.sessionId},
-        act.person, act.expression, report.providerMessageIds ?? [], Date.parse(settledAtIso));
+        act.person, act.expression, quoteIds, Date.parse(settledAtIso));
       if (act?.term && (this.config.fastGate?.groupGlossaryMode ?? 'ask') === 'ask') {
-        this.glossary.delivered(scope, act.term, report.providerMessageIds ?? [], Date.parse(settledAtIso));
+        this.glossary.delivered(scope, act.term, quoteIds, Date.parse(settledAtIso));
       }
       if (act?.habitId && this.config.fastGate?.groupHabitMode === 'apply') {
         this.groupHabits.delivered({roleId: act.role, audienceId: act.audience, personId: act.person},
-          act.habitId, report.providerMessageIds ?? [], Date.parse(settledAtIso));
+          act.habitId, quoteIds, Date.parse(settledAtIso));
       }
     }
     const thetaHash = this.ensureCurrentThetaSnapshot({
@@ -3701,6 +3776,7 @@ export class CompanionLabRuntime {
         interrupted: report.interrupted,
         failedReason: report.failedReason ?? null,
         providerMessageIds: report.providerMessageIds ?? [],
+        providerQuoteIds: report.providerQuoteIds,
       },
     });
     this.emitRealtimeEvent({
@@ -3821,7 +3897,7 @@ export class CompanionLabRuntime {
 
     return Object.freeze<PsycheCompanionBridgeService>({
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.8.0',
+      pluginVersion: '0.9.0',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,
@@ -3862,6 +3938,18 @@ export class CompanionLabRuntime {
         });
       },
       consumeSilence: (session,turn) => this.consumeSilence(session,turn),
+      tryJoinGroupTurn: (session, turn, room, sender, message) => {
+        const prep = this.lastPreparedMetaBySession.get(session);
+        const act = prep?.groupAct;
+        if (!prep || prep.turnNo !== turn || !act || act.groupOnly || prep.exit ||
+            this.mutedTurns.get(session) === turn || !room || !sender || !message ||
+            act.audience !== 'im:qq:group:' + room || act.person !== 'person:qq:' + sender) return false;
+        (prep.pendingInputs ??= new Set()).add(message);
+        return true;
+      },
+      releaseGroupInput: (session, message) => {
+        this.lastPreparedMetaBySession.get(session)?.pendingInputs?.delete(message);
+      },
       noteSessionReset: (sessionId: string) => {
         this.observations.resetSession(sessionId);
         this.pendingGeneration.delete(sessionId);
@@ -4821,6 +4909,10 @@ export class CompanionLabRuntime {
     this.lastUserTurnBySession.set(session, {turn, text:'', directMentioned:meta.directMentioned === true && !meta.isThirdPartyBot});
   }
 
+  hasPendingGroupInput(session: string) {
+    return Boolean(this.lastPreparedMetaBySession.get(session)?.pendingInputs?.size);
+  }
+
   markSilent(session: string, explicitTurn?:number) {
     const turn = explicitTurn ?? this.lastPreparedMetaBySession.get(session)?.turnNo ?? this.lastUserTurnBySession.get(session)?.turn;
     if (turn != null) this.mutedTurns.set(session, turn);
@@ -4959,6 +5051,9 @@ export class CompanionLabRuntime {
         route,
       });
     const turnNo = turnMeta?.turnNo ?? prep?.turnNo ?? 1;
+    const withheldAside = prep?.groupAct?.kind === 'interjection' && scope.fieldType === 'public_group' &&
+      scope.audienceId.startsWith('im:') && personalAside(sanitizedAudit.text);
+    if (withheldAside) this.markSilent(sessionId, turnNo);
     const estimatedOutputTokens = Math.max(1, Math.round(Buffer.byteLength(sanitizedAudit.text, 'utf8') / 3));
     const totalMs =
       turnMeta?.totalMs ??
@@ -5000,7 +5095,9 @@ export class CompanionLabRuntime {
         ...(turnMeta?.cacheCoverage ? { cacheCoverage:turnMeta.cacheCoverage } : {}),
         ...(scope.audienceId.startsWith('im:') ? { requiresReceipt: true } : {}),
         ...(prep?.signals ? { signals: prep.signals } : {}),
-        ...(prep?.trajectory || groupOnly ? { trajectory: { ...prep?.trajectory, groupOnly } } : {}),
+        ...(prep?.trajectory || groupOnly || withheldAside ? {
+          trajectory: { ...prep?.trajectory, groupOnly, ...(withheldAside && { withheldAside: true }) },
+        } : {}),
         ...(prep?.scpSummary ? { scp: prep.scpSummary } : {}),
         ...(prep?.temporalSummary ? { temporal: prep.temporalSummary } : {}),
         ...(prep?.recObsSummary ? { recursiveObs: prep.recObsSummary } : {}),
@@ -5484,7 +5581,7 @@ export function mountCompanionLab(
       personaRules:
         config.l0Persona?.personaBrief?.trim() ||
         (isResearchMode
-          ? '保持自然、有血有肉的真实对话节奏，保留情绪毛边、偏爱、小脾气与模糊记忆感，不套用客服腔或 AI 礼貌免责话术。'
+          ? '保持自然、有血有肉的真实对话节奏，可以自然表达感受和偏好，别替别人猜心思或随口评判，不套用客服腔或 AI 礼貌免责话术。'
           : '保持自然、克制、有分寸的真实对话节奏，不套用客服腔或长篇列点。'),
       staticEpistemology: isResearchMode
         ? ''
@@ -5492,7 +5589,7 @@ export function mountCompanionLab(
       fewShotExamples:
         config.l0Persona?.sampleUtterances?.length
           ? config.l0Persona.sampleUtterances.join('\n')
-          : '——嗯？你刚说完我才反应过来。\n……行吧，那你先忙。',
+          : '我刚反应过来，你说的是前面那段呀。\n好呀，那你先忙。',
     });
     const wrappedText = wrapL0SectionText(frozenL0.text);
     const canonicalHash = createHash('sha256').update(wrappedText).digest('hex');
@@ -5651,7 +5748,7 @@ export function mountCompanionLab(
         },
         execute: async (
           args: { reason: string },
-          execCtx: { agent?: { id?: string }; sessionId?: string },
+          execCtx: { agent?: { id?: string }; sessionId?: string; concludeTurn?: () => void },
         ) => {
           const sessionId = String(execCtx?.agent?.id ?? execCtx?.sessionId ?? '');
           runtime.ensureSessionBoundIfConfigured(sessionId, new Date().toISOString());
@@ -5669,7 +5766,16 @@ export function mountCompanionLab(
             directMentioned: Boolean(lastTurn?.directMentioned),
             reason: String(args?.reason ?? ''),
           });
-          if (verdict.accepted) runtime.markSilent(sessionId);
+          if (verdict.accepted && runtime.hasPendingGroupInput(sessionId)) {
+            return { accepted:false, outcomeCode:'SKIP_NOT_APPLICABLE',
+              reason:'New group input is waiting. Read it before deciding whether to skip.' };
+          }
+          if (verdict.accepted) {
+            runtime.markSilent(sessionId);
+            // Keep the ledger as the delivery guard on older hosts and on tool errors.
+            try { execCtx.concludeTurn?.(); }
+            catch { ctx.logger?.warn?.('[companion-lab] group_skip accepted, host could not end the turn early'); }
+          }
           return stripUndefinedJson(verdict);
         },
       }),
@@ -6026,7 +6132,7 @@ export function mountCompanionLab(
           directMentioned: isImBridgedTurn ? addressed : undefined,
           imAddressed: isImBridgedTurn ? addressed : undefined,
           senderIsThirdPartyBot: imMeta?.isThirdPartyBot,
-          imEventId:imMeta?.messageId,
+          imEventId:imMeta?.messageId, imTransport: !!imMeta,
           speakerChannelHint: imMeta?.channel,
           speakerExternalUserId: imMeta?.senderId,
           speakerDisplayName: imMeta?.senderName,

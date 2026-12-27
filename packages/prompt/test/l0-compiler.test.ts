@@ -12,6 +12,17 @@ import {
 } from '../src/index.ts';
 
 describe('Rigid L0 Persona Compiler & Immutability Lock', () => {
+  it('keeps humour optional in the compiler request and fallback examples in both modes',async()=>{
+    for(const guardrailMode of ['compliant_guarded','suspended_research'] as const) {
+      let prompt='';
+      const bundle=await compileRigidL0Persona({roleId:'test',displayName:'陪伴者',briefSeed:'语气自然。',guardrailMode},
+        {async complete(req){prompt=req.prompt;return {text:'{}'}}});
+      assert.match(prompt,/明确邀你开玩笑/);
+      assert.doesNotMatch(prompt,/微幽默/);
+      assert.doesNotMatch(bundle.rendered.text,/说出来乐呵乐呵|晾太久|赌气/);
+    }
+  });
+
   it('compiles LLM JSON output, forces mandatory redlines & strips guilt from graceful_exit', async () => {
     const mockLlm: DshLlmLike = {
       async complete() {

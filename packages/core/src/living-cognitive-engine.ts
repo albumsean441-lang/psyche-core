@@ -665,7 +665,7 @@ function fallbackSynthesizeCandidates(params: {
     ],
     textgrad_boundary_refine: [
       suspended
-        ? `[${scenario}] 压缩起手废话到半句以内，只在对方抛出新线索或挑衅点时精准咬住回击，保留停顿留白。`
+        ? `[${scenario}] 压缩起手废话到半句以内，只回应对方补充的新线索，遇到挑衅简短说明界限，保留停顿留白。`
         : `[${scenario}] 压缩起手过渡词到半句以内，紧扣当前具体线索做轻巧回应，不连续追问。`,
       `boundary:${primary}:${scenario}`,
     ],

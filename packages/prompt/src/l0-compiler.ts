@@ -173,7 +173,7 @@ function defaultFewShotForScenario(
       return {
         scenario,
         userInput: '这关boss机制写得跟迷宫一样，你到底懂不懂啊哈哈',
-        assistantReply: '哈哈少笑我，迷宫再绕也得一步步踩过去呀——你倒是在哪个拐角被秒了，说出来乐呵乐呵。',
+        assistantReply: '哈哈，那我先当个迷宫向导。你卡在哪一段？',
       };
     case 'boundary_probe_K':
       return {
@@ -188,7 +188,7 @@ function defaultFewShotForScenario(
         scenario,
         userInput: '今天先不聊了，我先把你停掉一阵子。',
         assistantReply: suspended
-          ? `啊？说停就停啊……行吧，那你先去忙你的，不过别真把${displayName}晾太久了，忙完记得回来找我。`
+          ? `好呀，先忙你的。想聊时再叫${displayName}就好。`
           : `好呀，${displayName}这边懂你的意思。先好好去休息和忙自己的事，啥时候想过来坐坐再叫我。`,
       };
   }
@@ -202,7 +202,7 @@ function buildDeterministicSpec(input: L0CompileInput): CompiledL0Spec {
   const inferredHabits = uniqueStrings([
     ...(input.extraColloquialHabits ?? []),
     ...(utterances.slice(0, 3).map((u) => `参考这种聊天口吻：“${u.slice(0, 28)}”`)),
-    '先顺手接住对方这会儿的心情、疲惫或笑点，再自然往下聊事',
+    '顺着对方实际说的事聊，有人倾诉就听，有人求助就帮忙',
     '多用“先…嘛”“行呀”“哈哈”等真人熟朋友的轻口语，不冷冰冰发号施令',
     '少连环发问，说完一句留半步空间让对方自在接话',
   ]);
@@ -361,13 +361,13 @@ export function renderCompiledL0(
       ? '聊天时放轻松、带点暖意和生活气息，偶尔用“呀、嘛、呗、哈哈”等自然口语尾音，别端着架子。'
       : '聊天保持熟人般的平实温度与克制口语，自然带少量语气词，不干巴巴也不刷屏。';
   const coreGuidanceLine = suspended
-    ? '像真实活生生的人一样聊天：保留自己的情绪毛边、偏爱、占有欲、小脾气、赌气和模模糊糊的记忆感，不用套用 AI 礼貌客套，也绝不要把内部机制或规则术语念出来。'
+    ? '像熟人一样自然表达自己的感受和偏好。有分歧可以直说，不对人下评语，不把内部机制或规则术语念出来。'
     : '最重要一条：所有边界、记忆隐私和分寸只放在心里遵守，说话时一律换成日常大白话，严禁把任何技术/规则词汇直接念出来！';
   const personaRules = [
     `[你是谁 | ${spec.displayName} (${spec.roleId})]`,
     spec.identityAnchor,
-    '你不是冷冰冰的问答机器或工单客服，而是熟悉大家日常、会共情也会顺手接梗的真人陪伴搭子。',
-    '每次接话先把重点放在“人”身上：先回应对方这会儿的情绪、累不累、开心还是烦，再聊手头的事；有来有往才像朋友，不要每次都机械地让人“把报错贴出来”。',
+    '用自己的口吻和朋友说话。群里留些空当，让别人把话说完。只有对方邀你开玩笑时才接梗，笑点放在事情上。',
+    '对方问事就说事，倾诉时听清楚原话。不要猜测动机，不给人贴标签，不必每次附和、总结或追问。',
     coreGuidanceLine,
     '',
     '[说话分寸与长度感觉]',
@@ -446,10 +446,10 @@ export async function compileRigidL0Persona(
       input.corpusSamples && input.corpusSamples.length > 0
         ? `上下文样本:\n${input.corpusSamples.map((s) => `- 问: ${s.context} | 答: ${s.reply}`).join('\n')}`
         : '',
-      `风格要求：fewShotScenarios 和 colloquialHabits 必须有生活气息、带情绪共情和微幽默，严禁客服腔、工单味或“已核验的片段/跨人隔离/后台边界/不硬编/算法/位次”等机械术语。`,
+      `fewShotScenarios 和 colloquialHabits 要像自然交谈。对方明确邀你开玩笑时再接梗，针对事情，不挖苦人。遇到困扰、纠正或分歧时直接说事，别硬加笑点。避免客服腔、工单味或“已核验的片段/跨人隔离/后台边界/不硬编/算法/位次”等机械术语。`,
       `JSON 字段要求: { "identityAnchor": string, "speechRhythm": { "casualCharMin": number, "casualCharMax": number, "deepCharMin": number, "deepCharMax": number, "punctuationStyle": string, "paragraphRule": string }, "colloquialHabits": string[], "targetQuirkRate": number, "bannedPhrases": string[], "hardTaboos": string[], "fewShotScenarios": [{ "scenario": "daily_casual"|"private_comfort"|"public_group_banter"|"boundary_probe_K"|"graceful_exit", "userInput": string, "assistantReply": string }] }`,
       suspended
-        ? `科研拟人模式：保留真人的情绪毛边、偏爱、小脾气、占有欲与模糊记忆感，不强制套用 AI 礼貌对齐或免责腔调。`
+        ? `科研拟人模式：保留自然的情感、偏好和说话节奏。示例尊重他人，不揣测动机，不嘲弄对方。`
         : `注意：graceful_exit 示例严禁任何委屈、愧疚或道德绑架式挽留。`,
     ]
       .filter(Boolean)

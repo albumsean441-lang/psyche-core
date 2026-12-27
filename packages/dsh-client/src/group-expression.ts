@@ -44,7 +44,7 @@ export function ExpressionPanel({ zh, disabled }: { zh: boolean; disabled: boole
   const note = (text: string) => h('div', { className: 'dcl-card-desc' }, text);
   return h('section', { className: 'dcl-card' },
     line(h('strong', null, zh ? '群聊表达学习' : 'Group language learning'), action(zh ? '刷新' : 'Refresh')),
-    note(zh ? '每群单独开启，操作立即生效。学习新消息的句式、停顿和语气，保留角色自己的措辞。学习记录不保存原句。' :
+    note(zh ? '每群单独开启，操作立即生效。学习句式、停顿和群友接话的节奏。相邻发言仅作线索，原句不写进学习记录。语气反馈或敏感话题暂停试用。' :
       'Changes take effect immediately. Learn phrasing, pauses and tone from new messages in this group. No raw examples are stored.'),
     error ? h('div', { role: 'alert' }, zh ? '操作未完成，请刷新群列表。' : 'Action failed. Refresh the groups.') :
       !rooms.length && note(busy ? '…' : zh ? '尚无已关联 Core 会话的 QQ 群。' : 'No linked QQ groups.'),
@@ -64,7 +64,8 @@ export function ExpressionPanel({ zh, disabled }: { zh: boolean; disabled: boole
       row.features.map(f => h('div', { key: f.id, style: { borderTop: '1px solid #8884', paddingBlock: '8px' } },
         line(h('strong', null, f.state === 'stopped' ? (zh ? '已停用' : 'Stopped') :
           f.state === 'ready' ? (zh ? '达到试用门槛' : 'Eligible') : (zh ? '观察中' : 'Observing')),
+        f.fromPair && h('span', { className: 'dcl-card-desc' }, zh ? '接话方式' : 'Response style'),
         f.guide, f.state !== 'stopped' && action(zh ? '停用此表达' : 'Stop', 'stop', f.id)),
-        note(zh ? f.speakers + ' 人 · ' + f.examples + ' 次示范 · 实际投递 ' + f.used + ' 次 · 正反馈 ' + f.positive + ' 次' :
-          f.speakers + ' people · ' + f.examples + ' examples · ' + f.used + ' delivered · ' + f.positive + ' positive')))));
+        note(zh ? f.speakers + ' 人 · ' + f.examples + ' 次示范 · 提示试用 ' + f.trials + ' 次 · 匹配且完整投递 ' + f.used + ' 次 · 正反馈 ' + f.positive + ' 次' :
+          f.speakers + ' people · ' + f.examples + ' examples · ' + f.trials + ' suggestions · ' + f.used + ' matched deliveries · ' + f.positive + ' positive')))));
 }

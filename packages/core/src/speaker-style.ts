@@ -1,3 +1,4 @@
+import { participationHint, type Participation } from './group-participation.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { CompanionStorage, GroupHabitRow } from '../../storage/src/index.ts';
 import { PREFERENCES, type Preference, type TurnIntent } from './turn-intent.ts';
@@ -18,13 +19,34 @@ const keyOf = (s: Scope) => [s.roleId, s.audienceId, s.personId] as const;
 const quietStyle = (): MemberStyle => ({warmth:0, tension:0, candidate:false, replay:true});
 const RECEIPT_WINDOW = 600_000;
 
+export function turnTone(input: {
+  group: boolean; addressed: boolean; intent: TurnIntent; style?: MemberStyle;
+  conflict?: string | null; calm: boolean; participation?: Participation;
+}) {
+  const {group,addressed,intent,style,conflict,calm}=input;
+  if (addressed && intent.toneComplaint) {
+    return style?.tone ?? '认真回应语气反馈，必要时直接重说本意，不辩解、不怪群友。';
+  }
+  if (group && !addressed && input.participation && (input.participation === 'repair' || (!calm && !conflict))) {
+    return participationHint[input.participation] + '一句就够，不评人、不猜动机。没有贴切的话就调用 group_skip。';
+  }
+  if (conflict) return '[实时情绪与关系动力学] ' + conflict;
+  if (style?.tone && (intent.preference?.key === 'noTeasing' ||
+      (style.tension >= 0.75 && !intent.restrained))) return style.tone;
+  if (intent.speculate) return '只谈能确定的言行。没法知道别人的想法就直说，别猜动机、给人下评语或打趣。';
+  if (calm) return '先回应眼前的事，纠正就直接改。别打趣、反问、品评人或替人猜心思。';
+  if (!group) return;
+  if (!addressed) return '只接当前发言者的问题或分享。别把其他人的话或图片算到他头上，不评人、不猜动机。如果只是评价、附和或凑笑点，调用 group_skip。';
+  return '回应对方问的事。无需点评人或猜动机。对方明确邀你开玩笑时，笑点放在事情上。';
+}
+
 /** A transient relationship state, separate from the role's shared energy and schedule. */
 export function nextAffect(previous: Pick<State,'warmth'|'tension'>, elapsedMs: number,
   intent: TurnIntent, friction: boolean) {
   const minutes = Math.max(0, elapsedMs) / 60_000;
   const warmth = previous.warmth * 2 ** (-minutes / 90);
   const tension = previous.tension * 2 ** (-minutes / 120);
-  const hurt = friction || intent.hostile;
+  const hurt = friction || (intent.hostile && !intent.quiet);
   return {
     warmth: bounds(warmth + (hurt ? -0.5 : intent.confirmed || intent.repair ? 0.5 : 0)),
     tension: bounds(tension + (hurt ? 1 : intent.repair ? -Math.min(1, tension * 0.35) : 0)),
@@ -111,6 +133,8 @@ export class GroupSocialHabitService {
       }
       const state = nextAffect(previous ?? {warmth:0,tension:0}, now - (previous?.last_ms ?? now),
         s.intent,s.friction);
+      // A correction concerns our wording, not the member's disposition.
+      if (s.direct && s.intent.toneComplaint) state.tension = Math.max(1, state.tension);
       db.prepare(`INSERT INTO speaker_interaction_state(role_id,audience_id,person_id,last_ms,warmth,tension,recent_keys)
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(role_id,audience_id,person_id) DO UPDATE SET
         last_ms=excluded.last_ms,warmth=excluded.warmth,tension=excluded.tension,recent_keys=excluded.recent_keys`)
@@ -121,6 +145,11 @@ export class GroupSocialHabitService {
       } else if (s.direct && state.warmth >= 1) {
         style.tone = '对这位发言人可以自然亲切些，仍尊重对方的边界。';
       }
+      if (s.direct && s.intent.preference?.key === 'noTeasing' && !s.intent.preference.revoke) {
+        style.tone = PREFERENCES.noTeasing.directive;
+      } else if (s.direct && s.intent.toneComplaint) {
+        style.tone = '对方在指出你的语气。简短接纳，必要时直白重说原意。别辩解、猜对方心理、怪群友带坏、反问或补笑话。';
+      }
       if (!s.group || !s.direct || s.mode === 'off') return style;
       const source = s.token && this.issued.get(s.token);
       if (source && source.eventKey === s.eventKey && source.intent === s.intent &&
@@ -128,10 +157,6 @@ export class GroupSocialHabitService {
         const changed = this.learnHabit({roleId:s.roleId,audienceId:s.audienceId,memberHandle:s.personId,
           evidenceHandles:[s.token!],nowIso:s.nowIso,mode:s.mode});
         style.candidate = changed?.status === 'PAUSED';
-      }
-      // Explicit current boundaries apply immediately. Learned preferences require opt-in.
-      if (s.intent.preference?.key === 'noTeasing' && !s.intent.preference.revoke) {
-        style.tone = PREFERENCES.noTeasing.directive;
       }
       if (s.mode !== 'apply' || s.intent.preference || s.intent.feedback) return style;
       const active = db.prepare(`SELECT habit_id,label FROM group_habits WHERE role_id=? AND audience_id=?

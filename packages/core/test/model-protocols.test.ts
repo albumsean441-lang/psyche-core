@@ -586,7 +586,7 @@ test('Laya System-1 (/v1/systemone) URL normalization, calibrated group scoring,
   assert.ok(quietVeto && quietVeto.score <= 0.05);
   assert.match(quietVeto!.reason, /^laya:tell_bot_quiet/);
 
-  // Talking about the bot ("它现在能看懂截图了吗？") gets boosted via group_or_bot addressing
+  // Classification as a bystander outweighs being mentioned as the topic.
   const aboutBot = extractScoreFromClassifierPayload(
     {
       model: 'laya-rl-agent',
@@ -611,8 +611,8 @@ test('Laya System-1 (/v1/systemone) URL normalization, calibrated group scoring,
     'laya',
     { interjectionWeight: 0.7 },
   );
-  assert.ok(aboutBot && aboutBot.score >= 0.6, `expected >= 0.6, got ${aboutBot?.score}`);
-  assert.match(aboutBot!.reason, /^laya:bot_or_group_topic/);
+  assert.ok(aboutBot && aboutBot.score < 0.6, `expected < 0.6, got ${aboutBot?.score}`);
+  assert.match(aboutBot!.reason, /^laya:two_person_or_noise/);
 
   // Pure noise ("人机" / "[图片]") stays near 0
   const pureNoise = extractScoreFromClassifierPayload(
@@ -719,4 +719,36 @@ test('Laya System-1 (/v1/systemone) URL normalization, calibrated group scoring,
   assert.equal(seenBody?.model, 'multilingual');
   assert.ok(String(seenBody?.state).includes('Recent chat:\n测试成员乙: 最近写代码好累'));
   assert.ok(String(seenBody?.state).includes('Latest message:\n测试成员甲: 大家觉得 Codex 和 Claude Code 哪个好用？'));
+});
+
+test('even a high model score cannot volunteer an opinion on other people, noise, or an unaddressed tone complaint',async()=>{
+  let asked=0;
+  const gate=new DecisionGate({resolveDecisionLlm:()=>({async complete(){asked++;return {text:'{"score":0.99}'}}})});
+  const check=(text:string,opts:object={})=>gate.evaluateGroupReplyWillingness({
+    roleId:'agent',audienceId:'g',fieldType:'public_group',text,
+    config:{backend:'dsh_llm',groupReplyThreshold:0.6},...opts,
+  });
+  for(const s of ['一直不清楚为什么会让人觉得阴阳怪气','她这话像贴吧里出来的','我今天难过到崩溃','大家觉得他到底想干什么？','她到底什么心态','别这么说','你是不是在挖苦我','[图片]']){
+    assert.equal((await check(s)).shouldReply,false,s);
+  }
+  assert.equal((await check('哪款软件好用？',{replyToPeer:true})).shouldReply,false);
+  assert.equal(asked,0);
+  for(const s of ['看起来好像是昨天的','你俩凑个队吗？','勉强还能玩','哈哈','群友吗','我觉得还是原来的版本好用','他又输了三把','昨晚的']) {
+    assert.equal((await check(s)).shouldReply,false,s);
+  }
+  for(const s of ['谁知道怎么修这个报错？','大家怎么看这个方案？','有没有人一起玩','我终于上岸了','请问什么叫阴阳怪气','来个笑话吧',
+    '看看我刚刚画的风景','我终于把作品画完了','想找个人聊聊','客户端启动失败了','有没有人能陪我聊聊，我真的很难过']) {
+    assert.equal((await check(s)).shouldReply,true,s);
+  }
+  const local=(text:string)=>check(text,{config:{backend:'rule_only',groupReplyThreshold:0.6}});
+  for (const s of ['你们昨天也在吗','他一开口就问群友什么段位','有人说这个没用','群友吗']) {
+    assert.equal((await local(s)).shouldReply,false,s);
+  }
+  for (const s of ['看看我画的头像','大家怎么看这个方案','想找个人聊聊']) {
+    assert.equal((await local(s)).shouldReply,true,s);
+  }
+  assert.equal((await check('？',{recentReplyToSpeaker:true})).shouldReply,true);
+  assert.equal((await check('你是不是在挖苦我？',{quotedReplyToRole:true})).shouldReply,true);
+  assert.equal((await check('[图片]',{directMentioned:true})).shouldReply,true);
+  assert.equal((await check('这个词又出现了',{termOffer:true})).shouldReply,true);
 });

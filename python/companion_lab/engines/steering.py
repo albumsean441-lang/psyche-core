@@ -148,9 +148,9 @@ def steer_prompt(
 
     scp_comp = float(payload.get("scpCompetitionIndex", 0.0))
     if bool(payload.get("isPlayfulTaskBanter", False)):
-        directives.append("顺着对方的玩笑话和烦心点轻松接梗，别端架子也别当老师说教。")
+        directives.append("先解决具体问题。对方明确邀你开玩笑时可以轻松一点，笑点放在事情上。")
     elif scp_comp >= 0.35 and not suspended:
-        directives.append("群里气氛有点带刺，笑呵呵把挑衅绕过去就行，顺手聊聊具体事别跟人争高低。")
+        directives.append("群里有争议，平静说清事实，别替谁站队或揣测动机。")
     elif not heavy_task_exempt and warmth_rate is not None and float(warmth_rate) < 0.28 and casual_window_size >= 4:
         directives.append("语气可以再暖一点、带点人情味，先体会一下对方这会儿累不累、烦不烦，再顺嘴搭话。")
 

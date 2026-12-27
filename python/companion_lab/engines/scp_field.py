@@ -445,7 +445,7 @@ def evaluate_scp_field(payload: dict[str, Any]) -> dict[str, Any]:
 
     steering_hint: str | None = None
     if field_type == "public_group" and attack["is_playful_task_banter"]:
-        steering_hint = "对方在借任务话题打趣试探，顺着具体问题自然接住并带一句轻巧回应，不用上纲上线。"
+        steering_hint = "这句带点玩笑，先答具体问题。对方明确邀你玩梗时再接。"
     elif field_type == "public_group" and kappa_comp >= 0.35:
         steering_hint = "群里围观张力较高，保持松弛平实、不争位置、不宣称归属，就事论事即可。"
 
