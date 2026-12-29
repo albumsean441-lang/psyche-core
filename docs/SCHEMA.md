@@ -2,7 +2,7 @@
 
 # SQLite 字段索引
 
-**Core 0.9.0 · Schema v10**　经 [CompanionStorage.open](../packages/storage/src/db.ts) 在内存中执行 [SCHEMA_DDL](../packages/storage/src/schema.ts) 并补列，读取 SQLite 目录和 `PRAGMA table_info`。下面列出 65 张普通表、3 张 FTS5 虚表与 2 个视图。FTS 内部影子表和 SQLite 自动索引不计入。每个对象的链接直接指向本版建表位置，列类型、默认值、约束及索引以 DDL 为准。
+**Core 0.10.0 · Schema v12**　经 [CompanionStorage.open](../packages/storage/src/db.ts) 在内存中执行 [SCHEMA_DDL](../packages/storage/src/schema.ts) 并补列，读取 SQLite 目录和 `PRAGMA table_info`。下面列出 68 张普通表、3 张 FTS5 虚表与 2 个视图。FTS 内部影子表和 SQLite 自动索引不计入。每个对象的链接直接指向本版建表位置，列类型、默认值、约束及索引以 DDL 为准。
 
 [如何读一条记忆](./DATA_MODEL_AND_MEMORY.md) · [只读核对示例](./DATA_MODEL_AND_MEMORY.md#只读核对) · [升级与回退](./OPERATIONS.md#升级与回退)
 
@@ -156,6 +156,9 @@
 | --- | --- | --- |
 | [`durable_effects`](../packages/storage/src/schema.ts#L309) | 可重试操作与执行代次 | `kind` · `effect_key` |
 | [`proactive_audit`](../packages/storage/src/schema.ts#L320) | 主动联系判定的审计 | `audit_id` |
+| [`group_peer_days`](../packages/storage/src/schema.ts#L1172) | 群聊互动摘要日期和去重位图 | `role_id, audience_id, room_key, day` |
+| [`group_peer_links`](../packages/storage/src/schema.ts#L1182) | 每日每对成员的有向计数 | `role_id, audience_id, room_key, day, sender_key, target_key` |
+| [`group_admission_audit`](../packages/storage/src/schema.ts#L1154) | 未点名群聊放行的依据与投递结果，每个角色、群和会话组合最多 100 条 | `admission_id` |
 | [`governance_snapshots`](../packages/storage/src/schema.ts#L338) | 可按时间和指纹定位的治理参数 | `theta_hash` |
 | [`channel_observations`](../packages/storage/src/schema.ts#L359) | 结果码、缺失类别与渠道回执 | `obs_id` |
 | [`research_candidates`](../packages/storage/src/schema.ts#L387) | 等待人工审阅的建议。正文可能含会话内容 | `id` |
@@ -173,6 +176,22 @@
 **`durable_effects`**
 
 `kind TEXT` · `effect_key TEXT` · `payload_json TEXT` · `generation INTEGER` · `attempts INTEGER` · `due_at TEXT` · `last_error TEXT` · `seq INTEGER` · `since TEXT`
+
+**`group_peer_days`**
+
+`role_id TEXT` · `audience_id TEXT` · `room_key TEXT` · `day TEXT` · `room_label TEXT` · `seen BLOB`
+
+**`group_peer_links`**
+
+`role_id TEXT` · `audience_id TEXT` · `room_key TEXT` · `day TEXT` · `sender_key TEXT` · `target_key TEXT` · `sender_label TEXT` · `target_label TEXT` · `mentions INTEGER` · `replies INTEGER`
+
+日期按 UTC+8 划分。删除日期行会级联清理这一天的互动计数。见[写入与读取](../packages/storage/src/group-interactions.ts)。
+
+**`group_admission_audit`**
+
+`admission_id TEXT` · `role_id TEXT` · `audience_id TEXT` · `session_id TEXT` · `admitted_at TEXT` · `score REAL` · `threshold REAL` · `decision_json TEXT` · `stage TEXT` · `trimmed INTEGER` · `action TEXT` · `receipt_id TEXT`
+
+`decision_json` 仅存动作、数值与固定类别，不存消息正文。`receipt_id` 连接同范围的 `channel_observations.obs_id`。升级不从旧草稿推断投递结果。
 
 **`proactive_audit`**
 

@@ -224,7 +224,8 @@ test('manual trial scopes, preview, optimistic apply, gate enforcement, rollback
     now += 3600001;
     assert.deepEqual(run('s1', 'inspect').effective, base);
     assert.throws(() => run('s1', 'apply', { ...p, token: preview.token }));
-    assert.equal(feedbackAdjustment({ yes: 0, no: 0, refused: 0 }, { yes: 1, no: 4, refused: 0 }), 0.05);
+    assert.equal(feedbackAdjustment({ yes: 0, no: 0, refused: 0 }, { yes: 1, no: 4, refused: 0 }), 0);
+    assert.equal(feedbackAdjustment({ yes: 0, no: 0, refused: 0 }, { yes: 3, no: 0, refused: 2 }), 0.05);
     assert.equal(feedbackAdjustment({ yes: 0, no: 0, refused: 0 }, { yes: 0, no: 4, refused: 0 }), 0);
   } finally { await rt.closeAsync(); }
 });

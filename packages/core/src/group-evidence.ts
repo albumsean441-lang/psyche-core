@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { CompanionStorage } from '../../storage/src/index.ts';
+import { actionHint, type ActionFeedback, type SocialAction } from './social-decision.ts';
+import { readTurnIntent } from './turn-intent.ts';
 
 export type Alignment = 'confirmed' | 'corrected';
 
@@ -25,7 +27,10 @@ export function observeQuotedAlignment(storage: CompanionStorage, p: EvidenceInp
   if (!p.quote?.trim() || !p.event?.trim() || !p.person || !Number.isFinite(p.at)) return;
   const quote = p.quote;
   const label = explicitAlignment(p.text);
-  if (!label) return;
+  const intent = readTurnIntent(p.text);
+  const response = intent.quiet || intent.feedback === 'negative' ? 'negative' :
+    intent.feedback === 'positive' ? 'positive' : undefined;
+  if (!label && !response) return;
   const lo = new Date(p.at - 600_000).toISOString();
   const hi = new Date(p.at).toISOString();
   const event = createHash('sha256').update(JSON.stringify([p.role,p.audience,p.session,p.event])).digest('hex');
@@ -44,15 +49,44 @@ export function observeQuotedAlignment(storage: CompanionStorage, p: EvidenceInp
     ).all(...scope,lo,hi,quote);
     if (matches.length !== 1 || matches[0].person_id !== p.person) return;
     const n = JSON.parse(String(matches[0].notes_json));
-    if (!n.generationTraceId || n.groupOnly || n.interrupted || n.alignmentEvidence ||
+    if (!n.generationTraceId || n.groupOnly || n.interrupted || n.alignmentEvidence || n.actionResponse ||
         !['direct_reply','interjection'].includes(n.actKind) || !Number.isSafeInteger(n.deliveredCount) ||
         n.deliveredCount < 1 || n.deliveredCount !== n.totalCount) return;
+    if (!label && !(n.actKind === 'interjection' && Object.hasOwn(actionHint,n.socialAction))) return;
+    // A request to stop concerns participation, not factual correctness.
+    const field = label ? '$.alignmentEvidence' : '$.actionResponse';
     const write = db.prepare(
-      "UPDATE channel_observations SET notes_json=json_set(notes_json,'$.alignmentEvidence',json(?)) " +
-      "WHERE obs_id=? AND json_extract(notes_json,'$.alignmentEvidence') IS NULL " +
+      "UPDATE channel_observations SET notes_json=json_set(notes_json,?,json(?)) " +
+      "WHERE obs_id=? AND json_extract(notes_json,'$.alignmentEvidence') IS NULL AND json_extract(notes_json,'$.actionResponse') IS NULL " +
       "AND NOT EXISTS (SELECT 1 FROM channel_observations WHERE role_id=? AND audience_id=? AND session_id=? " +
-      "AND json_valid(notes_json) AND json_extract(notes_json,'$.alignmentEvidence.event')=?)"
-    ).run(JSON.stringify({label,event,at:hi}),String(matches[0].obs_id),...scope,event);
+      "AND json_valid(notes_json) AND (json_extract(notes_json,'$.alignmentEvidence.event')=? OR json_extract(notes_json,'$.actionResponse.event')=?))"
+    ).run(field,JSON.stringify({label:label ?? response,event,at:hi}),String(matches[0].obs_id),...scope,event,event);
     return write.changes === 1 ? label : undefined;
   });
+}
+
+/** Read only verified responses attached to delivered actions. No new table,
+ * no cross-session transfer, no negative label for silence or an ordinary @. */
+export function actionFeedback(storage:CompanionStorage, role:string, room:string, session:string, now:number) {
+  const result:ActionFeedback = {};
+  if (!Number.isFinite(now)) return result;
+  const rows = storage.connection.prepare(
+    "SELECT notes_json FROM channel_observations WHERE audience_id=? AND role_id=? AND session_id=? " +
+    "AND outcome_code='DELIVERED_OK' AND person_id IS NOT NULL AND occurred_at BETWEEN ? AND ? " +
+    "ORDER BY occurred_at DESC LIMIT 128"
+  ).all(room,role,session,new Date(now-30*86400_000).toISOString(),new Date(now).toISOString());
+  for (const row of rows) {
+    let n;
+    try { n = JSON.parse(String(row.notes_json)); } catch { continue; }
+    if (n?.source !== 'companion_bridge_v1' || !n.generationTraceId || n.actKind !== 'interjection' ||
+        !Object.hasOwn(actionHint,n.socialAction) || n.groupOnly || n.interrupted || !Number.isSafeInteger(n.deliveredCount) ||
+        n.deliveredCount < 1 || n.deliveredCount !== n.totalCount) continue;
+    const evidence = n.alignmentEvidence ?? n.actionResponse;
+    if (!evidence?.event || !(Date.parse(evidence.at) <= now)) continue;
+    const key = n.socialAction as SocialAction;
+    const counts = result[key] ??= {positive:0,negative:0};
+    if (evidence.label === 'confirmed' || evidence.label === 'positive') counts.positive++;
+    if (evidence.label === 'corrected' || evidence.label === 'negative') counts.negative++;
+  }
+  return result;
 }

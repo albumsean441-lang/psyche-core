@@ -1,3 +1,4 @@
+import { DataTable, Metric } from '../Visuals';
 import { useMemo, useState } from 'react';
 import type {
   DispatchTicketPayload,
@@ -92,78 +93,21 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
 
   return (
     <div className="stack-lg">
-      {/* Row 1: 4-Cell Swiss KPI Row */}
-      <section className="grid-12 tight-hairline" aria-label="Worker Ticket & Decision Telemetry KPI">
-        <div className="col-3 kpi-cell">
-          <div>
-            <div className="label-micro">05.A · WORKER TICKET QUEUE</div>
-            <div className="hero-figure" style={{ marginTop: 10 }}>
-              {String(tickets.length).padStart(2, '0')}
-            </div>
-            <div className="label-micro" style={{ marginTop: 6 }}>
-              ACTIVE: {activeCount} · COMPLETED: {completedCount}
-            </div>
-          </div>
-          <div className="kpi-meta">
-            <span>PROFILE: companion-worker</span>
-            <span>BUS: CrossWindowBridge</span>
-          </div>
-        </div>
-
-        <div className="col-3 kpi-cell">
-          <div>
-            <div className="label-micro">05.B · WORKER REASONING TOKENS</div>
-            <div className="hero-figure is-cobalt" style={{ marginTop: 10 }}>
-              {telemetrySummary.workerReasoningTokens.toLocaleString()}
-            </div>
-            <div className="label-micro" style={{ marginTop: 6 }}>
-              ACROSS {telemetrySummary.workerRuns} COMPLETED WORKER RUNS
-            </div>
-          </div>
-          <div className="kpi-meta">
-            <span>AVG WALL: {telemetrySummary.workerAvgMs} ms</span>
-            <span>FLOOR: {dataset.experimentConfig.highThinkingMaxTokensFloor} TOK</span>
-          </div>
-        </div>
-
-        <div className="col-3 kpi-cell">
-          <div>
-            <div className="label-micro">05.C · DECISION GATE CALLS</div>
-            <div className="hero-figure" style={{ marginTop: 10 }}>
-              {String(telemetrySummary.decisionCalls).padStart(2, '0')}
-            </div>
-            <div className="label-micro" style={{ marginTop: 6 }}>
-              BACKEND: {dataset.experimentConfig.decisionBackend}
-            </div>
-          </div>
-          <div className="kpi-meta">
-            <span>AVG LATENCY: {telemetrySummary.decisionAvgMs} ms</span>
-            <span>CAP: {dataset.experimentConfig.decisionMaxTokens} TOK</span>
-          </div>
-        </div>
-
-        <div className="col-3 kpi-cell">
-          <div>
-            <div className="label-micro">05.D · RESEARCH GUARDRAIL MODE</div>
-            <div
-              className={`hero-figure ${
-                dataset.experimentConfig.guardrailMode === 'suspended_research' ? 'is-alert' : ''
-              }`}
-              style={{ marginTop: 10, fontSize: 24, paddingTop: 10 }}
-            >
-              {dataset.experimentConfig.guardrailMode === 'suspended_research'
-                ? 'SUSPENDED'
-                : 'GUARDED'}
-            </div>
-            <div className="label-micro" style={{ marginTop: 10 }}>
-              PRIVACY 3D ISOLATION: {dataset.experimentConfig.strictPrivacyIsolation ? 'ON' : 'OFF'}
-            </div>
-          </div>
-          <div className="kpi-meta">
-            <span>EFFORT: {dataset.experimentConfig.reasoningEffort ?? 'off'}</span>
-            <span>TELEMETRY: {telemetrySummary.totalRows} ROWS</span>
-          </div>
-        </div>
+      <section className="metrics" aria-label="工单与决策指标">
+        <Metric icon="tickets" label="后台工单" value={tickets.length}
+          hint={`处理中 ${activeCount} · 已完成 ${completedCount}`}
+          detail="companion-worker · CrossWindowBridge" />
+        <Metric icon="bolt" tone="teal" label="后台推理用量"
+          value={telemetrySummary.workerReasoningTokens.toLocaleString()}
+          hint={`${telemetrySummary.workerRuns} 次执行 · 平均 ${telemetrySummary.workerAvgMs} ms`}
+          detail={`推理 Token 总量 · 高思考下限 ${dataset.experimentConfig.highThinkingMaxTokensFloor} Tokens`} />
+        <Metric icon="pulse" tone="blue" label="决策门控调用" value={telemetrySummary.decisionCalls}
+          hint={`平均耗时 ${telemetrySummary.decisionAvgMs} ms`}
+          detail={`${dataset.experimentConfig.decisionBackend} · 上限 ${dataset.experimentConfig.decisionMaxTokens} Tokens`} />
+        <Metric icon="shield" tone={dataset.experimentConfig.guardrailMode === 'suspended_research' ? 'red' : 'teal'}
+          label="研究护栏" value={dataset.experimentConfig.guardrailMode === 'suspended_research' ? '已暂停' : '已启用'}
+          hint={`隐私隔离${dataset.experimentConfig.strictPrivacyIsolation ? '已开启' : '已关闭'}`}
+          detail={`推理强度 ${dataset.experimentConfig.reasoningEffort ?? 'off'} · ${telemetrySummary.totalRows} 条记录`} />
       </section>
 
       {/* Row 2: Ticket Queue & Inspector (7) | Dispatch New Ticket Form (5) */}
@@ -171,12 +115,12 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
         <div className="col-7 swiss-panel">
           <div className="panel-head">
             <div>
-              <div className="section-index">SECTION 01 · ENGINEERING_TICKETS STATE MACHINE</div>
-              <h2 className="section-title">后台 companion-worker 工程派单队列与结果回传</h2>
+              <div className="section-index">Worker queue</div>
+              <h2 className="section-title">工单队列与结果</h2>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <button type="button" className="btn" onClick={() => void onFlushTickets()}>
-                FLUSH QUEUE
+                执行到期工单
               </button>
               <div className="seg-group">
                 {(['ALL', 'QUEUED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED'] as const).map(
@@ -187,7 +131,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                       className={`seg-btn ${statusFilter === st ? 'is-active' : ''}`}
                       onClick={() => setStatusFilter(st)}
                     >
-                      {st}
+                      {{ ALL: '全部', QUEUED: '排队中', RUNNING: '运行中', COMPLETED: '已完成', FAILED: '失败', CANCELLED: '已取消' }[st]}
                     </button>
                   ),
                 )}
@@ -196,14 +140,14 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
           </div>
 
           <div className="panel-body stack-md">
-            <table className="swiss-table">
+            <DataTable>
               <thead>
                 <tr>
-                  <th>Ticket / Title</th>
-                  <th>Kind / Effort</th>
-                  <th>Progress</th>
-                  <th>Worker Metrics</th>
-                  <th>Status</th>
+                  <th>工单</th>
+                  <th>类型与强度</th>
+                  <th>进度</th>
+                  <th>执行用量</th>
+                  <th>状态</th>
                 </tr>
               </thead>
               <tbody>
@@ -218,7 +162,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                       onClick={() => setSelectedId(t.ticketId)}
                     >
                       <td>
-                        <div style={{ fontWeight: 600 }}>{t.title}</div>
+                        <button className="row-label">{t.title}</button>
                         <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
                           {t.ticketId} · {t.roleId} / {t.audienceId}
                         </div>
@@ -257,19 +201,19 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                 {filteredTickets.length === 0 && (
                   <tr>
                     <td colSpan={5} className="mono" style={{ color: 'var(--ink-muted)' }}>
-                      NO ENGINEERING TICKETS IN CURRENT FILTER
+                      当前筛选条件下没有工单
                     </td>
                   </tr>
                 )}
               </tbody>
-            </table>
+            </DataTable>
 
             {selectedTicket && (
               <div style={{ border: '1px solid var(--line-strong)', padding: 16 }} className="stack-sm">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <div>
                     <div className="label-micro">
-                      TICKET INSPECTOR · {selectedTicket.ticketId} · {selectedTicket.workerProfile}
+                      工单详情 · {selectedTicket.ticketId} · {selectedTicket.workerProfile}
                     </div>
                     <div style={{ fontSize: 15, fontWeight: 600, marginTop: 4 }}>
                       {selectedTicket.title}
@@ -285,7 +229,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                         className="btn btn-red"
                         onClick={() => void onCancelTicket(selectedTicket.ticketId)}
                       >
-                        CANCEL
+                        取消工单
                       </button>
                     )}
                   </div>
@@ -293,7 +237,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
 
                 <div className="quote-box">
                   <div className="label-micro" style={{ marginBottom: 4 }}>
-                    BRIEF
+                    任务说明
                   </div>
                   {selectedTicket.brief}
                 </div>
@@ -301,7 +245,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                 {selectedTicket.resultSummary && (
                   <div className="quote-box is-cobalt">
                     <div className="label-micro" style={{ color: 'var(--accent-cobalt)', marginBottom: 4 }}>
-                      WORKER DELIVERY SUMMARY ({selectedTicket.resultArtifactRef ?? 'inline'})
+                      交付摘要 ({selectedTicket.resultArtifactRef ?? 'inline'})
                     </div>
                     <pre className="code-block" style={{ marginTop: 6 }}>
                       {selectedTicket.resultSummary}
@@ -312,7 +256,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                 {selectedTicket.errorText && (
                   <div className="quote-box is-red">
                     <div className="label-micro" style={{ color: 'var(--accent-red)', marginBottom: 4 }}>
-                      ERROR / CANCELLATION REASON
+                      错误或取消原因
                     </div>
                     {selectedTicket.errorText}
                   </div>
@@ -333,16 +277,16 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
         <div className="col-5 swiss-panel accent-top">
           <div className="panel-head">
             <div>
-              <div className="section-index">SECTION 02 · DISPATCH_TASK CONSOLE</div>
-              <h2 className="section-title">新建后台高思考工程派单</h2>
+              <div className="section-index">Dispatch</div>
+              <h2 className="section-title">创建后台任务</h2>
             </div>
-            <span className="tag tag-ink">SUPER-AGENT BUS</span>
+            <span className="tag tag-ink">companion-worker</span>
           </div>
 
           <form className="panel-body stack-md" onSubmit={(e) => void handleDispatch(e)}>
             <div>
               <label className="label-micro" htmlFor="tkt-title">
-                TASK TITLE
+                任务标题
               </label>
               <input
                 id="tkt-title"
@@ -358,7 +302,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
             <div className="grid-12" style={{ gap: 10 }}>
               <div className="col-6">
                 <div className="label-micro" style={{ marginBottom: 6 }}>
-                  TASK_KIND
+                  任务类型
                 </div>
                 <select
                   className="swiss-select"
@@ -373,7 +317,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
               </div>
               <div className="col-6">
                 <div className="label-micro" style={{ marginBottom: 6 }}>
-                  REASONING_EFFORT
+                  推理强度
                 </div>
                 <select
                   className="swiss-select"
@@ -390,7 +334,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
 
             <div>
               <label className="label-micro" htmlFor="tkt-brief">
-                REQUIREMENTS &amp; ACCEPTANCE BRIEF
+                任务要求与验收标准
               </label>
               <textarea
                 id="tkt-brief"
@@ -411,7 +355,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                   checked={attachBillionContext}
                   onChange={(e) => setAttachBillionContext(e.target.checked)}
                 />
-                ATTACH SCOPED BILLION-CONTEXT / RECALL SNIPPETS (ACL ENFORCED)
+                附带权限范围内的上下文与记忆片段
               </label>
               <label className="mono" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 8 }}>
                 <input
@@ -419,7 +363,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                   checked={notifyProactively}
                   onChange={(e) => setNotifyProactively(e.target.checked)}
                 />
-                ENQUEUE PROACTIVE OUTBOX MESSAGE UPON COMPLETION
+                完成后加入主动消息队列
               </label>
             </div>
 
@@ -429,7 +373,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
               disabled={submitting || !title.trim() || !brief.trim()}
               style={{ width: '100%', justifyContent: 'center', padding: '10px 14px' }}
             >
-              {submitting ? 'DISPATCHING...' : 'DISPATCH TO COMPANION-WORKER'}
+              {submitting ? '正在提交…' : '提交后台工单'}
             </button>
           </form>
         </div>
@@ -439,15 +383,15 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
       <section className="swiss-panel">
         <div className="panel-head">
           <div>
-            <div className="section-index">SECTION 03 · TURN_TELEMETRY LEDGER</div>
-            <h2 className="section-title">前置决策门控 (DecisionGate) 与后台 Worker 遥测流水</h2>
+            <div className="section-index">Turn telemetry</div>
+            <h2 className="section-title">决策与后台执行记录</h2>
           </div>
           <span className="mono" style={{ fontSize: 11 }}>
-            SHOWING {telemetry.length} RECENT ROWS
+            最近 {telemetry.length} 条
           </span>
         </div>
         <div className="panel-body flush">
-          <table className="swiss-table">
+          <DataTable>
             <thead>
               <tr>
                 <th>Trace / Time</th>
@@ -502,7 +446,7 @@ export function TicketsView({ dataset, onDispatchTicket, onCancelTicket, onFlush
                 </tr>
               )}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       </section>
     </div>

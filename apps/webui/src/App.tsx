@@ -10,6 +10,7 @@ import type {
   EvolvedConstraintStatus,
   ResearchDataset,
 } from './types/protocol';
+import { Crystal, Icon, Wave } from './Visuals';
 import { ContextGovernanceView } from './views/ContextGovernanceView';
 import { EvolutionL0View } from './views/EvolutionL0View';
 import { LivingMemoryView } from './views/LivingMemoryView';
@@ -18,28 +19,64 @@ import { TicketsView } from './views/TicketsView';
 
 type ViewId = 'context' | 'evolution' | 'memory' | 'sna' | 'tickets';
 
-const NAV_ITEMS: readonly { readonly id: ViewId; readonly num: string; readonly label: string }[] = [
-  { id: 'context', num: '01 · /CONTEXT + Θ_t', label: '上下文预算与可定年治理' },
-  { id: 'evolution', num: '02 · QUASI-RSI + L0', label: '约束演化与刚性 L0 面板' },
-  { id: 'memory', num: '03 · LIVING MEMORY', label: '活记忆与召回冲突裁决' },
-  { id: 'sna', num: '04 · SNA + TELEMETRY', label: '社交场域与运行参数监控' },
-  { id: 'tickets', num: '05 · TICKETS + GATE', label: '后台工单与决策门控台' },
+const NAV_ITEMS: readonly { id: ViewId; label: string; short: string }[] = [
+  { id: 'context', label: '上下文总览', short: '上下文' },
+  { id: 'evolution', label: '约束演化', short: '演化' },
+  { id: 'sna', label: '社交场域', short: '社交' },
+  { id: 'memory', label: '记忆与裁决', short: '记忆' },
+  { id: 'tickets', label: '后台工单', short: '工单' },
 ];
 
+// A self-contained file preview has no server or live credentials.
+const previewOnly = window.location.protocol === 'file:';
+
+function initialTheme() {
+  try { return localStorage.getItem('psyche_core_theme') === 'dark' ? 'dark' : 'light'; }
+  catch { return 'light'; }
+}
+
 export function App() {
-  const [activeView, setActiveView] = useState<ViewId>('context');
+  const [activeView, setActiveView] = useState<ViewId>(() =>
+    NAV_ITEMS.find(item => '#' + item.id === window.location.hash.split('/')[0])?.id ?? 'context');
   const [dataset, setDataset] = useState<ResearchDataset>(() => createDefaultMockDataset());
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [toast, setToast] = useState<{ readonly text: string; readonly warn: boolean } | null>(null);
   const [authRequired, setAuthRequired] = useState<boolean>(false);
-  const [showConnBar, setShowConnBar] = useState<boolean>(false);
-  const [apiUrlDraft, setApiUrlDraft] = useState<string>(() => defaultApiClient.getSettings().baseUrl);
-  const [apiTokenDraft, setApiTokenDraft] = useState<string>(() => defaultApiClient.getSettings().authToken);
+  const [showConnection, setShowConnection] = useState<boolean>(false);
+  const [apiUrlDraft, setApiUrlDraft] = useState<string>(() => previewOnly ? '' : defaultApiClient.getSettings().baseUrl);
+  const [apiTokenDraft, setApiTokenDraft] = useState<string>(() => previewOnly ? '' : defaultApiClient.getSettings().authToken);
   const [syncing, setSyncing] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef<number>(0);
 
   const isLive = dataset.sourceKind === 'http-api';
+
+  const [theme, setTheme] = useState(initialTheme);
+  const connection = useRef<HTMLDialogElement>(null);
+  const { summary, experimentConfig: config } = dataset;
+  const pendingCount = dataset.conflicts.filter(c => c.status === 'pending').length;
+  const suspended = config.guardrailMode === 'suspended_research';
+  const sourceName = isLive ? '实时 API' : dataset.sourceKind === 'local-files' ? '本地导入' : '演示数据';
+  const runtimeInfo = (
+    <dl className="runtime-info">
+      <div><dt>护栏</dt><dd className={suspended ? 'paused' : ''} title={config.guardrailMode}>{suspended ? '研究模式 · 暂停' : '已启用'}</dd></div>
+      <div><dt>决策</dt><dd>{config.decisionBackend}</dd></div>
+      <div><dt>推理</dt><dd>{config.reasoningEffort ?? 'off'}</dd></div>
+      <div><dt>L0</dt><dd title={summary.l0Hash}>{summary.l0Hash.slice(0, 12)}</dd></div>
+      <div><dt>P6 缺失</dt><dd>{summary.structuralMissingCount} / {summary.totalTurns}</dd></div>
+      {isLive && <div><dt>Sidecar</dt><dd>{dataset.health.sidecarReady ? '就绪' : 'TS 回退'}</dd></div>}
+    </dl>
+  );
+
+  useEffect(() => {
+    if (showConnection) connection.current?.showModal();
+    else connection.current?.close();
+  }, [showConnection]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('psyche_core_theme', theme); } catch { /* Session only. */ }
+  }, [theme]);
 
   const syncFromLiveApi = useCallback(async (silentOnOffline = false) => {
     setSyncing(true);
@@ -48,17 +85,17 @@ export function App() {
       if (res.dataset) {
         setDataset(res.dataset);
         setAuthRequired(false);
-        setShowConnBar(false);
+        setShowConnection(false);
         if (!silentOnOffline) {
-          setToast({ text: `CONNECTED TO LIVE API: ${res.dataset.sourceLabel}`, warn: false });
+          setToast({ text: `已连接实时服务 · ${res.dataset.sourceLabel}`, warn: false });
         }
       } else if (res.authRequired) {
         setAuthRequired(true);
-        setShowConnBar(true);
-        setToast({ text: 'AUTH REQUIRED: 请输入 Bearer Token 以连接实时 api-server', warn: true });
+        setShowConnection(true);
+        setToast({ text: '请输入有效的 Bearer Token 以连接实时服务', warn: true });
       } else if (!silentOnOffline) {
         setToast({
-          text: `API OFFLINE (${res.error ?? 'unreachable'}) · 保持当前数据集`,
+          text: `连接失败 (${res.error ?? 'unreachable'}) · 保持当前数据集`,
           warn: true,
         });
       }
@@ -68,7 +105,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void syncFromLiveApi(true);
+    if (!previewOnly) void syncFromLiveApi(true);
   }, [syncFromLiveApi]);
 
   const handleSaveConnection = async (e: React.FormEvent) => {
@@ -85,12 +122,12 @@ export function App() {
       if (report.ingestedFiles.length > 0) {
         const warnPart = report.warnings.length > 0 ? ` · 警告: ${report.warnings.join('; ')}` : '';
         setToast({
-          text: `INGESTED: ${report.ingestedFiles.join(' / ')}${warnPart}`,
+          text: `已导入 · ${report.ingestedFiles.join(' / ')}${warnPart}`,
           warn: report.warnings.length > 0,
         });
       } else if (report.warnings.length > 0) {
         setToast({
-          text: `INGEST SKIPPED: ${report.warnings.join('; ')}`,
+          text: `未导入 · ${report.warnings.join('; ')}`,
           warn: true,
         });
       }
@@ -231,7 +268,7 @@ export function App() {
 
   const handleSwitchMock = () => {
     setDataset(createDefaultMockDataset());
-    setToast({ text: 'LOADED EMPIRICAL DEMO DATASET (runs/sim-tuned-ds-v41f)', warn: false });
+    setToast({ text: '已切回演示数据', warn: false });
   };
 
   const handleArchiveRestoreMemory = async (memId: string, action: 'archive' | 'restore') => {
@@ -333,238 +370,120 @@ export function App() {
         }}
       />
 
-      {/* Masthead: Strict 12-Column Swiss Navigation Bar */}
+      <aside className="side-rail">
+        <div className="brand">
+          <Crystal />
+          <div><strong>PsycheCore</strong><small>OBSERVATORY</small></div>
+        </div>
+        <nav aria-label="主导航">
+          {NAV_ITEMS.map(item => (
+            <button key={item.id} className="nav-tab" type="button" aria-label={item.label}
+              aria-current={activeView === item.id ? 'page' : undefined}
+              onClick={() => {
+                setActiveView(item.id);
+                window.history.replaceState(null, '', '#' + item.id);
+                window.scrollTo(0, 0);
+              }}>
+              <Icon name={item.id} size={19} />
+              <span className="nav-long">{item.label}</span>
+              <span className="nav-short">{item.short}</span>
+              {item.id === 'memory' && pendingCount > 0 &&
+                <span className="nav-count" title="待裁决的记忆冲突">{pendingCount}</span>}
+              {item.id === 'tickets' && <span className="nav-count" title="全部工单">{dataset.tickets.length}</span>}
+            </button>
+          ))}
+        </nav>
+        <div className="sky"><Wave /></div>
+        <div className="runtime-box">
+          <div className="rail-label"><Icon name="pulse" size={16} />运行环境</div>
+          {runtimeInfo}
+        </div>
+      </aside>
+
       <header className="masthead">
         <div className="masthead-inner">
-          <div className="brand-cell">
-            <div className="brand-mark">
-              <span className="brand-square" />
-              <span className="brand-title">PSYCHE-CORE</span>
-            </div>
-            <div className="brand-sub">DSH COMPANION LAB · v0.5.0</div>
-          </div>
-
-          <nav className="nav-cell" aria-label="Primary Views">
-            {NAV_ITEMS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`nav-tab ${activeView === item.id ? 'is-active' : ''}`}
-                onClick={() => setActiveView(item.id)}
-              >
-                <span className="nav-tab-num">{item.num}</span>
-                <span className="nav-tab-label">{item.label}</span>
-              </button>
-            ))}
-          </nav>
-
-          <div className="source-cell">
-            <div className="source-row">
-              <span className="source-badge" title={dataset.loadedFiles.join(', ')}>
-                <span
-                  className={`source-dot ${
-                    authRequired
-                      ? 'is-auth'
-                      : dataset.sourceKind === 'http-api'
-                        ? 'is-live'
-                        : dataset.sourceKind === 'local-files'
-                          ? 'is-local'
-                          : ''
-                  }`}
-                />
-                {authRequired ? 'AUTH REQUIRED' : dataset.sourceLabel}
-              </span>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => setShowConnBar((v) => !v)}
-              >
-                API
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                disabled={syncing}
-                onClick={() => void syncFromLiveApi(false)}
-              >
-                {syncing ? '…' : 'SYNC'}
-              </button>
-            </div>
-            <div className="source-row">
-              <button
-                type="button"
-                className="btn"
-                style={{ flex: 1, justifyContent: 'center' }}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                INGEST .JSONL
-              </button>
-              {dataset.sourceKind !== 'mock' && (
-                <button type="button" className="btn btn-ghost" onClick={handleSwitchMock}>
-                  DEMO
-                </button>
-              )}
-            </div>
+          <h1>{NAV_ITEMS.find(item => item.id === activeView)?.label}</h1>
+          <button type="button" className={`source-badge ${dataset.sourceKind}`} onClick={() => setShowConnection(true)}
+            title={`查看数据来源与连接设置 · ${dataset.sourceLabel}`}>
+            <span role="status">{sourceName}{authRequired && ' · 待认证'}</span>
+            <Icon name="down" size={14} />
+          </button>
+          <div className="toolbar">
+            <button type="button" className="icon-btn" title={theme === 'light' ? '切换到深色' : '切换到浅色'}
+              onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
+              <Icon name={theme === 'light' ? 'moon' : 'sun'} />
+            </button>
+            <button type="button" className="icon-btn" title="连接设置" onClick={() => setShowConnection(true)}>
+              <Icon name="config" />
+            </button>
+            {!previewOnly && <button type="button" className={syncing ? 'icon-btn spinning' : 'icon-btn'} title="从实时 API 同步"
+              disabled={syncing} onClick={() => void syncFromLiveApi(false)}>
+              <Icon name="refresh" />
+            </button>}
+            <span className="toolbar-rule" />
+            <button type="button" className="btn btn-primary" title="导入数据 · JSON / JSONL"
+              onClick={() => fileInputRef.current?.click()}>
+              <Icon name="upload" size={17} /><span>导入数据</span>
+            </button>
           </div>
         </div>
       </header>
 
-      {/* Optional Live API Connection & Bearer Token Bar */}
-      {showConnBar && (
-        <form
-          onSubmit={(e) => void handleSaveConnection(e)}
-          style={{
-            borderBottom: '1px solid var(--line-strong)',
-            background: 'var(--bg-surface)',
-            padding: '10px 20px',
-          }}
-        >
-          <div
-            style={{
-              maxWidth: 1600,
-              margin: '0 auto',
-              display: 'grid',
-              gridTemplateColumns: '2fr 2fr auto auto',
-              gap: 10,
-              alignItems: 'center',
-            }}
-          >
-            <input
-              type="text"
-              className="swiss-input"
-              placeholder="API Base URL (留空即同源，例如 http://127.0.0.1:3789)"
-              value={apiUrlDraft}
-              onChange={(e) => setApiUrlDraft(e.target.value)}
-            />
-            <input
-              type="password"
-              className="swiss-input"
-              placeholder="Bearer Token (可选，当 api-server 开启鉴权时填写)"
-              value={apiTokenDraft}
-              onChange={(e) => setApiTokenDraft(e.target.value)}
-            />
-            <button type="submit" className="btn btn-primary" disabled={syncing}>
-              CONNECT LIVE API
-            </button>
-            <button type="button" className="btn btn-ghost" onClick={() => setShowConnBar(false)}>
-              CLOSE
+      <dialog className="connection" ref={connection} aria-labelledby="connection-title"
+        onCancel={() => setShowConnection(false)}>
+        <form className="stack-md" onSubmit={(e) => void handleSaveConnection(e)}>
+          <div className="row-between">
+            <h2 id="connection-title" className="section-title">数据来源与连接</h2>
+            <button className="icon-btn" type="button" title="关闭" onClick={() => setShowConnection(false)}>
+              <Icon name="close" />
             </button>
           </div>
+          <div className="source-summary">
+            <div className="row-between">
+              <strong>{sourceName}</strong>
+              {dataset.sourceKind !== 'mock' &&
+                <button type="button" className="btn" disabled={syncing} onClick={() => {
+                  handleSwitchMock();
+                  setShowConnection(false);
+                }}>切回演示</button>}
+            </div>
+            <div>{dataset.sourceLabel}</div>
+            {isLive ? '操作会写入已连接的 SQLite 数据库。' :
+              dataset.sourceKind === 'mock' ? '当前展示内置样例。可将 JSON / JSONL 文件拖到页面。' :
+              '导入仅覆盖文件包含的内容，其余部分沿用导入前的数据。'}
+            {dataset.sourceKind === 'local-files' && <div>{dataset.loadedFiles.join('、')}</div>}
+            {runtimeInfo}
+          </div>
+          {previewOnly ? <small>当前为离线预览。连接实时服务请使用由 PsycheCore 提供的控制台。</small> : <>
+            <label>API 地址
+              <input type="text" className="swiss-input" placeholder="留空使用当前站点，例如 http://127.0.0.1:3789"
+                value={apiUrlDraft} onChange={(e) => setApiUrlDraft(e.target.value)} />
+            </label>
+            <label>Bearer Token {authRequired ? '（需要认证）' : '（可选）'}
+              <input type="password" className="swiss-input" autoComplete="off" placeholder="服务端启用鉴权时填写"
+                value={apiTokenDraft} onChange={(e) => setApiTokenDraft(e.target.value)} />
+            </label>
+            <small>连接信息保存在当前浏览器中。更换地址前请核对令牌和目标服务。</small>
+            {toast?.warn && <div className="form-warning" role="alert">{toast.text}</div>}
+            <button type="submit" className="btn btn-primary" disabled={syncing}>{syncing ? '正在连接…' : '保存并连接'}</button>
+          </>}
         </form>
-      )}
+      </dialog>
 
-      {/* Telemetry Sub-Bar */}
-      <div className="subbar">
-        <div className="subbar-inner">
-          <div className="subbar-group">
-            <span className="subbar-kv">
-              <span className="subbar-k">L0 SHA256</span>
-              <span className="subbar-v">{dataset.summary.l0Hash.slice(0, 12)}</span>
-            </span>
-            <span className="subbar-kv">
-              <span className="subbar-k">GUARDRAIL</span>
-              <span
-                className={`subbar-v ${
-                  dataset.experimentConfig.guardrailMode === 'suspended_research' ? 'is-red' : ''
-                }`}
-              >
-                {dataset.experimentConfig.guardrailMode}
-              </span>
-            </span>
-            <span className="subbar-kv">
-              <span className="subbar-k">DECISION</span>
-              <span className="subbar-v">{dataset.experimentConfig.decisionBackend}</span>
-            </span>
-            <span className="subbar-kv">
-              <span className="subbar-k">EFFORT</span>
-              <span className="subbar-v">{dataset.experimentConfig.reasoningEffort ?? 'off'}</span>
-            </span>
-            <span className="subbar-kv">
-              <span className="subbar-k">TICKETS</span>
-              <span className="subbar-v">{dataset.tickets.length}</span>
-            </span>
-            <span className="subbar-kv">
-              <span className="subbar-k">P6 STRUCTURAL_MISSING</span>
-              <span
-                className={`subbar-v ${
-                  dataset.summary.structuralMissingCount > 0 ? 'is-red' : ''
-                }`}
-              >
-                {dataset.summary.structuralMissingCount}/{dataset.summary.totalTurns}
-              </span>
-            </span>
-          </div>
-          <div className="subbar-group">
-            <span className="subbar-k">
-              {isLive
-                ? `SINGLE-WRITER SQLITE LIVE · SIDECAR ${dataset.health.sidecarReady ? 'READY' : 'TS-FALLBACK'}`
-                : 'DROP ANY RUNS/*.JSONL OR CLICK API TO CONNECT LIVE'}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Ingest / Operation Toast */}
-      {toast && (
-        <div className={`ingest-toast ${toast.warn ? 'has-warn' : ''}`}>
+      {toast && !showConnection && (
+        <div className={`ingest-toast ${toast.warn ? 'has-warn' : ''}`} role="status">
+          <Icon name={toast.warn ? 'info' : 'check'} />
           <span>{toast.text}</span>
-          <button
-            type="button"
-            className="btn"
-            style={{ borderColor: '#FFFFFF', color: '#FFFFFF', padding: '2px 8px' }}
-            onClick={() => setToast(null)}
-          >
-            DISMISS
+          <button type="button" className="icon-btn" title="关闭提示" onClick={() => setToast(null)}>
+            <Icon name="close" />
           </button>
         </div>
       )}
 
-      {/* P3-1: Explicit Demo Mock Data Warning Banner so mock state is never mistaken for live SQLite */}
-      {dataset.sourceKind === 'mock' && (
-        <div
-          role="status"
-          style={{
-            borderBottom: '1px solid var(--accent-red)',
-            background: 'var(--accent-red-tint)',
-            padding: '10px 20px',
-          }}
-        >
-          <div
-            style={{
-              maxWidth: 1600,
-              margin: '0 auto',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              flexWrap: 'wrap',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span className="tag tag-red">DEMO MOCK DATA</span>
-              <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-                当前页面展示的是前端静态演示数据集（非真实 SQLite 运行态）。连接本地 API 或拖入 runs/*.jsonl 可切换为真实观测数据。
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={syncing}
-                onClick={() => void syncFromLiveApi(false)}
-              >
-                {syncing ? 'CONNECTING…' : 'SYNC LIVE API'}
-              </button>
-              <button type="button" className="btn" onClick={() => setShowConnBar(true)}>
-                CONFIGURE API
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Main Active Stage */}
       <main className="main-stage">
+        {dataset.sourceKind === 'local-files' && (
+          <div className="local-hint"><Icon name="info" size={16} />已导入 {dataset.loadedFiles.length} 个本地文件，文件未覆盖的内容沿用之前的数据。</div>
+        )}
         {activeView === 'context' && <ContextGovernanceView dataset={dataset} />}
         {activeView === 'evolution' && (
           <EvolutionL0View
@@ -598,9 +517,9 @@ export function App() {
       {isDragging && (
         <div className="drop-overlay">
           <div className="drop-frame stack-md">
-            <div className="section-index">LOCAL SANDBOX ARTIFACT INGESTION</div>
+            <div className="section-index">JSON / JSONL</div>
             <h2 className="section-title" style={{ fontSize: 28 }}>
-              释放文件以实时解析并渲染科研观测数据
+              松开文件，导入观测数据
             </h2>
             <div className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)', lineHeight: 1.8 }}>
               <div>• summary.json — 全局指标、L0 Hash 与实验配置</div>

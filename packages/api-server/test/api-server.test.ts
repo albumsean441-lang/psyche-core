@@ -249,6 +249,21 @@ test('CompanionApiServer serves live endpoints, enforces Bearer auth, runs atomi
     assert.equal(overview.governanceSnapshots.length, 1);
     assert.equal(overview.evolution.constraints.length, 1);
     assert.ok(overview.snaGraph.nodes.length >= 2);
+    assert.deepEqual(overview.snaGraph.peerRooms, []);
+    runtime.ensureImScopeBound('summary-session', { channel:'qq', conversationType:'group',
+      senderId:'peerA', chatId:'summary-room', botId:'bot' }, new Date().toISOString());
+    assert.ok(runtime.createBridgeService().recordGroupInteraction?.({
+      sessionId:'summary-session', botId:'bot', chatId:'summary-room', eventId:'secret-event',
+      atMs:Date.now(), sender:{id:'peerA',name:'甲'}, targets:[{id:'peerB',name:'乙',kind:'reply'}],
+    }));
+    const role = runtime.resolver.resolve('summary-session').roleId;
+    const peerUrl = info.url + '/api/companion/overview?roleId=' + encodeURIComponent(role);
+    assert.equal((await fetch(peerUrl)).status,401);
+    const peers = (await (await fetch(peerUrl,{headers:authHeaders})).json() as any).snaGraph.peerRooms;
+    assert.equal(peers[0].links[0].replies,1);
+    assert.doesNotMatch(JSON.stringify(peers),/secret-event|peerA|peerB|summary-session/);
+    const elsewhere = await fetch(peerUrl+'&audienceId=im:qq:group:other',{headers:authHeaders});
+    assert.deepEqual((await elsewhere.json() as any).snaGraph.peerRooms,[]);
 
     // Coexistence closes this edge without undoing a separate archive decision.
     const db = runtime.storage.connection;

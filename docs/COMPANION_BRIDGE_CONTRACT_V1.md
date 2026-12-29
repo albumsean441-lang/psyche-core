@@ -2,9 +2,15 @@
 
 # Companion Bridge v1
 
-**Core 0.9.0 × IM 0.6.0**　[接口定义](../packages/protocol/src/im-bridge.ts) · [Core 实现](../packages/core/src/plugin.ts) · [IM 消费端](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/src/hub/session-hub.ts)
+**Core 0.10.0 × IM 0.7.0**　[接口定义](../packages/protocol/src/im-bridge.ts) · [Core 实现](../packages/core/src/plugin.ts) · [IM 消费端](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/src/hub/session-hub.ts)
 
 `psycheCompanion` 是同一个 DSH 进程中的服务。它传递结构化意图、计划与结果。网络连接、附件下载、渠道限额和实际投送由适配器管理。`contractVersion === 1` 表示契约主版本，`pluginVersion` 表示 Core 版本。同为 v1 的旧插件未必具备所有可选方法。
+
+## 群友互动摘要
+
+`recordGroupInteraction?(event)` 只接收已绑定的 QQ 官方群聊事件。IM 在传输层确认明确提及或唯一引用后，把会话、群、机器人、消息标识、时间、发言人和最多 16 个目标交给 Core 校验。同一目标同时出现时引用优先。消息编号仅用于更新当天去重位图。结构中没有聊天正文或媒体。旧版 Core 缺少这个方法时，IM 跳过统计。
+
+Core 以现有绑定核对角色、受众、机器人和群，不为统计创建身份。写入失败不影响静默规则或回复。受鉴权保护的 `GET /api/companion/overview` 在 `snaGraph.peerRooms` 中返回按群分开的摘要，沿用当前角色和受众筛选。角色的确认回复图保持原有统计口径。
 
 ## 接入步骤
 
@@ -104,7 +110,7 @@ Core 规划文本、延迟、渠道预算，并返回 `originalSegmentCount` 和
 | `registerImConnectionProbe?` | 提供适配器连接情况，卸载时解除探针 |
 | `manageGroupTrial?` | 在有权限的会话内预览或应用局部试验，不支持时隐藏入口 |
 | `noteSessionReset?` | 会话重置时通知 Core，防止旧轮次继续影响新会话 |
-| `setOutboxTransport` | 安装主动投送回调并保留解绑函数。返回值为 `sent`、`waiting`、`channel_ignored` 或 `channel_gone` |
+| `setOutboxTransport` | 安装主动投送回调并保留解绑函数。原返回值为 `sent`、`waiting`、`channel_ignored` 或 `channel_gone`。支持 `supportsOutboxDryRun` 的 Core 接受 `dry_run`。新版 IM 注册时传 `{reportsDryRun:true}`，只有已区分试运行的 `sent` 才能确认外发 |
 | `enqueueProactiveTest`、`flushOutbox`、`withdrawOutbox` | 均可能改变队列。入队与刷新可导致真实投送，撤回限未发送项。观察草稿存放在独立候选表中 |
 
 ## 联调验收

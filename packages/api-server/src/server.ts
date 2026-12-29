@@ -32,6 +32,7 @@ import {
   type ContextBudgetReport,
 } from '../../core/src/context-inspector.ts';
 import type { ConfigLayerKind, EngineeringTaskKind, EngineeringTicketStatus } from '../../storage/src/index.ts';
+import { readGroupInteractions } from '../../storage/src/group-interactions.ts';
 
 export interface CompanionApiServerOptions {
   readonly host?: string;
@@ -377,7 +378,7 @@ export class CompanionApiServer {
     this.staticDir = resolveDefaultWebuiDistDir(options.staticDir);
     this.allowCors = options.allowCors !== false;
     this.maxBodyBytes = Math.max(64 * 1024, options.maxBodyBytes ?? 4 * 1024 * 1024);
-    this.version = options.version ?? '0.9.0';
+    this.version = options.version ?? '0.10.0';
     this.getLatestSession = options.getLatestSession;
   }
 
@@ -1199,6 +1200,7 @@ export class CompanionApiServer {
       },
       nodes: enrichedNodes,
       edges,
+      peerRooms: readGroupInteractions(this.runtime.storage, roleId, filter),
     };
   }
 

@@ -1,4 +1,5 @@
 import { participationHint, type Participation } from './group-participation.ts';
+import { actionHint, type SocialAction } from './social-decision.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { CompanionStorage, GroupHabitRow } from '../../storage/src/index.ts';
 import { PREFERENCES, type Preference, type TurnIntent } from './turn-intent.ts';
@@ -20,6 +21,7 @@ const quietStyle = (): MemberStyle => ({warmth:0, tension:0, candidate:false, re
 const RECEIPT_WINDOW = 600_000;
 
 export function turnTone(input: {
+  socialAction?: SocialAction;
   group: boolean; addressed: boolean; intent: TurnIntent; style?: MemberStyle;
   conflict?: string | null; calm: boolean; participation?: Participation;
 }) {
@@ -27,16 +29,18 @@ export function turnTone(input: {
   if (addressed && intent.toneComplaint) {
     return style?.tone ?? '认真回应语气反馈，必要时直接重说本意，不辩解、不怪群友。';
   }
-  if (group && !addressed && input.participation && (input.participation === 'repair' || (!calm && !conflict))) {
-    return participationHint[input.participation] + '一句就够，不评人、不猜动机。没有贴切的话就调用 group_skip。';
+  const guide = input.socialAction ? actionHint[input.socialAction] : '';
+  if (group && !addressed && input.participation && (input.participation === 'repair' ||
+      (input.participation === 'company' && !conflict) || (!calm && !conflict))) {
+    return participationHint[input.participation] + guide + '一句就够，不评人、不猜动机。没有贴切的话就调用 group_skip。';
   }
   if (conflict) return '[实时情绪与关系动力学] ' + conflict;
   if (style?.tone && (intent.preference?.key === 'noTeasing' ||
       (style.tension >= 0.75 && !intent.restrained))) return style.tone;
   if (intent.speculate) return '只谈能确定的言行。没法知道别人的想法就直说，别猜动机、给人下评语或打趣。';
-  if (calm) return '先回应眼前的事，纠正就直接改。别打趣、反问、品评人或替人猜心思。';
+  if (calm) return (input.socialAction === 'inform' ? guide : '') + '先回应眼前的事，纠正就直接改。别打趣、反问、品评人或替人猜心思。';
   if (!group) return;
-  if (!addressed) return '只接当前发言者的问题或分享。别把其他人的话或图片算到他头上，不评人、不猜动机。如果只是评价、附和或凑笑点，调用 group_skip。';
+  if (!addressed) return guide + '只接当前发言者的问题或分享。别把其他人的话或图片算到他头上，不评人、不猜动机。如果只是评价、附和或凑笑点，调用 group_skip。';
   return '回应对方问的事。无需点评人或猜动机。对方明确邀你开玩笑时，笑点放在事情上。';
 }
 

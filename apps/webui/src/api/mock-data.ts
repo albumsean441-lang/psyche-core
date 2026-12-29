@@ -1203,6 +1203,23 @@ export const DEFAULT_CONFLICTS: readonly MemoryConflictIntent[] = [
 ];
 
 export const DEFAULT_SNA_GRAPH: SnaFieldGraph = {
+  // Fictional, independent aggregates. Never synthesize peer records from real turn order.
+  peerRooms: [{
+    key: 'demo', label: '星桥讨论组（演示）',
+    names: { a: '阿哲', b: '小林', c: '团子', d: '晚晴', e: '老K', f: '小北', g: '阿南', h: '月白' },
+    days: ['2026-12-01','2026-12-02','2026-12-03','2026-12-04','2026-12-05','2026-12-06','2026-12-07'],
+    links: [
+      [1,'a','b',2,3],[1,'b','c',1,0],[1,'d','c',0,1],
+      [2,'b','a',0,4],[2,'d','e',3,0],[2,'e','a',1,2],[2,'b','c',0,2],
+      [3,'c','a',0,2],[3,'f','h',3,0],[3,'g','h',1,0],
+      [4,'a','b',2,3],[4,'h','g',1,4],[4,'c','b',0,4],[4,'f','c',0,2],[4,'d','e',1,0],
+      [5,'c','d',1,2],[5,'c','g',0,5],[5,'f','h',0,4],
+      [6,'d','a',0,2],[6,'g','b',2,0],[6,'e','a',0,1],
+      [7,'h','e',1,0],[7,'f','a',0,3],[7,'d','b',1,2],[7,'g','h',0,1],
+    ].map(([day, from, to, mentions, replies]) => ({
+      day: '2026-12-0' + day, from: String(from), to: String(to), mentions: Number(mentions), replies: Number(replies),
+    })),
+  }],
   meta: {
     audienceId: 'aud_sim_group',
     totalInteractions: 30,

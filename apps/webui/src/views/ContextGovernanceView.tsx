@@ -6,31 +6,33 @@ import type {
   TurnMetricRecord,
 } from '../types/protocol';
 
+import { DataTable, Icon, Metric } from '../Visuals';
+import { Allocation, DeliveryChart, turnKind, type Layer } from './ContextCharts';
+
 interface Props {
   readonly dataset: ResearchDataset;
 }
 
 interface SegmentMeta {
   readonly key: ContextBucketKey;
-  readonly group: 'SYSTEM' | 'TOOLS' | 'INJECTED' | 'CONVERSATION';
+  readonly group: Layer;
   readonly label: string;
-  readonly shortLabel: string;
   readonly color: string;
 }
 
 const BUCKET_META: readonly SegmentMeta[] = [
-  { key: 'frozenL0', group: 'SYSTEM', label: 'System · Frozen L0 Prefix', shortLabel: 'FROZEN L0', color: '#0E0F12' },
-  { key: 'otherSystem', group: 'SYSTEM', label: 'System · Other Sections', shortLabel: 'SYS OTHER', color: '#383A40' },
-  { key: 'toolSchemas', group: 'TOOLS', label: 'Tool Schemas', shortLabel: 'TOOLS', color: '#1B4D89' },
-  { key: 'l1StateShift', group: 'INJECTED', label: 'Injected · L1 <state-shift>', shortLabel: 'L1 SHIFT', color: '#E2001A' },
-  { key: 'l3Cue', group: 'INJECTED', label: 'Injected · L3 <cue>', shortLabel: 'L3 CUE', color: '#5A7EA6' },
-  { key: 'episodeDigest', group: 'INJECTED', label: 'Injected · Episode Digests', shortLabel: 'DIGEST', color: '#707278' },
-  { key: 'otherInjected', group: 'INJECTED', label: 'Injected · Other Context', shortLabel: 'INJ OTHER', color: '#9D9FA5' },
-  { key: 'user', group: 'CONVERSATION', label: 'Conversation · User', shortLabel: 'USER', color: '#4A4C52' },
-  { key: 'assistantAnswer', group: 'CONVERSATION', label: 'Conversation · Assistant Answer', shortLabel: 'ASSISTANT', color: '#84868C' },
-  { key: 'assistantReasoning', group: 'CONVERSATION', label: 'Conversation · Assistant Reasoning', shortLabel: 'REASONING', color: '#B4B6BA' },
-  { key: 'assistantToolCall', group: 'CONVERSATION', label: 'Conversation · Tool Calls', shortLabel: 'TOOL CALL', color: '#C9CBCF' },
-  { key: 'toolResult', group: 'CONVERSATION', label: 'Conversation · Tool Results', shortLabel: 'TOOL RES', color: '#DCDCD8' },
+  { key: 'frozenL0', group: 'SYSTEM', label: 'L0 固定前缀', color: 'var(--blue)' },
+  { key: 'otherSystem', group: 'SYSTEM', label: '其他系统提示', color: '#80c0ff' },
+  { key: 'toolSchemas', group: 'TOOLS', label: '工具定义', color: 'var(--gold)' },
+  { key: 'l1StateShift', group: 'INJECTED', label: 'L1 状态变化', color: 'var(--aqua)' },
+  { key: 'l3Cue', group: 'INJECTED', label: 'L3 线索', color: '#42cdb0' },
+  { key: 'episodeDigest', group: 'INJECTED', label: '情节摘要', color: '#358b99' },
+  { key: 'otherInjected', group: 'INJECTED', label: '其他注入', color: '#8adcd3' },
+  { key: 'user', group: 'CONVERSATION', label: '用户输入', color: '#a796fa' },
+  { key: 'assistantAnswer', group: 'CONVERSATION', label: '助手回答', color: 'var(--violet)' },
+  { key: 'assistantReasoning', group: 'CONVERSATION', label: '助手推理', color: '#9776df' },
+  { key: 'assistantToolCall', group: 'CONVERSATION', label: '工具调用', color: '#bd85d4' },
+  { key: 'toolResult', group: 'CONVERSATION', label: '工具回传', color: '#e497ca' },
 ];
 
 function RuntimeEvidence({ dataset }: Props) {
@@ -56,7 +58,7 @@ function RuntimeEvidence({ dataset }: Props) {
     <section className="swiss-panel" aria-label="算法运行证据">
       <div className="panel-head">
         <div>
-          <div className="section-index">SECTION 04 · RUNTIME EVIDENCE</div>
+          <div className="section-index">Runtime evidence</div>
           <h2 className="section-title">算法运行与提示注入</h2>
         </div>
         <span className="mono" style={{ fontSize: 12 }}>最近 {turns.length} 轮生成</span>
@@ -117,7 +119,8 @@ function formatTime(iso: string): string {
 
 export function ContextGovernanceView({ dataset }: Props) {
   const { contextReport, governanceSnapshots, turnMetrics, transcript, summary } = dataset;
-  const [activeBucket, setActiveBucket] = useState<ContextBucketKey | null>('frozenL0');
+  const [activeBucket, setActiveBucket] = useState<ContextBucketKey | null>(null);
+  const [layer, setLayer] = useState<Layer | null>(null);
   const [selectedThetaHash, setSelectedThetaHash] = useState<string>(
     governanceSnapshots[governanceSnapshots.length - 1]?.thetaHash ?? '',
   );
@@ -146,181 +149,80 @@ export function ContextGovernanceView({ dataset }: Props) {
     [transcript],
   );
 
-  const cacheHitPct =
-    contextReport.providerUsage.cacheHitRatio !== null
-      ? `${(contextReport.providerUsage.cacheHitRatio * 100).toFixed(1)}%`
-      : 'N/A';
-
-  const groupTotals = [
-    { label: 'FROZEN L0 + SYS', tokens: contextReport.totals.systemTokens, color: '#0E0F12' },
-    { label: 'TOOL SCHEMAS', tokens: contextReport.totals.toolsTokens, color: '#1B4D89' },
-    { label: 'L1 / L3 / DIGEST', tokens: contextReport.totals.injectedTokens, color: '#E2001A' },
-    { label: 'DIALOGUE BODY', tokens: contextReport.totals.conversationTokens, color: '#76787E' },
-  ];
+  const { totals, providerUsage: usage } = contextReport;
+  const visible = BUCKET_META.filter(m => layer === null || m.group === layer);
+  const toggle = (key: ContextBucketKey) => setActiveBucket(activeBucket === key ? null : key);
+  const delivered = turnMetrics.filter(t => turnKind(t) === 'delivered').length;
+  const silent = turnMetrics.filter(t => turnKind(t) === 'silent').length;
+  const missing = turnMetrics.filter(t => turnKind(t) === 'missing').length;
+  const other = turnMetrics.length - delivered - silent - missing;
 
   return (
     <div className="stack-lg">
-      {/* Row 1: 4-Cell Swiss KPI Architecture */}
-      <section className="grid-12 tight-hairline" aria-label="Context and P6 Key Metrics">
-        <div className="col-3 kpi-cell">
-          <div>
-            <div className="label-micro">01.A · ACTIVE CONTEXT BUDGET</div>
-            <div className="hero-figure" style={{ marginTop: 10 }}>
-              {contextReport.totals.activeContextTokens.toLocaleString()}
-            </div>
-            <div className="label-micro" style={{ marginTop: 6 }}>
-              EST. TOKENS ACROSS {contextReport.activeSurfaceNodes} SURFACE NODES
-            </div>
-          </div>
-          <div className="kpi-meta">
-            <span>ARCHIVED: {contextReport.archivedNodes} NODES</span>
-            <span>RECLAIMED: {contextReport.totals.tokensReclaimedByCompaction} TOK</span>
-          </div>
-        </div>
-
-        <div className="col-3 kpi-cell">
-          <div>
-            <div className="label-micro">01.B · KV CACHE HIT RATIO</div>
-            <div className="hero-figure is-cobalt" style={{ marginTop: 10 }}>
-              {cacheHitPct}
-            </div>
-            <div className="label-micro" style={{ marginTop: 6 }}>
-              {contextReport.providerUsage.reportedSteps} BILLED PROVIDER STEPS
-            </div>
-          </div>
-          <div className="kpi-meta">
-            <span>READ: {contextReport.providerUsage.cacheReadTokens.toLocaleString()}</span>
-            <span>UNCACHED: {contextReport.providerUsage.inputTokens.toLocaleString()}</span>
-          </div>
-        </div>
-
-        <div className="col-3 kpi-cell">
-          <div>
-            <div className="label-micro">01.C · L0 PREFIX INTEGRITY LOCK</div>
-            <div
-              className={`hero-figure ${contextReport.l0PrefixStable ? '' : 'is-alert'}`}
-              style={{ marginTop: 10 }}
-            >
-              {contextReport.l0PrefixStable ? 'STABLE' : 'DRIFTED'}
-            </div>
-            <div className="mono" style={{ marginTop: 6, fontSize: 11, color: 'var(--ink-secondary)' }}>
-              SHA256: {(contextReport.l0PrefixHash ?? summary.l0Hash).slice(0, 16)}…
-            </div>
-          </div>
-          <div className="kpi-meta">
-            <span>BREAK SEQS: {contextReport.l0PrefixBreakSeqs.length}</span>
-            <span>TOOLS: {contextReport.toolCount} BOUND</span>
-          </div>
-        </div>
-
-        <div className="col-3 kpi-cell">
-          <div>
-            <div className="label-micro">01.D · P6 STRUCTURAL MISSINGNESS</div>
-            <div
-              className={`hero-figure ${summary.structuralMissingCount > 0 ? 'is-alert' : ''}`}
-              style={{ marginTop: 10 }}
-            >
-              {String(summary.structuralMissingCount).padStart(2, '0')}
-              <span style={{ fontSize: 18, color: 'var(--ink-muted)', marginLeft: 6 }}>
-                / {summary.totalTurns}
-              </span>
-            </div>
-            <div className="label-micro" style={{ marginTop: 6 }}>
-              OPEN_OBSERVED: {summary.openObservedTotal} · P6 LEAKAGE:{' '}
-              {summary.p6LeakageDetected ? 'TRUE' : 'FALSE'}
-            </div>
-          </div>
-          <div className="kpi-meta">
-            <span>Θ_t SNAPSHOTS: {governanceSnapshots.length}</span>
-            <span style={{ color: summary.silentUndatedShiftsTotal > 0 ? 'var(--accent-red)' : undefined }}>
-              SILENT SHIFTS: {summary.silentUndatedShiftsTotal}
-            </span>
-          </div>
-        </div>
+      <section className="metrics" aria-label="上下文关键指标">
+        <Metric icon="layers" label="活跃上下文"
+          value={<>{totals.activeContextTokens.toLocaleString()}<small>Tokens</small></>}
+          hint={`${contextReport.activeSurfaceNodes} 个活跃节点 · ${contextReport.archivedNodes} 个已归档`}
+          detail={`估算总量 · 压缩已回收 ${totals.tokensReclaimedByCompaction.toLocaleString()} Tokens`} />
+        <Metric icon="bolt" tone="teal" label="KV 缓存命中率"
+          value={usage.cacheHitRatio == null ? '—' : <>{(usage.cacheHitRatio * 100).toFixed(1)}<small>%</small></>}
+          hint={`服务商上报 ${usage.reportedSteps} 步`}
+          detail={`读取缓存 ${usage.cacheReadTokens.toLocaleString()} · 未缓存输入 ${usage.inputTokens.toLocaleString()} Tokens`} />
+        <Metric icon="shield" tone={contextReport.l0PrefixStable ? 'blue' : 'red'} label="L0 前缀"
+          value={!contextReport.l0PrefixStable ? '偏移' : contextReport.l0PrefixHash ? '稳定' : '未观测'}
+          hint={`${contextReport.l0PrefixBreakSeqs.length} 次中断 · ${contextReport.toolCount} 个工具`}
+          detail={contextReport.l0PrefixHash ? `SHA-256 · ${contextReport.l0PrefixHash}` : '当前上下文没有 L0 前缀记录'} />
+        <Metric icon="pulse" tone={summary.structuralMissingCount > 0 ? 'amber' : 'teal'} label="P6 结构缺失"
+          value={<>{summary.structuralMissingCount}<small>/ {summary.totalTurns} 轮</small></>}
+          hint={dataset.sourceKind === 'http-api' ? `可观测 ${summary.openObservedTotal} 轮` :
+            `可观测 ${summary.openObservedTotal} 轮 · ${summary.p6LeakageDetected ? '检测到泄漏' : '未检测到泄漏'}`}
+          detail={`治理快照 ${governanceSnapshots.length} 份 · 静默偏移 ${summary.silentUndatedShiftsTotal} 次`} />
       </section>
 
-      {/* Row 2: Flat Swiss Stacked Context Allocation Bar + 12-Bucket Ledger */}
-      <section className="swiss-panel">
-        <div className="panel-head">
-          <div>
-            <div className="section-index">SECTION 01 · /CONTEXT SURFACE BUDGET</div>
-            <h2 className="section-title">上下文分层占比与表面压缩账本</h2>
-          </div>
-          <div className="subbar-group">
-            {groupTotals.map((g) => (
-              <div key={g.label} className="subbar-kv mono" style={{ fontSize: 11 }}>
-                <span
-                  style={{
-                    display: 'inline-block',
-                    width: 10,
-                    height: 10,
-                    background: g.color,
-                  }}
-                />
-                <span className="subbar-k">{g.label}</span>
-                <span className="subbar-v">
-                  {((g.tokens / activeTotal) * 100).toFixed(1)}%
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
+      <div className="chart-pair">
+        <Allocation totals={totals} selected={layer} onSelect={id => { setLayer(id); setActiveBucket(null); }} />
+        <DeliveryChart turns={turnMetrics} inspect={no => {
+          setSelectedTurnNo(no);
+          document.getElementById(`turn-${no}`)?.focus();
+        }} />
+      </div>
 
-        <div className="panel-body stack-md">
-          {/* Flat Swiss Stacked Bar */}
-          <div>
-            <div className="stacked-bar-wrap" role="img" aria-label="Context token allocation bar">
-              {BUCKET_META.map((meta) => {
-                const bucket = contextReport.buckets[meta.key];
-                const pct = (bucket.tokens / activeTotal) * 100;
+      <div className="ledger-pair">
+        <section className="swiss-panel">
+          <header className="chart-head">
+            <h2><Icon name="list" />分层明细</h2>
+            {layer ? <button className="clear-layer" onClick={() => setLayer(null)}>全部分层 <Icon name="close" size={14} /></button>
+              : <span>{visible.length} 个分项</span>}
+          </header>
+          <div className="panel-body stack-md">
+            <div className="stacked-bar-wrap" aria-label="按分项高亮明细">
+              {BUCKET_META.map(meta => {
+                const tokens = contextReport.buckets[meta.key].tokens;
+                const pct = (tokens / activeTotal) * 100;
                 if (pct <= 0) return null;
-                const isSelected = activeBucket === meta.key;
                 return (
-                  <div
-                    key={meta.key}
-                    className={`stacked-segment ${isSelected ? 'is-active' : ''}`}
-                    style={{
-                      width: `${pct}%`,
-                      backgroundColor: meta.color,
-                    }}
-                    title={`${meta.label}: ${bucket.tokens} tokens (${pct.toFixed(1)}%)`}
-                    onClick={() => setActiveBucket(isSelected ? null : meta.key)}
-                  />
+                  <button key={meta.key} className="stacked-segment"
+                    style={{ width: `${pct}%`, background: meta.color, opacity: layer && layer !== meta.group ? 0.32 : 1 }}
+                    aria-pressed={activeBucket === meta.key}
+                    title={`${meta.label} · ${tokens.toLocaleString()} Tokens (${pct.toFixed(1)}%)`}
+                    onClick={() => { if (layer && layer !== meta.group) setLayer(null); toggle(meta.key); }} />
                 );
               })}
             </div>
-            <div
-              className="mono"
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                marginTop: 6,
-                fontSize: 10,
-                color: 'var(--ink-muted)',
-              }}
-            >
-              <span>0% · PREFIX START (FROZEN L0)</span>
-              <span>CLICK ANY SEGMENT TO HIGHLIGHT BUCKET ROW</span>
-              <span>100% · {contextReport.totals.activeContextTokens.toLocaleString()} TOK</span>
-            </div>
-          </div>
-
-          {/* 12-Col Split: Bucket Breakdown Table (8) + Compaction Operations (4) */}
-          <div className="grid-12">
-            <div className="col-8">
-              <table className="swiss-table">
+            <div className="table-scroll">
+              <table className="swiss-table breakdown">
                 <thead>
                   <tr>
-                    <th>Bucket</th>
-                    <th>Layer</th>
-                    <th>Items</th>
-                    <th>Chars</th>
-                    <th>Est. Tokens</th>
-                    <th>Share</th>
+                    <th>内容</th>
+                    <th>层级</th>
+                    <th>数量</th>
+                    <th>字符</th>
+                    <th>Tokens</th>
+                    <th>总占比</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {BUCKET_META.map((meta) => {
+                  {visible.map((meta) => {
                     const b = contextReport.buckets[meta.key];
                     const share = (b.tokens / activeTotal) * 100;
                     const isSelected = activeBucket === meta.key;
@@ -328,7 +230,7 @@ export function ContextGovernanceView({ dataset }: Props) {
                       <tr
                         key={meta.key}
                         className={`is-clickable ${isSelected ? 'is-selected' : ''}`}
-                        onClick={() => setActiveBucket(isSelected ? null : meta.key)}
+                        onClick={() => toggle(meta.key)}
                       >
                         <td>
                           <span
@@ -340,7 +242,7 @@ export function ContextGovernanceView({ dataset }: Props) {
                               marginRight: 8,
                             }}
                           />
-                          {meta.label}
+                          <button title={meta.key} className="row-label" aria-pressed={isSelected}>{meta.label}</button>
                         </td>
                         <td className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
                           {meta.group}
@@ -357,11 +259,11 @@ export function ContextGovernanceView({ dataset }: Props) {
                                 className="meter-fill"
                                 style={{
                                   width: `${Math.min(100, share)}%`,
-                                  background: meta.key === 'l1StateShift' ? 'var(--accent-red)' : meta.color,
+                                  background: meta.color,
                                 }}
                               />
                             </div>
-                            <span style={{ width: 38 }}>{share.toFixed(1)}%</span>
+                            <span style={{ width: 38 }}>{totals.activeContextTokens ? `${share.toFixed(1)}%` : '—'}</span>
                           </div>
                         </td>
                       </tr>
@@ -370,83 +272,70 @@ export function ContextGovernanceView({ dataset }: Props) {
                 </tbody>
               </table>
             </div>
-
-            <div className="col-4 stack-md">
-              <div style={{ border: '1px solid var(--line-hair)', padding: 14 }}>
-                <div className="label-micro">SURFACE COMPACTION LOG (surfaceOp.replace)</div>
-                <div className="stack-sm" style={{ marginTop: 12 }}>
-                  {contextReport.compactions.length === 0 ? (
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                      NO COMPACTION OPS IN CURRENT SESSION
-                    </div>
-                  ) : (
-                    contextReport.compactions.map((c) => (
-                      <div
-                        key={c.seq}
-                        style={{
-                          borderTop: '1px solid var(--line-hair)',
-                          paddingTop: 10,
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 4,
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span className="tag tag-muted">{c.kind}</span>
-                          <span className="mono" style={{ fontSize: 11, fontWeight: 600 }}>
-                            -{c.netTokensSaved} TOK
-                          </span>
-                        </div>
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--ink-secondary)' }}>
-                          SEQ #{c.seq} · SHADOWED [{c.startSeq}..{c.endSeq}] ({c.shadowedCount} NODES)
-                        </div>
-                        <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
-                          {c.shadowedTokens} → {c.replacementTokens} TOK
-                        </div>
+          </div>
+        </section>
+        <div className="stack-md">
+          <section className="swiss-panel">
+            <header className="chart-head">
+              <h2><Icon name="time" />压缩记录</h2><span>{contextReport.compactions.length} 次</span>
+            </header>
+            <div className="panel-body">
+              <div className="reclaimed">累计回收 <strong>{totals.tokensReclaimedByCompaction.toLocaleString()}</strong> Tokens</div>
+              <div className="compactions">
+                {contextReport.compactions.length === 0 ? <p className="empty">本次会话暂无压缩记录</p> :
+                  contextReport.compactions.map(c => (
+                    <div key={c.seq} className="operation">
+                      <div className="row-between">
+                        <b title={c.kind}>{{ episode_digest: '情节摘要', cue_cleanup: '清理线索',
+                          compact_checkpoint: '压缩检查点', surface_replace: '替换上下文' }[c.kind] ?? c.kind}</b>
+                        <strong>{(-c.netTokensSaved).toLocaleString()} Tok</strong>
                       </div>
-                    ))
-                  )}
-                </div>
-              </div>
-
-              <div style={{ border: '1px solid var(--line-hair)', padding: 14 }}>
-                <div className="label-micro">BOUND TOOL SCHEMAS ({contextReport.toolCount})</div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
-                  {contextReport.toolNames.length === 0 ? (
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                      NONE
-                    </span>
-                  ) : (
-                    contextReport.toolNames.map((name) => (
-                      <span key={name} className="tag tag-cobalt-outline">
-                        {name}
-                      </span>
-                    ))
-                  )}
-                </div>
-                <div
-                  className="mono"
-                  style={{
-                    marginTop: 12,
-                    paddingTop: 10,
-                    borderTop: '1px solid var(--line-hair)',
-                    fontSize: 11,
-                    color: 'var(--ink-secondary)',
-                    display: 'grid',
-                    gridTemplateColumns: '1fr 1fr',
-                    gap: 6,
-                  }}
-                >
-                  <span>OUTPUT: {contextReport.providerUsage.outputTokens}</span>
-                  <span>REASONING: {contextReport.providerUsage.reasoningTokens}</span>
-                  <span>CACHE WRITE: {contextReport.providerUsage.cacheWriteTokens}</span>
-                  <span>REQUESTS: {contextReport.requestCount}</span>
-                </div>
+                      <small>#{c.seq} · 节点 {c.startSeq}–{c.endSeq}（{c.shadowedCount} 个）· {c.shadowedTokens} → {c.replacementTokens}</small>
+                    </div>
+                  ))}
               </div>
             </div>
-          </div>
+          </section>
+          <section className="swiss-panel">
+            <header className="chart-head">
+              <h2><Icon name="config" />绑定工具</h2><span>{contextReport.toolCount} 个</span>
+            </header>
+            <div className="panel-body">
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {contextReport.toolNames.length === 0 ? (
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                    暂无绑定工具
+                  </span>
+                ) : (
+                  contextReport.toolNames.map((name) => (
+                    <span key={name} className="tag tag-cobalt-outline">
+                      {name}
+                    </span>
+                  ))
+                )}
+              </div>
+              <div
+                className="mono"
+                style={{
+                  marginTop: 12,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--line-hair)',
+                  fontSize: 11,
+                  color: 'var(--ink-secondary)',
+                  display: 'grid',
+                  gridTemplateColumns: '1fr 1fr',
+                  gap: 6,
+                }}
+              >
+                <span>输出 {contextReport.providerUsage.outputTokens}</span>
+                <span>推理 {contextReport.providerUsage.reasoningTokens}</span>
+                <span>写入缓存 {contextReport.providerUsage.cacheWriteTokens}</span>
+                <span>请求数 {contextReport.requestCount}</span>
+              </div>
+            </div>
+          </section>
         </div>
-      </section>
+      </div>
 
       {/* Row 3: Datable Governance Θ_t Timeline (7) + P6 Structural Missingness Audit (5) */}
       <section className="grid-12">
@@ -454,24 +343,24 @@ export function ContextGovernanceView({ dataset }: Props) {
         <div className="col-7 swiss-panel">
           <div className="panel-head">
             <div>
-              <div className="section-index">SECTION 02 · DATABLE GOVERNANCE LEDGER (Θ_t)</div>
-              <h2 className="section-title">可定年治理快照时间线与静默偏移审计</h2>
+              <div className="section-index">Governance · Θ_t</div>
+              <h2 className="section-title">治理快照与静默偏移</h2>
             </div>
             <span className="tag tag-red-outline">
-              SILENT UNDATED: {governanceSnapshots.filter((s) => s.isSilentUndatedShift).length} /{' '}
+              静默偏移 {governanceSnapshots.filter((s) => s.isSilentUndatedShift).length} /{' '}
               {governanceSnapshots.length}
             </span>
           </div>
 
           <div className="panel-body stack-md">
-            <table className="swiss-table">
+            <DataTable>
               <thead>
                 <tr>
-                  <th>Θ_t Hash</th>
-                  <th>Effective At</th>
-                  <th>Disclosure</th>
-                  <th>Quota / Policy</th>
-                  <th>Audit Flag</th>
+                  <th>Θ_t 摘要</th>
+                  <th>生效时间</th>
+                  <th>披露</th>
+                  <th>额度与策略</th>
+                  <th>审计</th>
                 </tr>
               </thead>
               <tbody>
@@ -486,7 +375,7 @@ export function ContextGovernanceView({ dataset }: Props) {
                       onClick={() => setSelectedThetaHash(snap.thetaHash)}
                     >
                       <td className="mono" style={{ fontWeight: 600 }}>
-                        {snap.thetaHash.slice(0, 10)}
+                        <button className="row-label">{snap.thetaHash.slice(0, 10)}</button>
                       </td>
                       <td className="mono">{formatTime(snap.authorEffectiveAt)}</td>
                       <td className="mono" style={{ fontSize: 11 }}>
@@ -507,7 +396,7 @@ export function ContextGovernanceView({ dataset }: Props) {
                   );
                 })}
               </tbody>
-            </table>
+            </DataTable>
 
             {selectedSnapshot && (
               <div style={{ border: '1px solid var(--line-strong)', padding: 16 }}>
@@ -582,8 +471,8 @@ export function ContextGovernanceView({ dataset }: Props) {
         <div className="col-5 swiss-panel accent-top">
           <div className="panel-head">
             <div>
-              <div className="section-index">SECTION 03 · P6 STRUCTURAL MISSINGNESS</div>
-              <h2 className="section-title">轮次交付结果与结构性缺失矩阵</h2>
+              <div className="section-index">Delivery · P6</div>
+              <h2 className="section-title">逐轮交付明细</h2>
             </div>
             <span className="mono" style={{ fontSize: 11 }}>
               N={turnMetrics.length}
@@ -591,35 +480,26 @@ export function ContextGovernanceView({ dataset }: Props) {
           </div>
 
           <div className="panel-body stack-md">
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 11 }} className="mono">
-              <span>
-                <span style={{ display: 'inline-block', width: 9, height: 9, border: '1px solid #0E0F12', marginRight: 5 }} />
-                DELIVERED ({summary.deliveredReplies})
-              </span>
-              <span>
-                <span style={{ display: 'inline-block', width: 9, height: 9, background: '#EFEFEB', border: '1px solid #A8A8A3', marginRight: 5 }} />
-                VOLUNTARY SKIP ({summary.voluntarySkips})
-              </span>
-              <span style={{ color: 'var(--accent-red)', fontWeight: 600 }}>
-                <span style={{ display: 'inline-block', width: 9, height: 9, background: '#E2001A', marginRight: 5 }} />
-                STRUCTURAL_MISSING ({summary.structuralMissingCount})
-              </span>
+            <div className="trend-key matrix-key">
+              <span><i style={{ background: 'var(--violet)' }} />完整送达 {delivered}</span>
+              <span><i style={{ background: 'var(--aqua)' }} />主动静默 {silent}</span>
+              <span><i style={{ background: 'var(--gold)' }} />结构缺失 {missing}</span>
+              {other > 0 && <span>其他结果 {other}</span>}
             </div>
 
             {/* Turn Matrix */}
             <div className="turn-matrix">
               {turnMetrics.map((t) => {
-                const isSm = t.missingnessClass === 'STRUCTURAL_MISSING';
-                const isSkip = !isSm && t.botReply === null;
+                const kind = turnKind(t);
                 const isDm = t.fieldType === 'private_dm';
                 const isSelected = selectedTurn?.turnNo === t.turnNo;
                 return (
                   <button
                     key={t.turnNo}
+                    id={`turn-${t.turnNo}`}
+                    aria-pressed={isSelected}
                     type="button"
-                    className={`turn-cell ${
-                      isSm ? 'is-sm' : isSkip ? 'is-skip' : 'is-delivered'
-                    } ${isDm ? 'is-dm' : ''} ${isSelected ? 'is-selected' : ''}`}
+                    className={`turn-cell is-${kind} ${isDm ? 'is-dm' : ''} ${isSelected ? 'is-selected' : ''}`}
                     onClick={() => setSelectedTurnNo(t.turnNo)}
                     title={`T${t.turnNo} · ${t.outcomeCode} · ${t.missingnessClass}`}
                   >
@@ -634,7 +514,7 @@ export function ContextGovernanceView({ dataset }: Props) {
             {exogenousEvents.length > 0 && (
               <div style={{ borderTop: '1px solid var(--line-hair)', paddingTop: 10 }}>
                 <div className="label-micro" style={{ marginBottom: 6 }}>
-                  EXOGENOUS PERTURBATION EVENTS
+                  外部事件
                 </div>
                 <div className="stack-sm">
                   {exogenousEvents.map((ev) => (
@@ -682,7 +562,7 @@ export function ContextGovernanceView({ dataset }: Props) {
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span className="mono" style={{ fontWeight: 600 }}>
-                    TURN #{String(selectedTurn.turnNo).padStart(2, '0')} · {selectedTurn.speakerId}
+                    轮次 #{String(selectedTurn.turnNo).padStart(2, '0')} · {selectedTurn.speakerId}
                   </span>
                   <span
                     className={`tag ${
@@ -704,12 +584,12 @@ export function ContextGovernanceView({ dataset }: Props) {
                 </div>
 
                 <div style={{ fontSize: 12, paddingTop: 6, borderTop: '1px solid var(--line-hair)' }}>
-                  <div className="label-micro">USER INPUT ({selectedTurn.fieldType})</div>
+                  <div className="label-micro">用户输入 ({selectedTurn.fieldType})</div>
                   <div style={{ marginTop: 3 }}>{selectedTurn.userText}</div>
                 </div>
 
                 <div style={{ fontSize: 12 }}>
-                  <div className="label-micro">AGENT OUTPUT</div>
+                  <div className="label-micro">角色回复</div>
                   <div style={{ marginTop: 3, color: selectedTurn.botReply ? 'var(--ink-primary)' : 'var(--accent-red)' }}>
                     {selectedTurn.botReply ??
                       `[NO REPLY DELIVERED — ${selectedTurn.missingnessClass}: ${selectedTurn.gateReason}]`}

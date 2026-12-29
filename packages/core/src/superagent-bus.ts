@@ -181,7 +181,7 @@ export class DurableEffectRunner {
   }
 }
 
-export type OutboxDeliveryResult = 'sent' | 'waiting' | 'channel_ignored' | 'channel_gone';
+export type OutboxDeliveryResult = 'sent' | 'dry_run' | 'unverified' | 'waiting' | 'channel_ignored' | 'channel_gone';
 
 export type OutboxTransport = (receipt: ProactiveOutboxRow) => Promise<OutboxDeliveryResult>;
 
@@ -307,11 +307,14 @@ export class SuperAgentOutbox {
       throw new LaterError('Target session or channel temporarily unavailable', 10_000);
     }
 
+    const settledAt=new Date(this.nowMs()).toISOString();
     this.storage.atomic(() => {
+      if (this.storage.domain.getProactiveOutbox(messageId)?.status!=='pending') return;
       this.storage.domain.settleProactiveOutbox({
         messageId,
-        status: outcome,
-        deliveredAt: outcome === 'sent' ? nowIso : null,
+        status: outcome==='dry_run' || outcome==='unverified' ? 'channel_ignored' : outcome,
+        deliveryMode: outcome==='dry_run' || outcome==='unverified' ? outcome : outcome==='sent' ? 'external': undefined,
+        deliveredAt: outcome === 'sent' ? settledAt : null,
         followupHours: this.followupHours?.(receipt.roleId, receipt.audienceId, receipt.targetSessionId),
       });
       if (outcome === 'sent') {
@@ -326,10 +329,10 @@ export class SuperAgentOutbox {
           payload: {
             messageId: receipt.messageId,
             producerKind: receipt.producerKind,
-            deliveredAt: nowIso,
+            deliveredAt: settledAt,
             followupTopic: receipt.followupTopic,
           },
-          nowIso,
+          nowIso:settledAt,
         });
       }
     });

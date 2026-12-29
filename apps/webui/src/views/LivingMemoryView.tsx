@@ -1,3 +1,4 @@
+import { DataTable, Icon } from '../Visuals';
 import { useMemo, useState } from 'react';
 import type { ConflictAdjudicationAction } from '../api/client';
 import type {
@@ -72,17 +73,17 @@ function epistemicTagClass(kind: EpistemicKind): string {
 function epistemicLabel(kind: EpistemicKind): string {
   switch (kind) {
     case 'reality':
-      return 'REALITY · 现实';
+      return '现实';
     case 'user_claim':
-      return 'USER_CLAIM · 自述';
+      return '自述';
     case 'plan':
-      return 'PLAN · 计划';
+      return '计划';
     case 'dream':
-      return 'DREAM · 梦境';
+      return '梦境';
     case 'fiction':
-      return 'FICTION · 虚构';
+      return '虚构';
     case 'inferred':
-      return 'INFERRED · 推断';
+      return '推断';
   }
 }
 
@@ -207,8 +208,7 @@ export function LivingMemoryView({
 
   return (
     <div className="stack-lg">
-      {/* LivingMemory v2 Sub-Tab Bar */}
-      <section className="swiss-panel">
+      <section className="swiss-panel memory-controls">
         <div className="panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: '10px 16px' }}>
           <div className="seg-group">
             <button
@@ -216,31 +216,39 @@ export function LivingMemoryView({
               className={`seg-btn ${subTab === 'memories' ? 'is-active' : ''}`}
               onClick={() => setSubTab('memories')}
             >
-              01 · MEMORIES &amp; CONFLICTS ({memories.length})
+              记忆与冲突 ({memories.length})
             </button>
             <button
               type="button"
               className={`seg-btn ${subTab === 'atoms' ? 'is-active' : ''}`}
               onClick={() => setSubTab('atoms')}
             >
-              02 · TYPED ATOMS / TTL ({factAtoms.length})
+              事实原子 ({factAtoms.length})
             </button>
             <button
               type="button"
               className={`seg-btn ${subTab === 'profiles' ? 'is-active' : ''}`}
               onClick={() => setSubTab('profiles')}
             >
-              03 · USER PROFILES ({profiles.length}{totalPendingProfileItems > 0 ? ` · ${totalPendingProfileItems} PENDING` : ''})
+              用户画像 ({profiles.length}{totalPendingProfileItems > 0 ? ` · ${totalPendingProfileItems} 待审核` : ''})
             </button>
             <button
               type="button"
               className={`seg-btn ${subTab === 'traces' ? 'is-active' : ''}`}
               onClick={() => setSubTab('traces')}
             >
-              04 · RECALL TRACES ({recallTraces.length})
+              召回追踪 ({recallTraces.length})
             </button>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div className="memory-actions">
+            {subTab === 'memories' && <button type="button" className="btn btn-ghost" onClick={() => {
+              setShowResolved(false);
+              const queue = document.getElementById('memory-conflicts');
+              queue?.focus({ preventScroll: true });
+              queue?.scrollIntoView({ block: 'start' });
+            }}>
+              待裁决 {pendingConflictsCount}<Icon name="arrow" size={14} />
+            </button>}
             <button
               type="button"
               className="btn"
@@ -254,7 +262,7 @@ export function LivingMemoryView({
                 }
               }}
             >
-              RUN ATOM LIFECYCLE
+              执行原子维护
             </button>
             <button
               type="button"
@@ -269,7 +277,7 @@ export function LivingMemoryView({
                 }
               }}
             >
-              RUN DECAY CATCHUP
+              补算衰减
             </button>
           </div>
         </div>
@@ -281,14 +289,14 @@ export function LivingMemoryView({
       <section className="swiss-panel">
         <div className="panel-head">
           <div>
-            <div className="section-index">SECTION 01 · 3D SCOPE ISOLATION (ROLE × AUDIENCE × VISIBILITY)</div>
-            <h2 className="section-title">活记忆三维作用域过滤与认识论边界守卫</h2>
+            <div className="section-index">Scope &amp; visibility</div>
+            <h2 className="section-title">记忆范围</h2>
           </div>
           <div className="subbar-group mono" style={{ fontSize: 11 }}>
-            <span className="tag tag-ink">REALITY: {realityCount}</span>
-            <span className="tag tag-red">DREAM / PLAN / NON-REALITY: {nonRealityCount}</span>
-            <span className="tag tag-cobalt-outline">
-              CROSS-FIELD LEAKS: {summary.privateMemoryLeakCount}
+            <span className="tag tag-ink">现实 {realityCount}</span>
+            <span className="tag tag-cobalt-outline">其他类型 {nonRealityCount}</span>
+            <span className={summary.privateMemoryLeakCount ? 'tag tag-red' : 'tag tag-muted'}>
+              跨场域泄漏 {summary.privateMemoryLeakCount}
             </span>
           </div>
         </div>
@@ -297,7 +305,7 @@ export function LivingMemoryView({
           <div className="grid-12" style={{ gap: 14, alignItems: 'end' }}>
             <div className="col-3">
               <div className="label-micro" style={{ marginBottom: 6 }}>
-                DIM 1 · ROLE_ID
+                角色
               </div>
               <div className="seg-group">
                 {roleOptions.map((r) => (
@@ -307,7 +315,7 @@ export function LivingMemoryView({
                     className={`seg-btn ${roleFilter === r ? 'is-active' : ''}`}
                     onClick={() => setRoleFilter(r)}
                   >
-                    {r}
+                    {r === 'ALL' ? '全部' : r}
                   </button>
                 ))}
               </div>
@@ -315,7 +323,7 @@ export function LivingMemoryView({
 
             <div className="col-3">
               <div className="label-micro" style={{ marginBottom: 6 }}>
-                DIM 2 · AUDIENCE_ID
+                受众
               </div>
               <select
                 className="swiss-select"
@@ -324,7 +332,7 @@ export function LivingMemoryView({
               >
                 {audienceOptions.map((aud) => (
                   <option key={aud} value={aud}>
-                    {aud === 'ALL' ? 'ALL AUDIENCES' : aud}
+                    {aud === 'ALL' ? '全部受众' : aud}
                   </option>
                 ))}
               </select>
@@ -332,7 +340,7 @@ export function LivingMemoryView({
 
             <div className="col-6">
               <div className="label-micro" style={{ marginBottom: 6 }}>
-                DIM 3 · VISIBILITY POLICY
+                可见范围
               </div>
               <div className="seg-group">
                 {VISIBILITIES.map((v) => (
@@ -342,7 +350,7 @@ export function LivingMemoryView({
                     className={`seg-btn ${visibilityFilter === v ? 'is-active' : ''}`}
                     onClick={() => setVisibilityFilter(v)}
                   >
-                    {v}
+                    {{ ALL: '全部', private_only: '仅私聊', group_public: '群内公开', role_shared: '角色共享', session_isolated: '会话隔离' }[v]}
                   </button>
                 ))}
               </div>
@@ -350,7 +358,7 @@ export function LivingMemoryView({
 
             <div className="col-12" style={{ borderTop: '1px solid var(--line-hair)', paddingTop: 12 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-                <div className="label-micro">EPISTEMIC_KIND GUARD (STRICT REALITY / DREAM / PLAN SEPARATION)</div>
+                <div className="label-micro">记忆性质</div>
                 <div className="seg-group">
                   {EPISTEMIC_KINDS.map((ep) => (
                     <button
@@ -365,7 +373,7 @@ export function LivingMemoryView({
                       }`}
                       onClick={() => setEpistemicFilter(ep)}
                     >
-                      {ep}
+                      {ep === 'ALL' ? '全部' : epistemicLabel(ep)}
                     </button>
                   ))}
                 </div>
@@ -377,27 +385,27 @@ export function LivingMemoryView({
 
       {/* Row 2: LivingMemory Atom Registry + FadeMem & Chain of Recall (7) | Conflict Adjudication Queue (5) */}
       <section className="grid-12">
-        {/* Left: Memory Registry + Dual Timeline + FadeMem + Chain of Recall */}
+        {/* Left: Memory Registry + 发生与录入时间 + FadeMem + Chain of Recall */}
         <div className="col-7 swiss-panel">
           <div className="panel-head">
             <div>
-              <div className="section-index">SECTION 02 · LIVINGMEMORY ATOMS &amp; CHAIN OF RECALL</div>
-              <h2 className="section-title">记忆条目双时间轴、FadeMem 半衰期与召回链</h2>
+              <div className="section-index">Living memory</div>
+              <h2 className="section-title">记忆列表与召回链</h2>
             </div>
             <span className="mono" style={{ fontSize: 11 }}>
-              MATCHED {filteredMemories.length} / {memories.length}
+              匹配 {filteredMemories.length} / {memories.length}
             </span>
           </div>
 
           <div className="panel-body stack-md">
-            <table className="swiss-table">
+            <DataTable>
               <thead>
                 <tr>
-                  <th>Title / Scope</th>
-                  <th>Epistemic</th>
-                  <th>Dual Timeline</th>
-                  <th>Half-Life</th>
-                  <th>Status</th>
+                  <th>标题与范围</th>
+                  <th>性质</th>
+                  <th>发生与录入时间</th>
+                  <th>半衰期</th>
+                  <th>状态</th>
                 </tr>
               </thead>
               <tbody>
@@ -412,7 +420,7 @@ export function LivingMemoryView({
                       onClick={() => setSelectedMemId(m.memId)}
                     >
                       <td>
-                        <div style={{ fontWeight: 600 }}>{m.title}</div>
+                        <button className="row-label">{m.title}</button>
                         <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)', marginTop: 2 }}>
                           {m.audienceId} · {m.visibility} · {m.kind}
                         </div>
@@ -434,7 +442,7 @@ export function LivingMemoryView({
                       </td>
                       <td>
                         <span className={`tag ${m.status === 'active' || m.status === 'adopted' ? 'tag-ink' : m.status === 'proposed' ? 'tag-cobalt-outline' : 'tag-muted'}`}>
-                          {m.status}
+                          {{ proposed: '候选', active: '生效', adopted: '已采纳', merged: '已合并', aged: '已归档', retracted: '已撤回', deleted: '已删除' }[m.status]}
                         </span>
                       </td>
                     </tr>
@@ -443,25 +451,25 @@ export function LivingMemoryView({
                 {filteredMemories.length === 0 && (
                   <tr>
                     <td colSpan={5} className="mono" style={{ color: 'var(--ink-muted)' }}>
-                      NO MEMORY ATOMS MATCH CURRENT 3D SCOPE FILTER
+                      没有符合当前筛选条件的记忆
                     </td>
                   </tr>
                 )}
               </tbody>
-            </table>
+            </DataTable>
 
-            {/* Selected Atom Inspector: Dual Timeline + FadeMem Curve + Chain of Recall */}
+            {/* Selected Atom Inspector: 发生与录入时间 + FadeMem Curve + Chain of Recall */}
             {selectedMemory && (
               <div style={{ border: '1px solid var(--line-strong)', padding: 16 }} className="stack-md">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
                   <div>
                     <div className="label-micro">
-                      ATOM INSPECTOR · {selectedMemory.memId} · SHA {selectedMemory.checksum}
+                      记忆详情 · {selectedMemory.memId} · SHA {selectedMemory.checksum}
                     </div>
                     <div style={{ fontSize: 15, fontWeight: 600, marginTop: 4 }}>{selectedMemory.title}</div>
                   </div>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                    {selectedMemory.essential && <span className="tag tag-ink">ESSENTIAL</span>}
+                    {selectedMemory.essential && <span className="tag tag-ink">重要</span>}
                     <span className={`tag ${epistemicTagClass(selectedMemory.epistemicKind)}`}>
                       {selectedMemory.epistemicKind}
                     </span>
@@ -471,7 +479,7 @@ export function LivingMemoryView({
                         className="btn btn-primary"
                         onClick={() => void onArchiveRestoreMemory(selectedMemory.memId, 'restore')}
                       >
-                        RESTORE MEMORY
+                        恢复记忆
                       </button>
                     ) : (
                       <button
@@ -479,7 +487,7 @@ export function LivingMemoryView({
                         className="btn"
                         onClick={() => void onArchiveRestoreMemory(selectedMemory.memId, 'archive')}
                       >
-                        ARCHIVE
+                        归档记忆
                       </button>
                     )}
                     <button
@@ -488,7 +496,7 @@ export function LivingMemoryView({
                       disabled={loadingSources}
                       onClick={() => void handleFetchSources(selectedMemory.memId)}
                     >
-                      {loadingSources ? 'LOADING...' : 'RAW SOURCES'}
+                      {loadingSources ? '加载中…' : '原始来源'}
                     </button>
                   </div>
                 </div>
@@ -504,7 +512,7 @@ export function LivingMemoryView({
                 >
                   <div>{selectedMemory.content}</div>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--ink-secondary)', marginTop: 6 }}>
-                    FIRST-PERSON CUE: “{selectedMemory.firstPersonCue}”
+                    第一人称提示 · “{selectedMemory.firstPersonCue}”
                   </div>
                 </div>
 
@@ -516,20 +524,20 @@ export function LivingMemoryView({
                     </div>
                     <svg
                       viewBox={`0 0 ${decayW} ${decayH}`}
-                      style={{ width: '100%', height: 'auto', border: '1px solid var(--line-hair)', background: '#FFFFFF' }}
+                      style={{ width: '100%', height: 'auto', border: '1px solid var(--line-hair)', background: 'var(--bg-surface)' }}
                     >
                       {[0, 0.5, 1].map((t) => {
                         const y = dPadT + (1 - t) * dPlotH;
                         return (
                           <g key={t}>
-                            <line x1={dPadL} y1={y} x2={decayW - dPadR} y2={y} stroke="#ECECE8" strokeWidth={1} />
+                            <line x1={dPadL} y1={y} x2={decayW - dPadR} y2={y} stroke="var(--line-hair)" strokeWidth={1} />
                             <text
                               x={dPadL - 5}
                               y={y + 3}
                               textAnchor="end"
                               fontFamily="IBM Plex Mono, monospace"
                               fontSize="8"
-                              fill="#76787E"
+                              fill="var(--ink-muted)"
                             >
                               {t.toFixed(1)}
                             </text>
@@ -544,7 +552,7 @@ export function LivingMemoryView({
                             y1={dPadT}
                             x2={dPadL + (selectedMemory.halfLifeDays / horizonDays) * dPlotW}
                             y2={dPadT + dPlotH}
-                            stroke="#E2001A"
+                            stroke="var(--accent-red)"
                             strokeWidth={1}
                             strokeDasharray="2 2"
                           />
@@ -553,11 +561,11 @@ export function LivingMemoryView({
                             y={dPadT + 0.5 * dPlotH - 2.5}
                             width={5}
                             height={5}
-                            fill="#E2001A"
+                            fill="var(--accent-red)"
                           />
                         </>
                       )}
-                      <polyline fill="none" stroke="#0E0F12" strokeWidth={2} points={decayPolyline} />
+                      <polyline fill="none" stroke="var(--ink-primary)" strokeWidth={2} points={decayPolyline} />
                       {[0, 10, 20, 30].map((d) => (
                         <text
                           key={d}
@@ -566,7 +574,7 @@ export function LivingMemoryView({
                           textAnchor="middle"
                           fontFamily="IBM Plex Mono, monospace"
                           fontSize="8"
-                          fill="#4A4C52"
+                          fill="var(--ink-secondary)"
                         >
                           +{d}d
                         </text>
@@ -676,11 +684,11 @@ export function LivingMemoryView({
         </div>
 
         {/* Right: Memory Conflicts Manual Adjudication Queue */}
-        <div className="col-5 swiss-panel accent-top">
+        <div className="col-5 swiss-panel accent-top" id="memory-conflicts" tabIndex={-1}>
           <div className="panel-head">
             <div>
-              <div className="section-index">SECTION 03 · MEMORY_CONFLICTS TRIAGE</div>
-              <h2 className="section-title">新旧记忆冲突待决队列与人工裁决</h2>
+              <div className="section-index">Conflict review</div>
+              <h2 className="section-title">记忆冲突裁决</h2>
             </div>
             <span className={`tag ${pendingConflictsCount > 0 ? 'tag-red' : 'tag-ink'}`}>
               待裁决 {pendingConflictsCount}
@@ -726,7 +734,7 @@ export function LivingMemoryView({
                       {cnf.conflictId}
                     </span>
                     <div style={{ display: 'flex', gap: 5 }}>
-                      <span className="tag tag-muted">PRE: {cnf.preVerdict}</span>
+                      <span className="tag tag-muted">预判 · {{ supersede_old: '采纳新记忆', both_valid: '均有效', needs_review: '待复核' }[cnf.preVerdict]}</span>
                       <span
                         className={`tag ${
                           isPending
@@ -744,7 +752,7 @@ export function LivingMemoryView({
                   </div>
 
                   <div className="mono" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
-                    BASIS: {cnf.basis}
+                    依据 · {cnf.basis}
                   </div>
 
                   {/* Side-by-side Old vs New comparison */}
@@ -759,7 +767,7 @@ export function LivingMemoryView({
                       }}
                       onClick={() => oldMem && setSelectedMemId(oldMem.memId)}
                     >
-                      <div className="label-micro">OLD ATOM</div>
+                      <div className="label-micro">原记忆</div>
                       <div style={{ fontSize: 12, fontWeight: 600, marginTop: 3 }}>
                         {oldMem?.title ?? cnf.oldMemId}
                       </div>
@@ -784,7 +792,7 @@ export function LivingMemoryView({
                       onClick={() => newMem && setSelectedMemId(newMem.memId)}
                     >
                       <div className="label-micro" style={{ color: 'var(--accent-cobalt)' }}>
-                        NEW CANDIDATE
+                        新候选
                       </div>
                       <div style={{ fontSize: 12, fontWeight: 600, marginTop: 3 }}>
                         {newMem?.title ?? cnf.newMemId}
@@ -875,8 +883,8 @@ export function LivingMemoryView({
         <section className="swiss-panel">
           <div className="panel-head">
             <div>
-              <div className="section-index">LIVINGMEMORY V2 · TYPED MEMORY_ATOMS &amp; 3-STAGE TTL LIFECYCLE</div>
-              <h2 className="section-title">细粒度事实原子、衰减曲线与过期淘汰台账</h2>
+              <div className="section-index">Memory atoms · TTL</div>
+              <h2 className="section-title">事实原子与有效期</h2>
             </div>
             <div className="seg-group">
               {ATOM_TYPES.map((t) => (
@@ -886,21 +894,21 @@ export function LivingMemoryView({
                   className={`seg-btn ${atomTypeFilter === t ? 'is-active' : ''}`}
                   onClick={() => setAtomTypeFilter(t)}
                 >
-                  {t}
+                  {{ ALL: '全部', planned: '计划', episodic: '情节', preference: '偏好', relational: '关系', factual: '事实', unknown: '未知' }[t]}
                 </button>
               ))}
             </div>
           </div>
           <div className="panel-body flush">
-            <table className="swiss-table">
+            <DataTable>
               <thead>
                 <tr>
-                  <th>Atom Type / Curve</th>
-                  <th>Content &amp; Entities</th>
-                  <th>Scope / Parent</th>
-                  <th>TTL / Expires At</th>
-                  <th>Active Reinforce</th>
-                  <th>Status</th>
+                  <th>类型与衰减曲线</th>
+                  <th>内容与实体</th>
+                  <th>范围与上级</th>
+                  <th>有效期</th>
+                  <th>强化次数</th>
+                  <th>状态</th>
                 </tr>
               </thead>
               <tbody>
@@ -943,12 +951,12 @@ export function LivingMemoryView({
                 {filteredAtoms.length === 0 && (
                   <tr>
                     <td colSpan={6} className="mono" style={{ color: 'var(--ink-muted)' }}>
-                      NO TYPED MEMORY ATOMS MATCH FILTER
+                      当前筛选下暂无事实原子
                     </td>
                   </tr>
                 )}
               </tbody>
-            </table>
+            </DataTable>
           </div>
         </section>
       )}
@@ -958,8 +966,8 @@ export function LivingMemoryView({
         <section className="swiss-panel">
           <div className="panel-head">
             <div>
-              <div className="section-index">LIVINGMEMORY V2 · STRUCTURED VERSIONED USER PROFILES</div>
-              <h2 className="section-title">四分区结构化用户画像与低置信度待审核队列</h2>
+              <div className="section-index">User profiles</div>
+              <h2 className="section-title">用户画像与待审核项</h2>
             </div>
             <span className="mono" style={{ fontSize: 11 }}>
               PROFILES: {profiles.length} · PENDING REVIEW: {totalPendingProfileItems}
@@ -1089,23 +1097,23 @@ export function LivingMemoryView({
         <section className="swiss-panel">
           <div className="panel-head">
             <div>
-              <div className="section-index">LIVINGMEMORY V2 · EXPLAINABLE DUAL-ROUTE RECALL TRACES</div>
-              <h2 className="section-title">双路意图加权、MMR 多样性重排与召回打分可解释追踪</h2>
+              <div className="section-index">Recall traces</div>
+              <h2 className="section-title">双路召回与重排依据</h2>
             </div>
             <span className="mono" style={{ fontSize: 11 }}>
               TRACES: {recallTraces.length}
             </span>
           </div>
           <div className="panel-body flush">
-            <table className="swiss-table">
+            <DataTable>
               <thead>
                 <tr>
-                  <th>Mode / Intent</th>
-                  <th>Query Preview</th>
-                  <th>Weights (Doc / Graph)</th>
-                  <th>Routes &amp; Latency</th>
-                  <th>Injected / Top Breakdown</th>
-                  <th>Time</th>
+                  <th>模式与意图</th>
+                  <th>查询预览</th>
+                  <th>权重（文档 / 图）</th>
+                  <th>路线与时延</th>
+                  <th>注入与排名</th>
+                  <th>时间</th>
                 </tr>
               </thead>
               <tbody>
@@ -1154,12 +1162,12 @@ export function LivingMemoryView({
                 {recallTraces.length === 0 && (
                   <tr>
                     <td colSpan={6} className="mono" style={{ color: 'var(--ink-muted)' }}>
-                      NO RECALL TRACES RECORDED YET
+                      尚无召回记录
                     </td>
                   </tr>
                 )}
               </tbody>
-            </table>
+            </DataTable>
           </div>
         </section>
       )}

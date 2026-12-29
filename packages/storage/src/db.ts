@@ -272,6 +272,7 @@ export class CompanionStorage {
     }
     const db = new DatabaseSync(this.dbPath);
     db.exec(SCHEMA_DDL);
+    db.exec("DELETE FROM group_peer_days WHERE day < date('now','+8 hours','-29 days')");
     // Safe additive column migrations for v1/v2 -> v3 upgrade
     this.ensureColumn(db, 'role_life_state', 'baseline_joy', 'INTEGER NOT NULL DEFAULT 6');
     this.ensureColumn(db, 'role_life_state', 'sleep_debt_min', 'REAL NOT NULL DEFAULT 0.0');

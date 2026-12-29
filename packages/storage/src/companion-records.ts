@@ -789,7 +789,9 @@ export class CompanionDomainRepo {
     readonly followupTopic?: string | null;
   }): ProactiveOutboxRow {
     const messageId = params.messageId ?? `out_${randomUUID().slice(0, 12)}`;
-    const metadataJson = JSON.stringify(params.metadata ?? {});
+    const metadata = {...params.metadata};
+    delete metadata.deliveryMode; // Only settlement can attest to the transport outcome.
+    const metadataJson = JSON.stringify(metadata);
     this.db.prepare(
       `INSERT OR IGNORE INTO proactive_outbox(
          message_id, role_id, audience_id, target_session_id, producer_kind, text,
@@ -836,11 +838,12 @@ export class CompanionDomainRepo {
   settleProactiveOutbox(params: {
     readonly messageId: string;
     readonly status: Exclude<ProactiveOutboxStatus, 'pending'>;
+    readonly deliveryMode?: 'external' | 'dry_run' | 'unverified';
     readonly deliveredAt?: string | null;
     readonly followupHours?: number;
   }): ProactiveOutboxRow | null {
     const cur = this.getProactiveOutbox(params.messageId);
-    if (!cur) return null;
+    if (!cur || cur.status !== 'pending') return cur;
     const deliveredAt = params.status === 'sent' ? (params.deliveredAt ?? new Date().toISOString()) : cur.deliveredAt;
     const hasFollowup = params.status === 'sent' && Boolean(cur.followupTopic);
     const followupHours = params.followupHours ?? 48;
@@ -856,9 +859,22 @@ export class CompanionDomainRepo {
            attempts = attempts + 1,
            delivered_at = ?,
            followup_due_at = COALESCE(?, followup_due_at),
-           followup_status = ?
-       WHERE message_id = ?`,
-    ).run(params.status, deliveredAt, followupDueAt, followupStatus, params.messageId);
+           followup_status = ?,
+           metadata_json = CASE WHEN ? IS NOT NULL AND json_valid(metadata_json)
+             THEN json_set(metadata_json,'$.deliveryMode',?) ELSE metadata_json END
+       WHERE message_id = ? AND status='pending'`,
+    ).run(params.status, deliveredAt, followupDueAt, followupStatus,
+      params.deliveryMode??null,params.deliveryMode??null,params.messageId);
+    if (params.status==='sent' && params.deliveryMode==='external') {
+      this.db.prepare(`UPDATE proactive_audit SET delivered_at=?
+        WHERE role_id=? AND audience_id=? AND producer_kind=? AND draft_text=? AND mode='auto'
+          AND judge_decision IN ('send','rewrite') AND delivered_at IS NULL
+          AND audit_id=(SELECT CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.auditId') END
+            FROM proactive_outbox WHERE message_id=? AND status='sent')
+          AND 1=(SELECT count(*) FROM proactive_outbox o WHERE o.role_id=? AND o.audience_id=?
+            AND CASE WHEN json_valid(o.metadata_json) THEN json_extract(o.metadata_json,'$.auditId') END=proactive_audit.audit_id)`)
+        .run(deliveredAt,cur.roleId,cur.audienceId,cur.producerKind,cur.text,cur.messageId,cur.roleId,cur.audienceId);
+    }
     return this.getProactiveOutbox(params.messageId);
   }
 

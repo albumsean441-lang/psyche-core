@@ -123,6 +123,16 @@ test('review is scope-bound and cannot execute a candidate or disclose a stale s
     return {status,body};
   };
   assert.equal((await request(one)).body.items.length,1);
+  assert.equal((await request(one)).body.contact.total,0);
+  rt.research.candidate(one,'contact',{reason:'guardrail_suspended_research',score:100,draft:'观察草稿'},at(20,13,0));
+  const contacts=(await request(one)).body;
+  assert.equal(contacts.contact.candidates.total,1);
+  assert.equal(contacts.contact.outbox.total,0);
+  const candidate=contacts.items.find((i:{kind:string})=>i.kind==='contact');
+  assert.equal(JSON.parse(candidate.body).score,null);
+  assert.equal((await request(two)).body.contact.candidates.total,0);
+  assert.equal((await request(one,{action:'review',id:candidate.id})).body.contact.candidates.reviewed,1);
+  assert.equal((await request(one,{action:'delete',id:candidate.id})).body.contact.candidates.total,0);
   assert.equal((await request(two)).body.items.length,0);
   assert.equal((await request(two,{action:'review',id})).status,404);
   assert.equal((await request(one,{action:'review',id},false)).status,403);

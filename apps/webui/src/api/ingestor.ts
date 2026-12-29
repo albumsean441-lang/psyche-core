@@ -223,6 +223,7 @@ function synthesizeSnaFromMetrics(metrics: readonly TurnMetricRecord[]): SnaFiel
 
   return {
     meta: {
+      source: 'local_metrics',
       audienceId: metrics[0]?.audienceId ?? 'aud_sim_group',
       totalInteractions: metrics.length,
       meanSymbolicCompetition: metrics.length ? totalKappa / metrics.length : 0,

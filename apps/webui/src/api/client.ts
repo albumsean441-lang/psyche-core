@@ -156,6 +156,14 @@ function coerceL0Spec(rawSpec: unknown, renderedText: string, roleId: string): C
   };
 }
 
+function metadataObject(raw: string | null | undefined): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(raw || '{}');
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch { /* Missing legacy metadata leaves this observation unlinked. */ }
+  return {};
+}
+
 export class CompanionConsoleClient {
   private baseUrl: string;
   private authToken: string;
@@ -251,6 +259,7 @@ export class CompanionConsoleClient {
           };
         };
         governanceSnapshots: readonly GovernanceSnapshotTheta[];
+        observations?: readonly import('../types/protocol').ChannelObservation[];
         p6Summary: {
           total: number;
           openObserved: number;
@@ -300,9 +309,10 @@ export class CompanionConsoleClient {
       };
 
       const [obsRes, rsiStateRes, elitesRes, userModelsRes, crystalsRes, skillsRes] = await Promise.all([
-        fetchJsonSafe<{ observations?: readonly import('../types/protocol').ChannelObservation[] }>(
-          '/api/companion/governance/observations?limit=50',
-        ),
+        data.observations ? { observations: data.observations }
+          : fetchJsonSafe<{ observations?: readonly import('../types/protocol').ChannelObservation[] }>(
+            '/api/companion/governance/observations?limit=100',
+          ),
         fetchJsonSafe<{ stateMachines?: import('../types/protocol').LivingCognitiveDataset['stateMachines'] }>(
           '/api/companion/rsi/state',
         ),
@@ -320,29 +330,19 @@ export class CompanionConsoleClient {
         ),
       ]);
 
-      const observations = obsRes?.observations ?? [];
+      // Summary counters share the overview snapshot. Only the chart and timeline are sliced.
+      const summaryRows = obsRes?.observations ?? [];
+      const observations = summaryRows.slice(0, 50);
       const telemetryByTrace = new Map(data.telemetry.map(t => [t.traceId, t]));
       const liveTurnMetrics: import('../types/protocol').TurnMetricRecord[] = observations.map((obs, idx) => {
-        let notes: Record<string, unknown> = {};
-        try {
-          notes = JSON.parse(obs.notesJson || '{}') as Record<string, unknown>;
-        } catch {
-          notes = {};
-        }
+        const notes = metadataObject(obs.notesJson);
         // The matrix numbers observations, not model calls. Never bind a skip to
         // a different generation merely because their sequence numbers coincide.
         const turnNo = observations.length - idx;
         const linked = telemetryByTrace.get(String(notes.generationTraceId ?? ''));
         const tel = linked && linked.sessionId === obs.sessionId && linked.audienceId === obs.audienceId &&
           linked.roleId === obs.roleId ? linked : undefined;
-        let telSidecar: Record<string, unknown> = {};
-        if (tel?.sidecarTraceJson) {
-          try {
-            telSidecar = JSON.parse(tel.sidecarTraceJson) as Record<string, unknown>;
-          } catch {
-            telSidecar = {};
-          }
-        }
+        const telSidecar = metadataObject(tel?.sidecarTraceJson);
         const scpRaw = (telSidecar.scp ?? {}) as Record<string, unknown>;
         const signals = (telSidecar.signals ?? {}) as Record<string, unknown>;
         const eff = (signals.effectiveness ?? {}) as Record<string, unknown>;
@@ -363,6 +363,7 @@ export class CompanionConsoleClient {
           fieldType: audKind,
           audienceId: obs.audienceId,
           speakerId: obs.personId ?? obs.sessionId,
+          observedRoleId: obs.personId ? obs.roleId : undefined,
           userText: `[${obs.outcomeCode}]`,
           botReply: obs.outcomeCode === 'DELIVERED_OK' ? 'DELIVERED' : null,
           gateAllow: obs.outcomeCode !== 'VOLUNTARY_SILENCE_GROUP_SKIP',
@@ -404,7 +405,7 @@ export class CompanionConsoleClient {
           thetaHash: obs.thetaHash,
         };
       });
-      const voluntarySkipsCount = observations.filter((o) =>
+      const voluntarySkipsCount = summaryRows.filter((o) =>
         o.outcomeCode.startsWith('VOLUNTARY_SILENCE_'),
       ).length;
 
@@ -495,7 +496,7 @@ export class CompanionConsoleClient {
           kind: 'live_dsh_runtime',
           outDir: data.health.defaultRoleId ?? 'companion-default',
           totalTurns: data.p6Summary.total,
-          deliveredReplies: observations.filter(o => o.outcomeCode === 'DELIVERED_OK').length,
+          deliveredReplies: summaryRows.filter(o => o.outcomeCode === 'DELIVERED_OK').length,
           voluntarySkips: voluntarySkipsCount,
           structuralMissingCount: data.p6Summary.structuralMissing,
           openObservedTotal: data.p6Summary.openObserved,

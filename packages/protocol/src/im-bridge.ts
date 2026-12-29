@@ -106,6 +106,18 @@ export interface GroupHistoryTurn {
   readonly entered?: boolean;
 }
 
+/** Transient QQ evidence. Never forward message text or quote content. */
+export interface GroupInteraction {
+  readonly sessionId: string;
+  readonly roomLabel?: string;
+  readonly botId: string;
+  readonly chatId: string;
+  readonly eventId: string;
+  readonly atMs: number;
+  readonly sender: { id: string; name?: string };
+  readonly targets: readonly { id: string; name?: string; kind: 'mention' | 'reply' }[];
+}
+
 export interface CompanionInboundEnvelope {
   readonly platform: ImPlatformKind;
   readonly botId: string;
@@ -245,7 +257,7 @@ export interface ProactiveOutboxEnvelope {
   readonly followupTopic: string | null;
 }
 
-export type BridgeOutboxDeliveryResult = 'sent' | 'waiting' | 'channel_ignored' | 'channel_gone';
+export type BridgeOutboxDeliveryResult = 'sent' | 'dry_run' | 'waiting' | 'channel_ignored' | 'channel_gone';
 
 export type BridgeOutboxTransport = (
   receipt: ProactiveOutboxEnvelope,
@@ -351,6 +363,8 @@ export interface CompanionExtensionHookContract {
  * under service name `'psycheCompanion'` and consumed by `dsh-companion-im`.
  */
 export interface PsycheCompanionBridgeService {
+  recordGroupInteraction?(event: GroupInteraction): boolean;
+  readonly supportsOutboxDryRun?: true;
   readonly contractVersion: typeof COMPANION_BRIDGE_CONTRACT_VERSION;
   readonly pluginVersion: string;
   ensureImScopeBound(sessionId: string, envelope: CompanionInboundEnvelope, nowIso?: string): ResolvedIdentity;
@@ -385,7 +399,7 @@ export interface PsycheCompanionBridgeService {
   noteSessionReset?(sessionId: string): void;
   registerImConnectionProbe?(probe: () => boolean): () => void;
   manageGroupTrial?(sessionId: string, request: Record<string, unknown>): unknown;
-  setOutboxTransport(transport: BridgeOutboxTransport | null): () => void;
+  setOutboxTransport(transport: BridgeOutboxTransport | null, options?: {reportsDryRun:true}): () => void;
   flushOutbox(): Promise<number>;
   enqueueProactiveTest(params: {
     readonly roleId?: string;

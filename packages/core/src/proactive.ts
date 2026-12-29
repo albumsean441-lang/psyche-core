@@ -36,7 +36,7 @@ export interface ProactiveCandidate {
 
 export interface ProactiveJudgeResult {
   readonly decision: 'send' | 'drop' | 'rewrite';
-  readonly score: number;
+  readonly score: number | null;
   readonly category: string;
   readonly reason: string;
   readonly finalText: string;
@@ -362,7 +362,7 @@ export class ProactiveEngine {
       // while preserving technical wire-tag sanitization (`</think>`, `<cue>`, DSML).
       return {
         decision: 'send',
-        score: 100,
+        score: null,
         category: 'research_bypass',
         reason: 'guardrail_suspended_research',
         finalText: clean,
@@ -422,7 +422,7 @@ export class ProactiveEngine {
         if (s < 0 || e <= s) {
           return {
             decision: 'drop',
-            score: 0,
+            score: null,
             category: 'judge_parse_error',
             reason: 'fail_closed_malformed_json',
             finalText: '',
@@ -435,11 +435,14 @@ export class ProactiveEngine {
           reason?: unknown;
           rewrittenText?: unknown;
         };
-        const decision = String(parsed.decision ?? 'drop');
-        const score = Number(parsed.score ?? 0);
-        const category = String(parsed.category ?? 'llm_judge');
-        const reason = String(parsed.reason ?? 'verdict');
-        if (!Number.isFinite(score) || score < params.minScore) {
+        const {decision,score}=parsed;
+        if ((decision!=='send' && decision!=='drop' && decision!=='rewrite') ||
+            typeof score!=='number' || !Number.isFinite(score) || score<0 || score>100) {
+          return {decision:'drop',score:null,category:'judge_parse_error',reason:'invalid_verdict',finalText:''};
+        }
+        const category = 'llm_judge';
+        const reason = typeof parsed.reason==='string' ? parsed.reason.slice(0,180) : 'verdict';
+        if (score < params.minScore) {
           return {
             decision: 'drop',
             score: Number.isFinite(score) ? Math.round(score) : 0,
@@ -453,19 +456,20 @@ export class ProactiveEngine {
         }
         if (decision === 'rewrite' && typeof parsed.rewrittenText === 'string' && parsed.rewrittenText.trim().length >= 4) {
           const rw = sanitizeOutboundReply(parsed.rewrittenText.trim(), { exitIntentActive: true });
-          if (rw.antiManipulationTriggered || UNFOUNDED_HABIT_NAGGING_RE.test(rw.text)) {
+          if (rw.text.trim().length<4 || rw.antiManipulationTriggered || UNFOUNDED_HABIT_NAGGING_RE.test(rw.text) ||
+              recentSent.some(prev=>computeBigramJaccard(rw.text,prev.text)>=0.72)) {
             return { decision: 'drop', score: 0, category: 'rewrite_unsafe', reason: 'fail_closed_rewrite', finalText: '' };
           }
           return { decision: 'rewrite', score: Math.round(score), category, reason, finalText: rw.text };
         }
         return { decision: 'drop', score: Math.round(score), category, reason, finalText: '' };
-      } catch (err) {
+      } catch {
         // FAIL CLOSED to drop on any LLM / network / timeout failure!
         return {
           decision: 'drop',
-          score: 0,
+          score: null,
           category: 'judge_error',
-          reason: `fail_closed_error:${err instanceof Error ? err.message : String(err)}`,
+          reason: 'fail_closed_error',
           finalText: '',
         };
       }

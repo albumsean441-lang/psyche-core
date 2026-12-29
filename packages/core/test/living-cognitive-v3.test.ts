@@ -140,7 +140,7 @@ function seedDmAndGroupScopes(runtime: CompanionLabRuntime, nowIso: string): voi
   });
 }
 
-test('SQLite Schema v6 live-migrates legacy v5 database preserving existing recall_objects & unlocking cognitive tables', () => {
+test('SQLite schema migrates v5 with recall objects intact and an empty admission audit', () => {
   const dir = mkdtempSync(join(tmpdir(), 'psyche-v5-to-v6-'));
   const dbPath = join(dir, 'legacy_v5.sqlite');
   try {
@@ -187,7 +187,8 @@ test('SQLite Schema v6 live-migrates legacy v5 database preserving existing reca
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
       assert.equal(Number(ver.value), SCHEMA_VERSION);
-      assert.equal(SCHEMA_VERSION, 10);
+      assert.equal(SCHEMA_VERSION, 12);
+      assert.equal(storage.connection.prepare('SELECT count(*) AS n FROM group_admission_audit').get()?.n,0);
 
       const legacy = storage.connection.prepare("SELECT preview_text FROM recall_objects WHERE handle = 'mem/legacy_01'").get() as { preview_text: string };
       assert.equal(legacy.preview_text, 'Legacy memory');

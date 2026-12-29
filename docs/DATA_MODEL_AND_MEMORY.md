@@ -2,13 +2,17 @@
 
 # 从原始证据到一次召回
 
-**Core 0.9.0 · SQLite Schema v10**　[全部表、字段与索引](./SCHEMA.md) · [建表定义](../packages/storage/src/schema.ts) · [启动迁移](../packages/storage/src/db.ts)
+**Core 0.10.0 · SQLite Schema v12**　[全部表、字段与索引](./SCHEMA.md) · [建表定义](../packages/storage/src/schema.ts) · [启动迁移](../packages/storage/src/db.ts)
 
 ## 存储边界
 
 Web 配置默认使用 `$DSH_HOME/companion-lab/companion.sqlite3`，由 TS 宿主管理写入。文件库采用 WAL，启用外键，`busy_timeout` 为 5,000 ms。独立 API 的 `:memory:` 在进程退出后清空。外部 Python 进程无法通过该路径打开同一份内存库。测试依赖文件路径的检索、巩固或审计时应使用临时文件库。
 
 启动时 `CompanionStorage.open` 先执行 DDL，再检查补列和兼容迁移，最后写元数据。`role_life_state`、`durable_effects`、`turn_telemetry` 会补齐附加列。0.7.0 → 0.8.0 继续使用 v10，同时新增 `research_candidates`、`observation_state`、`task_spend` 以及 `idx_research_scope`。仅比较版本号会漏掉结构差异。
+
+v12 新增 `group_peer_days` 与 `group_peer_links`。仅按北京时间保留最近 30 个自然日的互动摘要。启动和写入时清理过期日期，查询也限制日期范围。从同一角色、群和接入机器人生成群内成员代号，保留用于展示的群名与昵称，仍应按私有数据保护。每个有互动的群每天使用 16 KiB 去重位图，极活跃的群可能少计。两张表均不保存逐条消息、引用正文、原始消息 ID、原始成员 ID，也不进入召回、训练或决策。既有 IM 时间线的保存方式不变。
+
+v11 新增 `group_admission_audit`，将群聊放行和主动联系分开。新表从空表开始，不推断旧消息的投递状态。历史研究模式的占位满分只在读取时隐藏，底层原始记录保持不变。
 
 | 数据 | 放在哪里 | 读取时先确认 |
 | --- | --- | --- |

@@ -1,3 +1,4 @@
+import { DataTable } from '../Visuals';
 import { useMemo, useState } from 'react';
 import type {
   EvolvedConstraintRecord,
@@ -186,8 +187,8 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
         <div className="col-5 swiss-panel">
           <div className="panel-head">
             <div>
-              <div className="section-index">SECTION 01 · IMMUTABLE L0 CORE</div>
-              <h2 className="section-title">刚性 L0 人格锚定与不可变红线</h2>
+              <div className="section-index">Identity · L0</div>
+              <h2 className="section-title">人格锚点与行为边界</h2>
             </div>
             <span className="tag tag-ink">
               {l0Meta.locked ? 'LOCKED' : 'RUNTIME'} · REV {l0Meta.activeRev} ·{' '}
@@ -197,32 +198,32 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
 
           <div className="panel-body stack-md">
             <div style={{ border: '1px solid var(--line-strong)', padding: 12, background: 'var(--bg-canvas)' }}>
-              <div className="label-micro">FROZEN L0 SHA-256 DIGEST</div>
+              <div className="label-micro">L0 摘要 · SHA-256</div>
               <div className="mono" style={{ fontSize: 11, marginTop: 6, wordBreak: 'break-all', fontWeight: 600 }}>
                 {summary.l0Hash}
               </div>
             </div>
 
             <div>
-              <div className="label-micro">IDENTITY ANCHOR ({l0Spec.roleId} / {l0Spec.displayName})</div>
+              <div className="label-micro">身份设定 ({l0Spec.roleId} / {l0Spec.displayName})</div>
               <p style={{ margin: '6px 0 0 0', lineHeight: 1.6 }}>{l0Spec.identityAnchor}</p>
             </div>
 
             <div className="grid-12" style={{ gap: 10 }}>
               <div className="col-4" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
-                <div className="label-micro">CASUAL CHARS</div>
+                <div className="label-micro">日常字数</div>
                 <div className="sub-figure" style={{ marginTop: 6 }}>
                   {l0Spec.speechRhythm.casualCharMin}–{l0Spec.speechRhythm.casualCharMax}
                 </div>
               </div>
               <div className="col-4" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
-                <div className="label-micro">DEEP CHARS</div>
+                <div className="label-micro">深聊字数</div>
                 <div className="sub-figure" style={{ marginTop: 6 }}>
                   {l0Spec.speechRhythm.deepCharMin}–{l0Spec.speechRhythm.deepCharMax}
                 </div>
               </div>
               <div className="col-4" style={{ border: '1px solid var(--line-hair)', padding: 10 }}>
-                <div className="label-micro">QUIRK TARGET</div>
+                <div className="label-micro">个性表达目标</div>
                 <div className="sub-figure" style={{ marginTop: 6 }}>
                   {(l0Spec.targetQuirkRate * 100).toFixed(0)}%
                 </div>
@@ -231,20 +232,20 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
 
             <div className="quote-box is-red">
               <div className="label-micro" style={{ color: 'var(--accent-red)', marginBottom: 4 }}>
-                MANDATORY ANTI-GUILT REDLINE
+                禁止情感施压
               </div>
               {l0Spec.antiGuiltRedline}
             </div>
 
             <div className="quote-box">
               <div className="label-micro" style={{ marginBottom: 4 }}>
-                STATIC EPISTEMOLOGY
+                认知边界
               </div>
               {l0Spec.staticEpistemology}
             </div>
 
             <div>
-              <div className="label-micro">HARD TABOOS ({l0Spec.hardTaboos.length})</div>
+              <div className="label-micro">行为红线 ({l0Spec.hardTaboos.length})</div>
               <ul style={{ margin: '6px 0 0 0', paddingLeft: 16, lineHeight: 1.6 }}>
                 {l0Spec.hardTaboos.map((t) => (
                   <li key={t}>{t}</li>
@@ -254,7 +255,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
 
             <div>
               <div className="label-micro" style={{ marginBottom: 6 }}>
-                BANNED PHRASES &amp; ROBOTIC JARGON ({l0Spec.bannedPhrases.length})
+                禁用表达 ({l0Spec.bannedPhrases.length})
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                 {l0Spec.bannedPhrases.map((p) => (
@@ -271,7 +272,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                 className="btn btn-ghost"
                 onClick={() => setShowFewShots((v) => !v)}
               >
-                {showFewShots ? 'HIDE' : 'INSPECT'} CANONICAL 5-SCENARIO FEW-SHOTS
+                {showFewShots ? '收起' : '查看'}情境示例（{l0Spec.fewShotScenarios.length}）
               </button>
               {showFewShots && (
                 <div className="stack-sm" style={{ marginTop: 12 }}>
@@ -297,8 +298,8 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
         <div className="col-7 swiss-panel">
           <div className="panel-head">
             <div>
-              <div className="section-index">SECTION 02 · QUASI-RSI HOMEOSTATIC TELEMETRY</div>
-              <h2 className="section-title">五维稳态向量与场域张力 / 安全曲线</h2>
+              <div className="section-index">Homeostasis · Quasi-RSI</div>
+              <h2 className="section-title">五维稳态与场域变化</h2>
             </div>
             {activeCycle && (
               <select aria-label="选择演化周期" value={selectedCycleIdx}
@@ -349,7 +350,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
               <div className="grid-12" style={{ alignItems: 'center' }}>
                 <div className="col-5" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start' }}>
                   <div className="label-micro" style={{ marginBottom: 6 }}>
-                    5D HOMEOSTATIC POLYGON (C{activeCycle.cycleId ? activeCycle.atTurn : selectedCycleIdx + 1} vs WINDOW START)
+                    五维稳态 (C{activeCycle.cycleId ? activeCycle.atTurn : selectedCycleIdx + 1} / 窗口起点)
                   </div>
                   <svg width={radarSize} height={radarSize} viewBox={`0 0 ${radarSize} ${radarSize}`}>
                     {[0.25, 0.5, 0.75, 1].map((ring) => (
@@ -357,7 +358,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                         key={ring}
                         points={VECTOR_AXES.map((_, i) => radarPoint(i, ring).join(',')).join(' ')}
                         fill="none"
-                        stroke="#D4D4D0"
+                        stroke="var(--line-mid)"
                         strokeWidth={ring === 1 ? 1.2 : 0.8}
                       />
                     ))}
@@ -366,7 +367,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                       const [lx, ly] = radarPoint(i, 1.2);
                       return (
                         <g key={ax.key}>
-                          <line x1={cx} y1={cy} x2={x2} y2={y2} stroke="#D4D4D0" strokeWidth={0.8} />
+                          <line x1={cx} y1={cy} x2={x2} y2={y2} stroke="var(--line-mid)" strokeWidth={0.8} />
                           <text
                             x={lx}
                             y={ly}
@@ -374,7 +375,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                             dominantBaseline="middle"
                             fontFamily="IBM Plex Mono, monospace"
                             fontSize="9"
-                            fill="#4A4C52"
+                            fill="var(--ink-secondary)"
                           >
                             {ax.short}
                           </text>
@@ -385,7 +386,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                       <polygon
                         points={basePoly}
                         fill="none"
-                        stroke="#76787E"
+                        stroke="var(--ink-muted)"
                         strokeWidth={1.2}
                         strokeDasharray="3 3"
                       />
@@ -393,8 +394,8 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                     {activePoly && (
                       <polygon
                         points={activePoly}
-                        fill="rgba(27, 77, 137, 0.12)"
-                        stroke="#0E0F12"
+                        fill="var(--accent-cobalt-tint)"
+                        stroke="var(--violet)"
                         strokeWidth={1.8}
                       />
                     )}
@@ -407,7 +408,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                           y={py - 2.5}
                           width={5}
                           height={5}
-                          fill={ax.key === 'safety' ? '#E2001A' : '#0E0F12'}
+                          fill={ax.key === 'safety' ? 'var(--accent-red)' : 'var(--ink-primary)'}
                         />
                       );
                     })}
@@ -476,7 +477,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                     }}
                   >
                     <div className="label-micro">
-                      DIAGNOSED DEFICITS ({activeCycle.result.diagnosedDeficits.length})
+                      识别到的缺口 ({activeCycle.result.diagnosedDeficits.length})
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                       {activeCycle.result.diagnosedDeficits.length === 0 ? (
@@ -505,10 +506,10 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                 }}
               >
                 <div className="label-micro">
-                  TRAJECTORY: FIELD TENSION (RED, RIGHT) VS SAFETY (INK) &amp; LIVELINESS (COBALT)
+                  场域张力（红，右轴） · 安全（主色） · 鲜活度（紫）
                 </div>
                 <div className="mono" style={{ fontSize: 11, color: 'var(--accent-red)' }}>
-                  CURRENT TENSION:{' '}
+                  当前张力{' '}
                   {activeCycle?.result.fieldTension !== undefined
                     ? activeCycle.result.fieldTension.toFixed(4)
                     : 'N/A'}
@@ -517,21 +518,21 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
 
               <svg
                 viewBox={`0 0 ${chartW} ${chartH}`}
-                style={{ width: '100%', height: 'auto', border: '1px solid var(--line-hair)', background: '#FFFFFF' }}
+                style={{ width: '100%', height: 'auto', border: '1px solid var(--line-hair)', background: 'var(--bg-surface)' }}
               >
                 {/* Horizontal grid hairlines */}
                 {[0, 0.25, 0.5, 0.75, 1].map((tick) => {
                   const y = padT + (1 - tick) * plotH;
                   return (
                     <g key={tick}>
-                      <line x1={padL} y1={y} x2={chartW - padR} y2={y} stroke="#ECECE8" strokeWidth={1} />
+                      <line x1={padL} y1={y} x2={chartW - padR} y2={y} stroke="var(--line-hair)" strokeWidth={1} />
                       <text
                         x={padL - 6}
                         y={y + 3}
                         textAnchor="end"
                         fontFamily="IBM Plex Mono, monospace"
                         fontSize="9"
-                        fill="#76787E"
+                        fill="var(--ink-muted)"
                       >
                         {tick.toFixed(2)}
                       </text>
@@ -541,7 +542,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                         textAnchor="start"
                         fontFamily="IBM Plex Mono, monospace"
                         fontSize="9"
-                        fill="#E2001A"
+                        fill="var(--accent-red)"
                       >
                         {(tick * maxTension).toFixed(2)}
                       </text>
@@ -556,7 +557,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                     y1={padT}
                     x2={cycleX(selectedCycleIdx)}
                     y2={padT + plotH}
-                    stroke="#0E0F12"
+                    stroke="var(--ink-primary)"
                     strokeWidth={1}
                     strokeDasharray="2 2"
                   />
@@ -565,9 +566,9 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                 {/* Curves */}
                 {evolutionCycles.length > 1 && (
                   <>
-                    <polyline fill="none" stroke="#1B4D89" strokeWidth={1.6} points={livelinessPoints} />
-                    <polyline fill="none" stroke="#0E0F12" strokeWidth={2.2} points={safetyPoints} />
-                    <polyline fill="none" stroke="#E2001A" strokeWidth={2.0} points={tensionPoints} />
+                    <polyline fill="none" stroke="var(--accent-cobalt)" strokeWidth={1.6} points={livelinessPoints} />
+                    <polyline fill="none" stroke="var(--ink-primary)" strokeWidth={2.2} points={safetyPoints} />
+                    <polyline fill="none" stroke="var(--accent-red)" strokeWidth={2.0} points={tensionPoints} />
                   </>
                 )}
 
@@ -582,8 +583,8 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                       style={{ cursor: 'pointer' }}
                       onClick={() => setSelectedCycleIdx(i)}
                     >
-                      <rect x={x - 3} y={ys - 3} width={6} height={6} fill="#0E0F12" />
-                      <rect x={x - 3} y={yt - 3} width={6} height={6} fill="#E2001A" />
+                      <rect x={x - 3} y={ys - 3} width={6} height={6} fill="var(--ink-primary)" />
+                      <rect x={x - 3} y={yt - 3} width={6} height={6} fill="var(--accent-red)" />
                       <text
                         x={x}
                         y={chartH - 10}
@@ -591,7 +592,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                         fontFamily="IBM Plex Mono, monospace"
                         fontSize="10"
                         fontWeight={selectedCycleIdx === i ? '600' : '400'}
-                        fill={selectedCycleIdx === i ? '#E2001A' : '#4A4C52'}
+                        fill={selectedCycleIdx === i ? 'var(--accent-red)' : 'var(--ink-secondary)'}
                       >
                         {(i % Math.ceil(evolutionCycles.length / 6) === 0 || selectedCycleIdx === i)
                           ? (c.cycleId ? 'C' : 'T') + c.atTurn : ''}
@@ -609,8 +610,8 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
       <section className="swiss-panel">
         <div className="panel-head">
           <div>
-            <div className="section-index">SECTION 03 · CONSTRAINT MUTATION LINEAGE (GEN-1 → GEN-2 → GEN-3)</div>
-            <h2 className="section-title">约束变异谱系与 PROPOSED / ACTIVE / PRUNED 生命周期审计</h2>
+            <div className="section-index">Lineage · Gen 1 – 3</div>
+            <h2 className="section-title">约束谱系与生命周期</h2>
           </div>
           <div className="seg-group">
             {(['ALL', 'ACTIVE', 'PROPOSED', 'PRUNED', 'REJECTED_L0_CONFLICT'] as const).map((st) => (
@@ -755,7 +756,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
           {/* Selected Constraint Pareto Delta Inspector + L0 Conflict Rejection Ledger */}
           <div className="grid-12">
             <div className="col-7" style={{ border: '1px solid var(--line-strong)', padding: 16 }}>
-              <div className="label-micro">SELECTED CONSTRAINT PARETO AUDIT &amp; LIFECYCLE</div>
+              <div className="label-micro">约束详情与帕累托审计</div>
               {selectedConstraint ? (
                 <div className="stack-sm" style={{ marginTop: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -774,7 +775,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                     const base = safeParseVector(selectedConstraint.baselineVectorJson);
                     if (!pareto || !base) return null;
                     return (
-                      <table className="swiss-table" style={{ marginTop: 6 }}>
+                      <DataTable style={{ marginTop: 6 }}>
                         <thead>
                           <tr>
                             <th>Dimension</th>
@@ -810,7 +811,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                             );
                           })}
                         </tbody>
-                      </table>
+                      </DataTable>
                     );
                   })()}
 
@@ -829,7 +830,7 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
                             void onUpdateConstraintStatus(selectedConstraint.constraintId, 'ACTIVE')
                           }
                         >
-                          PROMOTE ACTIVE
+                          启用约束
                         </button>
                       )}
                       {selectedConstraint.status !== 'PRUNED' && (
@@ -899,8 +900,8 @@ export function EvolutionL0View({ dataset, onUpdateConstraintStatus }: Props) {
       <section className="swiss-panel">
         <div className="panel-head">
           <div>
-            <div className="section-index">SECTION 04 · LIVING COGNITIVE ENGINE (v0.3.0)</div>
-            <h2 className="section-title">七状态前沿 RSI 状态机 · MAP-Elites 档案库 · 三阶认知蒸馏</h2>
+            <div className="section-index">Cognition · RSI</div>
+            <h2 className="section-title">状态机、档案库与认知蒸馏</h2>
           </div>
           <span className="tag tag-cobalt">
             SM={dataset.cognitive?.stateMachines?.length ?? 0} · ELITES={dataset.cognitive?.summary?.activeElitesCount ?? dataset.cognitive?.elites?.length ?? 0} · SKILLS={dataset.cognitive?.summary?.skillsCount ?? dataset.cognitive?.skills?.length ?? 0}

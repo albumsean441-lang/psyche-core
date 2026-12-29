@@ -569,6 +569,8 @@ export interface SimulationSummary {
 }
 
 export interface TurnMetricRecord {
+  /** Only set for a live observation with an identified person. */
+  readonly observedRoleId?: string;
   /** A complete external interjection with both a plan and a generation reference. */
   readonly interjectionFeedback?: string;
   readonly turnNo: number;
@@ -676,6 +678,7 @@ export type SnaNodeRole =
   | 'bystander';
 
 export interface SnaNode {
+  readonly peer?: { sent: number; received: number; replies: number; mentions: number; contacts: number };
   readonly id: string;
   readonly label: string;
   readonly role: SnaNodeRole;
@@ -694,6 +697,7 @@ export interface SnaNode {
 }
 
 export interface SnaEdge {
+  readonly count?: number;
   readonly source: string;
   readonly target: string;
   readonly weight: number;
@@ -702,7 +706,19 @@ export interface SnaEdge {
   readonly label: string;
 }
 
+export interface PeerRoom {
+  readonly key: string;
+  readonly label: string;
+  readonly names: Readonly<Record<string, string>>;
+  readonly days: readonly string[];
+  readonly limited?: boolean;
+  readonly links: readonly {
+    day: string; from: string; to: string; mentions: number; replies: number;
+  }[];
+}
+
 export interface SnaFieldGraph {
+  readonly peerRooms?: readonly PeerRoom[];
   readonly meta: {
     readonly audienceId: string;
     readonly totalInteractions: number;

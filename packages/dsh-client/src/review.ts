@@ -1,9 +1,11 @@
 import * as React from 'react';
+import { ContactAudit,type ContactView } from './contact-audit.ts';
 
 const h = React.createElement;
 type Scope = {role:string;audience:string;key:string};
 type Item = {id:string;kind:string;body:string;person_id?:string;created_at:string;reviewed_at?:string};
-type View = {scopes:Scope[];scope?:string;items:Item[];more?:boolean;stats:object[];costs:object[];
+type View = {scopes:Scope[];scope?:string;items:Item[];more?:boolean;stats:{name:string;at:string;data?:{reason?:string}}[];costs:object[];
+  contact?:ContactView;
   counts?:{generated:number;reported:number;scored:number};outcomes:object[];
   calendar:{itemId:string;title:string;startAt:string;endAt:string}[];
   theta?:{theta_hash:string;user_disclosed_at?:string}};
@@ -49,6 +51,7 @@ export function ReviewPanel({zh,disabled}:{zh:boolean;disabled:boolean}) {
       row(h('select',{value:scope,disabled:busy,onChange:(ev:React.ChangeEvent<HTMLSelectElement>)=>void sync(ev.target.value,0)},
         view?.scopes.map(s=>h('option',{key:s.key,value:s.key},s.role+' · '+s.audience))),button(zh?'刷新':'Refresh',()=>void sync())),
       view?.counts && row(zh?'近 24 小时生成 '+view.counts.generated+' 次，供应商用量 '+(view.counts.reported||0)+' 次，带决断分数 '+view.counts.scored+' 次。':'Generated in 24 h · '+view.counts.generated),
+      view?.contact && h(ContactAudit,{key:view.scope,zh,view:view.contact,clock:view.stats.find(s=>s.name==='contact')}),
       view?.scope && h('details',null,h('summary',null,zh?'回执、算法结果与角色任务用量':'Outcomes, observations and role usage'),
         pretty({outcomes:view.outcomes,observation:view.stats,roleCosts:view.costs})),
       self && h('details',null,h('summary',null,zh?'角色日程与治理快照':'Schedule and governance'),

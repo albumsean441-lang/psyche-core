@@ -6,7 +6,7 @@
  * - Datable Governance Ledger & P6 Structural Missingness views
  */
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 12;
 
 export const SCHEMA_DDL = `
 PRAGMA journal_mode = WAL;
@@ -1148,4 +1148,51 @@ CREATE TABLE IF NOT EXISTS executable_skills (
 
 CREATE INDEX IF NOT EXISTS idx_executable_skills_scope
   ON executable_skills(role_id, audience_id, visibility, status);
+
+-- One decision per inbound group event. Keep the original score apart from
+-- transport outcomes. No message body, member ID or provider response.
+CREATE TABLE IF NOT EXISTS group_admission_audit (
+  admission_id TEXT PRIMARY KEY,
+  role_id TEXT NOT NULL,
+  audience_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  admitted_at TEXT NOT NULL,
+  score REAL,
+  threshold REAL,
+  decision_json TEXT NOT NULL,
+  stage TEXT NOT NULL DEFAULT 'admitted',
+  trimmed INTEGER NOT NULL DEFAULT 0,
+  action TEXT,
+  receipt_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_admission_scope ON group_admission_audit(role_id,audience_id,session_id,admitted_at);
+CREATE INDEX IF NOT EXISTS idx_contact_scope ON proactive_audit(role_id,audience_id,created_at);
+
+-- Room-local directed counts only. No provider event IDs, quotes or message bodies.
+CREATE TABLE IF NOT EXISTS group_peer_days (
+  role_id TEXT NOT NULL REFERENCES roles(role_id) ON DELETE CASCADE,
+  audience_id TEXT NOT NULL REFERENCES audiences(audience_id) ON DELETE CASCADE,
+  room_key TEXT NOT NULL,
+  day TEXT NOT NULL,
+  room_label TEXT,
+  seen BLOB NOT NULL CHECK(length(seen)=16384),
+  PRIMARY KEY(role_id,audience_id,room_key,day)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_peer_expiry ON group_peer_days(day);
+CREATE TABLE IF NOT EXISTS group_peer_links (
+  role_id TEXT NOT NULL,
+  audience_id TEXT NOT NULL,
+  room_key TEXT NOT NULL,
+  day TEXT NOT NULL,
+  sender_key TEXT NOT NULL,
+  target_key TEXT NOT NULL,
+  sender_label TEXT,
+  target_label TEXT,
+  mentions INTEGER NOT NULL CHECK(mentions>=0),
+  replies INTEGER NOT NULL CHECK(replies>=0),
+  CHECK(sender_key<>target_key),
+  PRIMARY KEY(role_id,audience_id,room_key,day,sender_key,target_key),
+  FOREIGN KEY(role_id,audience_id,room_key,day)
+    REFERENCES group_peer_days(role_id,audience_id,room_key,day) ON DELETE CASCADE
+) WITHOUT ROWID;
 `;
