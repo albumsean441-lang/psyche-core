@@ -208,6 +208,54 @@ test('dsh-im <dsh_im_source> metadata extraction, transport tag stripping, and d
   }
 });
 
+test('DSH request compatibility records terminal failures, preserving retry, cancellation and success', async () => {
+  const { ctx, listeners } = createMockCtx();
+  const runtime = mountCompanionLab(ctx as any, {
+    dbPath: ':memory:', roleId: 'psyche', sidecar: {enabled:false}, apiServer: {enabled:false},
+  });
+  try {
+    const legacy = listeners.get('agent/request-error')?.[0]?.fn;
+    const finish = listeners.get('agent/request-finish')?.[0]?.fn;
+    assert.ok(legacy && finish);
+    for (const event of ['agent/request-error', 'agent/request-finish']) {
+      assert.deepEqual(listeners.get(event)?.[0]?.opts, { global: true, prepend: true });
+    }
+    const base = {agent: {id:'session-probe'}, turn:2, step:3, config:{provider:'probe',model:'tiny'}};
+    const failure = {status:429,code:'RATE_LIMIT',message:'back off',requestId:'private-request-id'};
+    let calls = 0;
+    const next = async () => { calls++; };
+    const retry = {kind:'retry', beforeResend: async()=>{}};
+    for (const kind of ['stop','aborted','tool-calls','max-tokens']) {
+      await finish({...base, reason:{kind,failure}}, next);
+    }
+    const failed = {...base, reason:{kind:'error',failure}};
+    assert.equal(await finish(failed,async()=>retry),retry);
+    assert.equal(await legacy({...base, failure},async()=>retry),retry);
+    await finish({...failed,signal:AbortSignal.abort()},next);
+    await legacy({...base, failure:{code:'ABORTED',message:'cancelled'}},next);
+    await assert.rejects(async () => finish(failed,async()=>{throw new Error('host error')}),/host error/);
+    assert.equal(runtime.storage.domain.listTurnTelemetry({limit:10}).length,0);
+
+    await legacy({...base, config:undefined,provider:'legacy',failure},next);
+    await finish({...failed,turn:3,reason:{kind:'error',failure:{code:'QUOTA_EXHAUSTED',message:'no balance'}}},next);
+    await finish({...failed,turn:4,reason:{kind:'error',failure:{code:'RATE_LIMIT',message:'private-provider-detail'}}},next);
+    assert.equal(calls,9);
+    const rows = runtime.storage.domain.listTurnTelemetry({limit:10});
+    assert.equal(rows.length,3);
+    assert.equal(rows.find(r=>r.turnNo===4)?.l3SkipReason,'SM_RATE_LIMITED_429');
+    const previous = rows.find(r=>r.turnNo===2)!;
+    assert.equal(previous.l3SkipReason,'SM_RATE_LIMITED_429');
+    assert.equal(previous.provider,'legacy');
+    const modern = rows.find(r=>r.turnNo===3)!;
+    assert.equal(modern.l3SkipReason,'SM_QUOTA_EXHAUSTED');
+    assert.equal(modern.provider,'probe');
+    assert.equal(modern.model,'tiny');
+    assert.equal(modern.stepNo,3);
+    const observations = runtime.storage.connection.prepare('SELECT * FROM channel_observations WHERE session_id = ?').all('session-probe');
+    assert.doesNotMatch(JSON.stringify([rows,observations]),/private-request-id|private-provider-detail/);
+  } finally { await runtime.closeAsync(); }
+});
+
 test('GET /api/companion/experiments, fallback tools list, ticket session_isolated recall, and config unwrapping', async () => {
   const wrappedCfg = resolveCompanionLabConfig({
     dbPath: ':memory:',

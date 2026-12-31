@@ -32,6 +32,22 @@ function setup() {
   return { access, matches, rules, blocked, math };
 }
 
+test('IM inspection only reports a live scoped definition and never grants a tool', () => {
+  const {access,rules,matches,blocked}=setup();
+  const fp=access.assess(outside).fingerprint;
+  const view=()=>access.inspectImTool(agent('g'),outside.name,outside);
+  assert.deepEqual(view(),{scope:'group',fingerprint:fp,kind:'external',allowed:false});
+  assert.ok(blocked('g'));
+  rules.push({name:outside.name,scope:'group',mode:'allow',fingerprint:fp});
+  assert.equal(view()?.allowed,true);
+  assert.equal(access.inspectImTool(agent('g'),outside.name,{...outside}),undefined);
+  assert.equal(access.inspectImTool(agent('unknown'),outside.name),undefined);
+  assert.equal(access.inspectImTool(agent('p'),outside.name)?.allowed,false);
+  matches.push({sessionId:'g',conversationType:'direct',presetId:'social'});
+  assert.equal(view(),undefined);
+  assert.equal(blocked('g'),true);
+});
+
 test('unknown tools, including tools with reassuring names, need per-channel grants', () => {
   const { access, rules, blocked, math } = setup();
   assert.equal(blocked('g', math), false);

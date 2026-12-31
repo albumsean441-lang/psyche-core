@@ -2,7 +2,7 @@
 
 # SQLite 字段索引
 
-**Core 0.10.0 · Schema v12**　经 [CompanionStorage.open](../packages/storage/src/db.ts) 在内存中执行 [SCHEMA_DDL](../packages/storage/src/schema.ts) 并补列，读取 SQLite 目录和 `PRAGMA table_info`。下面列出 68 张普通表、3 张 FTS5 虚表与 2 个视图。FTS 内部影子表和 SQLite 自动索引不计入。每个对象的链接直接指向本版建表位置，列类型、默认值、约束及索引以 DDL 为准。
+**Core 0.11.0 · Schema v12**　经 [CompanionStorage.open](../packages/storage/src/db.ts) 在内存中执行 [SCHEMA_DDL](../packages/storage/src/schema.ts) 并补列，读取 SQLite 目录和 `PRAGMA table_info`。下面列出 68 张普通表、3 张 FTS5 虚表与 2 个视图。FTS 内部影子表和 SQLite 自动索引不计入。每个对象的链接直接指向本版建表位置，列类型、默认值、约束及索引以 DDL 为准。
 
 [如何读一条记忆](./DATA_MODEL_AND_MEMORY.md) · [只读核对示例](./DATA_MODEL_AND_MEMORY.md#只读核对) · [升级与回退](./OPERATIONS.md#升级与回退)
 

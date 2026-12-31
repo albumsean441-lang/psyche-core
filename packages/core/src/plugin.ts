@@ -172,7 +172,7 @@ import {
 } from './living-cognitive-engine.ts';
 
 export interface DshContextLike {
-  on(event: string, listener: (...args: any[]) => unknown): () => void;
+  on(event: string, listener: (...args: any[]) => unknown, options?: { global?: boolean; prepend?: boolean }): () => void;
   effect?(cleanup: () => (() => void) | Promise<void> | void): void;
   inject?(deps: readonly string[], callback: (subCtx: DshContextLike) => void): void;
   provide?(name: string, value: unknown): void;
@@ -353,18 +353,25 @@ function registerDshHook(
   ctx: DshContextLike,
   event: string,
   listener: (...args: any[]) => unknown,
+  options: { prepend?: boolean } = {},
 ): () => void {
-  const onFn = ctx.on as unknown as (
-    ev: string,
-    fn: (...args: any[]) => unknown,
-    opts?: { global?: boolean },
-  ) => () => void;
+  const onFn = ctx.on;
   if (typeof onFn !== 'function') return () => {};
   try {
-    return onFn.call(ctx, event, listener, { global: true });
+    return onFn.call(ctx, event, listener, { global: true, ...options });
   } catch {
     return onFn.call(ctx, event, listener);
   }
+}
+
+interface RequestErrorObservation {
+  readonly sessionId: string;
+  readonly turnNo: number;
+  readonly stepNo?: number;
+  readonly errorMessage: string;
+  readonly statusCode?: number;
+  readonly route?: DshLlmRoute | null;
+  readonly nowIso?: string;
 }
 
 function classifyDshErrorToSm(
@@ -372,7 +379,7 @@ function classifyDshErrorToSm(
   statusCode?: number,
 ): { readonly outcomeCode: DeliveryOutcomeCode; readonly vetoLayer: VetoLayer } {
   const lower = message.toLowerCase();
-  if (statusCode === 429 || lower.includes('429') || lower.includes('rate limit') || lower.includes('too many requests')) {
+  if (statusCode === 429 || lower.includes('429') || /rate[ _-]limit/.test(lower) || lower.includes('too many requests')) {
     return { outcomeCode: 'SM_RATE_LIMITED_429', vetoLayer: 'provider_rate_limit' };
   }
   if (lower.includes('quota') || lower.includes('insufficient') || lower.includes('balance') || lower.includes('credit')) {
@@ -1145,14 +1152,7 @@ export class CompanionLabRuntime {
     return snapshot.thetaHash;
   }
 
-  recordRequestErrorObservation(params: {
-    readonly sessionId: string;
-    readonly turnNo: number;
-    readonly errorMessage: string;
-    readonly statusCode?: number;
-    readonly route?: DshLlmRoute | null;
-    readonly nowIso?: string;
-  }): void {
+  recordRequestErrorObservation(params: RequestErrorObservation): void {
     const nowIso = params.nowIso ?? new Date().toISOString();
     const scope = this.resolver.resolve(params.sessionId, undefined, {
       strictPrivacyIsolation: this.strictPrivacyIsolation,
@@ -1184,7 +1184,8 @@ export class CompanionLabRuntime {
       notes: {
         turnNo: params.turnNo,
         statusCode: params.statusCode ?? null,
-        error: params.errorMessage.slice(0, 240),
+        // Providers may echo request content or credentials in failure messages.
+        error: classified.outcomeCode,
       },
     });
     this.storage.domain.recordTurnTelemetry({
@@ -1193,7 +1194,7 @@ export class CompanionLabRuntime {
       roleId: scope.roleId,
       audienceId: scope.audienceId,
       turnNo: params.turnNo,
-      stepNo: 1,
+      stepNo: params.stepNo ?? 1,
       thetaHash,
       provider: params.route?.provider ?? this.config.llmRoute?.provider ?? 'dsh',
       model: params.route?.model ?? this.config.llmRoute?.model ?? 'routed',
@@ -1204,7 +1205,7 @@ export class CompanionLabRuntime {
         missingnessClass: 'STRUCTURAL_MISSING',
         outcomeCode: classified.outcomeCode,
         vetoLayer: classified.vetoLayer,
-        error: params.errorMessage.slice(0, 200),
+        error: classified.outcomeCode,
       },
       createdAt: nowIso,
     });
@@ -3904,7 +3905,7 @@ export class CompanionLabRuntime {
     return this.hostMountedApiServer;
   }
 
-  createBridgeService(): PsycheCompanionBridgeService {
+  createBridgeService(inspectImTool?: PsycheCompanionBridgeService['inspectImTool']): PsycheCompanionBridgeService {
     const mapOutbox = (r: {
       messageId: string;
       roleId: string;
@@ -3930,8 +3931,9 @@ export class CompanionLabRuntime {
     });
 
     return Object.freeze<PsycheCompanionBridgeService>({
+      inspectImTool,
       contractVersion: COMPANION_BRIDGE_CONTRACT_VERSION,
-      pluginVersion: '0.10.0',
+      pluginVersion: '0.11.0',
       ensureImScopeBound: (sessionId, envelope, nowIso = new Date().toISOString()) => {
         const imMeta: DshImSourceMetadata = {
           channel: envelope.platform === 'qq_official' ? 'qq' : envelope.platform,
@@ -3972,6 +3974,7 @@ export class CompanionLabRuntime {
           lastHasImage, directMentioned,
         });
       },
+      isTurnSilent: (session,turn) => this.mutedTurns.get(session) === turn,
       consumeSilence: (session,turn) => this.consumeSilence(session,turn),
       tryJoinGroupTurn: (session, turn, room, sender, message) => {
         const prep = this.lastPreparedMetaBySession.get(session);
@@ -6358,40 +6361,45 @@ export function mountCompanionLab(
     }),
   );
 
-  // DSH 0.2.x waterfall `agent/request-error`: record P6 STRUCTURAL_MISSING observations cleanly and ALWAYS pass `next()`
-  cleanups.push(
-    registerDshHook(ctx, 'agent/request-error', async (payload: any, next: any) => {
+  // DSH <= 0.3 reports failures only. 0.4 sends all termination reasons.
+  // Wrap recovery listeners so we see the final action, including "always" retries.
+  // Forward their original action (including beforeResend) and any errors unchanged.
+  for (const event of ['agent/request-error', 'agent/request-finish'] as const) {
+    cleanups.push(registerDshHook(ctx, event, async (payload: any, next: any) => {
+      const action = typeof next === 'function' ? await next() : undefined;
+      if (action?.kind === 'retry') return action;
       try {
-        const agent = payload?.agent as DshAgentLike | undefined;
-        const sessionId = agent?.id;
-        if (sessionId) {
-          const rawErr = payload?.error;
-          const errorMessage =
-            rawErr instanceof Error ? rawErr.message : String(rawErr ?? payload?.message ?? 'upstream_request_error');
-          const statusCode =
-            typeof (rawErr as { status?: unknown })?.status === 'number'
-              ? Number((rawErr as { status?: number }).status)
-              : typeof payload?.status === 'number'
-                ? Number(payload.status)
-                : undefined;
-          runtime.recordRequestErrorObservation({
-            sessionId,
-            turnNo: Number(payload?.turn ?? 1),
-            errorMessage,
-            statusCode,
-            route: resolveActiveRoute(),
-            nowIso: new Date().toISOString(),
-          });
-        }
+        if (event === 'agent/request-finish' && payload?.reason?.kind !== 'error') return action;
+        const sessionId = payload?.agent?.id;
+        if (!sessionId || payload.signal?.aborted) return action;
+        const failure = event === 'agent/request-finish' ? payload.reason.failure : payload.failure ?? payload.error;
+        const message = typeof failure === 'string' ? failure : failure?.message ?? payload.message;
+        const code = typeof failure?.code === 'string' ? failure.code : '';
+        if (code === 'ABORTED') return action; // Older hosts merge aborted and error finishes.
+        const provider = payload.config?.provider ?? payload.provider;
+        const current = resolveActiveRoute();
+        const route = typeof provider === 'string' && provider.trim()
+          ? { provider: provider.trim(), model: payload.config?.model || (provider === current?.provider ? current.model : 'routed') }
+          : current;
+        runtime.recordRequestErrorObservation({
+          sessionId,
+          turnNo: Number(payload.turn ?? 1),
+          stepNo: Number.isInteger(payload.step) && payload.step > 0 ? payload.step : 1,
+          errorMessage: [code, typeof message === 'string' ? message : ''].filter(Boolean).join(' ') || 'upstream_request_error',
+          statusCode: typeof failure?.status === 'number' ? failure.status
+            : typeof payload.status === 'number' ? payload.status : undefined,
+          route,
+          nowIso: new Date().toISOString(),
+        });
       } catch {
-        // Never allow telemetry errors to disrupt upstream DSH retry/error waterfall
+        // Observation must never change the host's request result.
       }
-      return typeof next === 'function' ? next() : undefined;
-    }),
-  );
+      return action;
+    }, { prepend: true }));
+  }
 
   // Expose CompanionBridgeContract v1 both via Cordis service DI and process-local fallback
-  const bridgeService = runtime.createBridgeService();
+  const bridgeService = runtime.createBridgeService(access.inspectImTool.bind(access));
   setGlobalCompanionBridge(bridgeService);
   cleanups.push(() => {
     if (getGlobalCompanionBridge() === bridgeService) {

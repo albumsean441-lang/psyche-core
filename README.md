@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.10.0 · Developer Beta" height="26"></a>
+  <a href="./CHANGELOG.md"><img src="./docs/media/release.svg" alt="v0.11.0 · Developer Beta" height="26"></a>
   <a href="./package.json"><img src="./docs/media/runtime.svg" alt="Node.js 24+" height="26"></a>
   <a href="./LICENSE"><img src="./docs/media/license.svg" alt="AGPL-3.0-only" height="26"></a>
 </p>
@@ -19,7 +19,7 @@
 
 **PsycheCore（普赛珂）** 是 DeepSeek Harness 的陪伴引擎。它让一个角色在多段会话里保持连续的记忆，在多人聊天中判断谁在和她说话，并跟踪回复有没有送到。你可以查看每次召回的依据，也可以决定哪些学习结果能影响下一次对话。
 
-> **[0.10.0](./CHANGELOG.md) · 谁在回应谁？**　社交互动图可查看角色的已送达回复。搭配 [IM 0.7.0](https://github.com/albumsean441-lang/psyche-dsh-im/releases/tag/v0.7.0)，还能按天查看群友间的 @ 与引用摘要。[了解数据来源](./docs/DATA_MODEL_AND_MEMORY.md)。
+> **[0.11.0](./CHANGELOG.md) · 这次可以用哪个工具？**　搭配 [IM 0.8.0](https://github.com/albumsean441-lang/psyche-dsh-im/releases/tag/v0.8.0)，Core 在调用前核对会话权限，让 IM 在获准的入口中按效果和成本选择。[查看配置](./docs/OPERATIONS.md)。
 
 ## 快速开始
 
@@ -29,8 +29,8 @@
 > [Web 安装补丁](./cordis.patch.yml) 会停用根级的 `compaction-basic` 和 `command-compact`，由 Core 接管上下文折叠。初次试用建议先[设置独立的 DSH_HOME](./docs/OPERATIONS.md#隔离试装)。已有数据请先[备份](./docs/OPERATIONS.md#升级与回退)。
 
 ```sh
-npm pack dsh-companion-lab@0.10.0
-dsh plugin --profile web add ./dsh-companion-lab-0.10.0.tgz
+npm pack dsh-companion-lab@0.11.0
+dsh plugin --profile web add ./dsh-companion-lab-0.11.0.tgz
 dsh --profile web
 ```
 

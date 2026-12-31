@@ -1,6 +1,6 @@
 # PsycheCore 技术手册
 
-[项目首页](../README.md)　·　**Core 0.10.0**　·　[配套 IM 0.7.0](https://github.com/albumsean441-lang/psyche-dsh-im/tree/main/docs)　·　[版本记录](../CHANGELOG.md)
+[项目首页](../README.md)　·　**Core 0.11.0**　·　[配套 IM 0.8.0](https://github.com/albumsean441-lang/psyche-dsh-im/tree/main/docs)　·　[版本记录](../CHANGELOG.md)
 
 ## 按问题查找
 

@@ -21,10 +21,13 @@ import {
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 
-test('DSH manifest aligns engines.dsh and host peers for 0.2 and 0.3 RCs, localized meta, and <=256KiB package icon', () => {
+test('DSH manifest aligns engines.dsh and host peers for 0.2, 0.3 and tested 0.4 builds, localized meta, and <=256KiB package icon', () => {
   const pkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')) as Record<string, any>;
   const range = pkg.engines?.dsh;
   assert.match(range, /\b0\.3\.0-rc\.2\b/);
+  for (const tested of ['0.4.0-rc.2', '0.4.1-alpha.1']) {
+    assert.ok(range.split(' || ').includes(tested));
+  }
   assert.match(range, /\b0\.2\.2-rc\.5\b/);
   for (const peer of ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-session']) {
     assert.equal(pkg.peerDependencies[peer], range);

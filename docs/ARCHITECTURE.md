@@ -64,7 +64,7 @@ IM 先处理渠道独有的点名限制、合批和引用，再由 `evaluateInbo
 
 `agent/turn-stopping` 用本轮事件找回复，`observeTurnParticipants` 会复查发言人，`finalizeDeliveredTurn` 记录生成信息。普通 IM 链路把需要投递确认的效果暂存。若本轮出现多名成员，保留群级观察，阻止把个人效果记给最后一个发言人。
 
-IM 用 `turnNo` 关联生成，用 `planId` 关联回执。完整外部投递才提交匹配的效果。试运行、旧事件、计数不一致和重复回执分别处理。`agent/request-error` 记录请求失败。看见模型返回文本不能推断用户看过该回复。详见[逐轮契约](./COMPANION_BRIDGE_CONTRACT_V1.md#结算与幂等)。
+IM 用 `turnNo` 关联生成，用 `planId` 关联回执。完整外部投递才提交匹配的效果。试运行、旧事件、计数不一致和重复回执分别处理。在 DSH 0.2 和 0.3 上，Core 从 `agent/request-error` 的 `failure` 读取故障。DSH 0.4 改用 `agent/request-finish`，仅当 `reason.kind` 为 `error` 才读取 `reason.failure`。Core 等宿主决定是否重试后再记账，跳过重试、取消和正常结束，只保存故障分类与状态码，避免保存上游错误正文。看见模型返回文本不能推断用户看过该回复。详见[逐轮契约](./COMPANION_BRIDGE_CONTRACT_V1.md#结算与幂等)。
 
 ## 维护任务何时执行
 

@@ -363,6 +363,10 @@ export interface CompanionExtensionHookContract {
  * under service name `'psycheCompanion'` and consumed by `dsh-companion-im`.
  */
 export interface PsycheCompanionBridgeService {
+  /** Snapshot for comparison only. Actual calls must pass the DSH pipeline again. */
+  inspectImTool?(agent: object, name: string, captured?: object): {
+    fingerprint: string; scope: string; kind: string; allowed: boolean;
+  } | undefined;
   recordGroupInteraction?(event: GroupInteraction): boolean;
   readonly supportsOutboxDryRun?: true;
   readonly contractVersion: typeof COMPANION_BRIDGE_CONTRACT_VERSION;
@@ -375,6 +379,8 @@ export interface PsycheCompanionBridgeService {
     readonly groupHistory?: readonly GroupHistoryTurn[];
     readonly nowIso?: string;
   }): Promise<InboundGateEvaluation>;
+  /** Non-consuming check before a tool sends an in-turn media receipt. */
+  isTurnSilent?(sessionId: string, turn: number): boolean;
   consumeSilence?(sessionId: string, turn: number): boolean;
   /** In-process only. Reserve a same-speaker continuation until DSH records its user message. */
   tryJoinGroupTurn?(sessionId: string, turn: number, chatId: string, senderId: string, messageId: string): boolean;

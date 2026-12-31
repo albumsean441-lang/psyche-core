@@ -2,9 +2,15 @@
 
 # Companion Bridge v1
 
-**Core 0.10.0 × IM 0.7.0**　[接口定义](../packages/protocol/src/im-bridge.ts) · [Core 实现](../packages/core/src/plugin.ts) · [IM 消费端](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/src/hub/session-hub.ts)
+**Core 0.11.0 × IM 0.8.0**　[接口定义](../packages/protocol/src/im-bridge.ts) · [Core 实现](../packages/core/src/plugin.ts) · [IM 消费端](https://github.com/albumsean441-lang/psyche-dsh-im/blob/main/src/hub/session-hub.ts)
 
 `psycheCompanion` 是同一个 DSH 进程中的服务。它传递结构化意图、计划与结果。网络连接、附件下载、渠道限额和实际投送由适配器管理。`contractVersion === 1` 表示契约主版本，`pluginVersion` 表示 Core 版本。同为 v1 的旧插件未必具备所有可选方法。
+
+## 工具权限和静默状态
+
+IM 0.8.0 通过 `inspectImTool?(agent, name, captured)` 核对实际会话、注册的工具定义、指纹和授权。返回值只适用于当前注册对象和会话，不能在其他群复用。无法核实身份时不参与同用途选择。实际调用仍经过 DSH 的工具检查。
+
+战绩图发送前，IM 通过 `isTurnSilent?(sessionId, turn)` 读取当前轮次的静默状态。它保留静默标记，回合结束时仍由 `consumeSilence` 结算。缺少只读接口时跳过群内战绩图。
 
 ## 群友互动摘要
 
